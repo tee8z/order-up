@@ -684,6 +684,13 @@ pub struct Controller {
     /// Optional injected isolated read-only evaluator for external PR feedback.
     external_feedback_evaluator:
         Option<Arc<dyn crate::land_queue::external_feedback::ExternalFeedbackEvaluator>>,
+    /// Optional trusted private job artifact source for workflow proposal patch intake.
+    workflow_artifact_source:
+        Option<Arc<dyn crate::workflow_proposals::PrivateCandidateArtifactSource>>,
+    /// Optional read-only remote base checker for workflow proposal handoff.
+    workflow_remote_base_checker: Option<Arc<dyn crate::workflow_proposals::RemoteBaseChecker>>,
+    /// Optional independent read-only forge evidence provider for reconciliation.
+    workflow_forge_evidence: Option<Arc<dyn crate::workflow_proposals::ReadOnlyForgeEvidence>>,
     /// Event-driven wakeup handle for [`Controller::serve_with_lock`].
     wake: Arc<Notify>,
 }
@@ -968,6 +975,9 @@ impl Controller {
             worktree_hygiene: Arc::new(WorktreeHygieneRuntime::new()),
             job_binds: Arc::new(crate::job_events::PendingJobBindStore::new()),
             direct_sandbox_manager,
+            workflow_artifact_source: None,
+            workflow_remote_base_checker: None,
+            workflow_forge_evidence: None,
             wake: Arc::new(Notify::new()),
         }
     }
@@ -1225,8 +1235,33 @@ impl Controller {
         )
     }
 
+    /// Attach trusted read-only remote base, private artifact, and forge
+    /// reconciliation hooks for workflow proposals.
+    pub fn with_workflow_proposal_hooks(
+        mut self,
+        artifact_source: Option<Arc<dyn crate::workflow_proposals::PrivateCandidateArtifactSource>>,
+        remote_base_checker: Option<Arc<dyn crate::workflow_proposals::RemoteBaseChecker>>,
+        forge_evidence: Option<Arc<dyn crate::workflow_proposals::ReadOnlyForgeEvidence>>,
+    ) -> Self {
+        self.workflow_artifact_source = artifact_source;
+        self.workflow_remote_base_checker = remote_base_checker;
+        self.workflow_forge_evidence = forge_evidence;
+        self
+    }
+
+    /// Register a trusted controller assignment binding a run/attempt, session,
+    /// agent, channel, thread, base, branch, and exact approved path scope.
+    pub async fn register_workflow_proposal_assignment(
+        &self,
+        assignment: order_up_core::workflow_proposals::WorkflowProposalAssignment,
+    ) -> std::result::Result<(), crate::workflow_proposals::WorkflowProposalCoordinatorError> {
+        self.workflow_proposal_coordinator()
+            .register_assignment(assignment)
+            .await
+    }
+
     /// Submit and independently verify a workflow proposal against authoritative
-    /// controller run, target, base commit, and managed branch state.
+    /// controller run, active assignment, target, base commit, and managed branch state.
     pub async fn submit_workflow_proposal(
         &self,
         req: crate::workflow_proposals::SubmitWorkflowProposalRequest,
@@ -1278,12 +1313,50 @@ impl Controller {
                     run.target_id
                 ),
             })?;
-        let retained_patch = hex::decode(req.patch_hex.trim()).map_err(|_| {
-            WorkflowProposalCoordinatorError::Permission {
-                proposal_id: None,
-                reason: "proposal patch_hex is not valid hex".to_owned(),
+
+        let retained_patch = match (req.artifact_ref.as_deref(), req.patch_hex.as_deref()) {
+            (Some(artifact_ref), None) => {
+                let source = self.workflow_artifact_source.as_ref().ok_or_else(|| {
+                    WorkflowProposalCoordinatorError::Permission {
+                        proposal_id: None,
+                        reason: "private candidate artifact transport is not configured".to_owned(),
+                    }
+                })?;
+                let attempt_str = run.attempt.to_string();
+                let assignment = self
+                    .deps
+                    .db
+                    .read_handle()
+                    .get_workflow_proposal_assignment(&run.id, &attempt_str)
+                    .await
+                    .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+                    .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                        proposal_id: None,
+                        reason: "missing trusted workflow proposal assignment for artifact intake"
+                            .to_owned(),
+                    })?;
+                source
+                    .fetch_private_patch(&assignment, artifact_ref)
+                    .await
+                    .map_err(|reason| WorkflowProposalCoordinatorError::Permission {
+                        proposal_id: None,
+                        reason: format!("private candidate artifact intake failed: {reason}"),
+                    })?
             }
-        })?;
+            (None, Some(patch_hex)) => hex::decode(patch_hex.trim()).map_err(|_| {
+                WorkflowProposalCoordinatorError::Permission {
+                    proposal_id: None,
+                    reason: "proposal patch_hex is not valid hex".to_owned(),
+                }
+            })?,
+            _ => {
+                return Err(WorkflowProposalCoordinatorError::Permission {
+                    proposal_id: None,
+                    reason: "supply exactly one of `artifact_ref` or `patch_hex`".to_owned(),
+                });
+            }
+        };
+
         let coordinator = self.workflow_proposal_coordinator();
         let proposal = coordinator
             .propose_for_authoritative_run(
@@ -1436,15 +1509,13 @@ impl Controller {
                 reason: "cannot hand off workflow proposal for a cancelled run".to_owned(),
             });
         }
-        let current_base = run
-            .base
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+        let remote_base_checker = self.workflow_remote_base_checker.as_ref().ok_or_else(|| {
+            WorkflowProposalCoordinatorError::Permission {
                 proposal_id: Some(proposal_id.to_owned()),
-                reason: "authoritative run missing base commit".to_owned(),
-            })?;
+                reason: "remote base verification authority is unavailable (fail closed)"
+                    .to_owned(),
+            }
+        })?;
         let registry = self.deps.config.load_registry();
         let target = registry.targets.get(&record.target_id).ok_or_else(|| {
             WorkflowProposalCoordinatorError::Permission {
@@ -1470,8 +1541,9 @@ impl Controller {
                 self.deps.runner.as_ref(),
                 &repo_path,
                 &publisher,
+                remote_base_checker.as_ref(),
+                &run,
                 target,
-                current_base,
                 proposal_id,
                 req.commit_message,
                 req.pr_title,
@@ -1481,8 +1553,8 @@ impl Controller {
             .await
     }
 
-    /// Reconcile an ambiguous workflow proposal publication outcome without
-    /// re-pushing or replaying consumed approval events.
+    /// Reconcile an ambiguous workflow proposal publication outcome using
+    /// independent read-only forge evidence (never trusting caller URL/OID alone).
     pub async fn reconcile_workflow_proposal(
         &self,
         proposal_id: &str,
@@ -1492,11 +1564,19 @@ impl Controller {
         order_up_core::workflow_proposals::WorkflowProposalMetadata,
         crate::workflow_proposals::WorkflowProposalCoordinatorError,
     > {
+        let forge = self.workflow_forge_evidence.as_ref().ok_or_else(|| {
+            crate::workflow_proposals::WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason:
+                    "independent read-only forge evidence authority is unavailable (fail closed)"
+                        .to_owned(),
+            }
+        })?;
         self.workflow_proposal_coordinator()
-            .reconcile_ambiguous_publication(
+            .reconcile_with_forge_evidence(
                 proposal_id,
-                &req.observed_head,
-                &req.observed_pr_url,
+                forge.as_ref(),
+                req.hint_pr_url.as_deref(),
                 now,
             )
             .await

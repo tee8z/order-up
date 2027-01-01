@@ -66,3 +66,22 @@ CREATE TABLE workflow_proposal_audit (
 
 CREATE INDEX idx_workflow_proposal_audit_proposal
     ON workflow_proposal_audit (proposal_id, id);
+
+CREATE TABLE workflow_proposal_assignments (
+    run_id TEXT NOT NULL,
+    attempt TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    kitchen_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    agent_pubkey TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    thread_root TEXT NOT NULL,
+    repository TEXT NOT NULL,
+    base_ref TEXT NOT NULL,
+    base TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    allowed_paths_json TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (run_id, attempt)
+);

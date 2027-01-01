@@ -3826,6 +3826,46 @@ impl OrderUpWriteDb {
         .await?)
     }
 
+    /// Atomically claims an `approved` workflow proposal for single-flight publication
+    /// (`approved -> publishing`) before any publisher I/O occurs.
+    #[sole_writer::write(conn, _now)]
+    pub async fn claim_workflow_proposal_for_publish(
+        &self,
+        proposal_id: String,
+        claimed_at: u64,
+    ) -> std::result::Result<crate::workflow_proposals::ClaimPublishOutcome, OrderWriteError> {
+        Ok(
+            crate::workflow_proposals::claim_workflow_proposal_for_publish(
+                conn,
+                &proposal_id,
+                claimed_at,
+            )
+            .await?,
+        )
+    }
+
+    /// Persists or updates a trusted controller workflow proposal assignment.
+    #[sole_writer::write(conn, _now)]
+    pub async fn upsert_workflow_proposal_assignment(
+        &self,
+        assignment: order_up_core::workflow_proposals::WorkflowProposalAssignment,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::upsert_workflow_proposal_assignment(conn, &assignment).await?;
+        Ok(())
+    }
+
+    /// Revokes a workflow proposal assignment so no further submissions or handoffs succeed.
+    #[sole_writer::write(conn, _now)]
+    pub async fn revoke_workflow_proposal_assignment(
+        &self,
+        run_id: String,
+        attempt: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::revoke_workflow_proposal_assignment(conn, &run_id, &attempt)
+            .await?;
+        Ok(())
+    }
+
     /// Marks a workflow proposal as published to a signed draft PR.
     #[sole_writer::write(conn, _now)]
     pub async fn mark_workflow_proposal_published(

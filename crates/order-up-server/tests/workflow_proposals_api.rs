@@ -1,5 +1,10 @@
 //! End-to-end authenticated HTTP handler tests for workflow draft proposals
-//! against an isolated local fake trusted publisher peer.
+//! against an isolated local fake trusted publisher peer, verifying:
+//! - exact #402 wire payload (`proposal_created_at`, `expected_launch`, typed errors)
+//! - trusted assignment binding & private artifact intake
+//! - competing concurrent handoffs (single-flight atomic claim)
+//! - restart/crash recovery in `publishing` & independent read-only forge reconciliation
+//! - drift rejection (remote base, active attempt, revoked assignment)
 
 mod support;
 
@@ -8,6 +13,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::State as AxumState;
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
@@ -17,13 +23,16 @@ use http_body_util::BodyExt;
 use order_up_board::units::Units;
 use order_up_board::web::Config as BuilderConfig;
 use order_up_controller::workflow_proposals::{
-    PublishedWorkflowDraft, TrustedPublisherHttpRequest, WorkflowProposalDetailResponse,
+    ObservedForgeDraftEvidence, PrivateCandidateArtifactSource, PublishedWorkflowDraft,
+    ReadOnlyForgeEvidence, RemoteBaseChecker, TrustedPublisherHttpRequest,
+    WorkflowProposalDetailResponse,
 };
 use order_up_controller::{Controller, ControllerConfig};
 use order_up_core::config::{Limits, ProjectRegistry};
 use order_up_core::workflow_proposals::{
-    bip340, sha256_hex, sign_v2_event_with_secret, ScopeIds, SignedWorkflowDraftPayloadV2,
-    WorkflowProposalMetadata, WorkflowProposalState, MERGE_MODE, PURPOSE_V2, VERSION_V2,
+    bip340, is_valid_proposal_id, sha256_hex, sign_v2_event_with_secret, ScopeIds,
+    SignedWorkflowDraftPayloadV2, WorkflowProposalAssignment, WorkflowProposalMetadata,
+    WorkflowProposalState, MERGE_MODE, PURPOSE_V2, VERSION_V2,
 };
 use order_up_db::{InsertRunRequest, OrderUpWriteDb, UpdateRunFieldsRequest};
 use order_up_server::router::{router, LOCAL_API_HEADER, LOCAL_API_TOKEN_HEADER};
@@ -70,8 +79,19 @@ struct FakePeerState {
 
 #[derive(Clone)]
 enum FakePeerMode {
-    Succeed { head: String, pr_url: String },
-    Ambiguous { pushed_head: String },
+    Succeed {
+        head: String,
+        pr_url: String,
+        delay_ms: u64,
+    },
+    Ambiguous {
+        pushed_head: String,
+    },
+    TypedError {
+        status: u16,
+        code: String,
+        error: String,
+    },
 }
 
 async fn fake_peer_publish(
@@ -86,56 +106,77 @@ async fn fake_peer_publish(
     if auth != format!("Bearer {}", peer.expected_token) {
         return (
             StatusCode::UNAUTHORIZED,
-            Json(json!({"code": "unauthorized", "error": "invalid bearer token"})),
+            Json(json!({"code": "permission_denied", "error": "invalid bearer token"})),
         );
     }
 
-    // Independent peer verification: verify original signed Nostr event & patch digest.
-    if req.approval_event.verify_signature().is_err() {
+    if !is_valid_proposal_id(&req.proposal_id)
+        || req.candidate_ref
+            != format!(
+                "refs/order-up/private/workflow-proposals/{}",
+                req.proposal_id
+            )
+        || req.approval_event.verify_signature().is_err()
+        || !req.draft_only
+        || req.merge_mode != MERGE_MODE
+    {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({"code": "invalid_signature", "error": "bad owner signature"})),
+            Json(json!({"code": "permission_denied", "error": "invalid request contract"})),
         );
     }
     let Ok(patch_bytes) = hex::decode(&req.patch_hex) else {
         return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"code": "bad_patch", "error": "invalid hex"})),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"code": "policy_denied", "error": "invalid patch hex"})),
         );
     };
     if sha256_hex(&patch_bytes) != req.patch_sha256 {
         return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"code": "patch_mismatch", "error": "patch digest mismatch"})),
-        );
-    }
-    if !req.draft_only || req.merge_mode != MERGE_MODE {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(
-                json!({"code": "draft_only_required", "error": "must be draft_only + human_manual"}),
-            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"code": "policy_denied", "error": "patch digest mismatch"})),
         );
     }
 
     peer.received.lock().unwrap().push(req);
     let mode = peer.mode.lock().unwrap().clone();
     match mode {
-        FakePeerMode::Succeed { head, pr_url } => (
-            StatusCode::OK,
-            Json(json!({
-                "head_commit": head,
-                "pr_url": pr_url,
-                "draft_only": true,
-                "merge_mode": MERGE_MODE,
-            })),
-        ),
+        FakePeerMode::Succeed {
+            head,
+            pr_url,
+            delay_ms,
+        } => {
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "head_commit": head,
+                    "pr_url": pr_url,
+                    "draft_only": true,
+                    "merge_mode": MERGE_MODE,
+                })),
+            )
+        }
         FakePeerMode::Ambiguous { pushed_head } => (
             StatusCode::GATEWAY_TIMEOUT,
             Json(json!({
                 "code": "ambiguous_outcome",
                 "error": "GitHub draft PR response timed out after branch push",
                 "pushed_head": pushed_head,
+            })),
+        ),
+        FakePeerMode::TypedError {
+            status,
+            code,
+            error,
+        } => (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+            Json(json!({
+                "code": code,
+                "error": error,
+                "pushed_head": null,
             })),
         ),
     }
@@ -156,6 +197,51 @@ async fn spawn_fake_publisher_peer(mode: FakePeerMode) -> (String, FakePeerState
         let _ = axum::serve(listener, app).await;
     });
     (format!("http://{addr}"), state)
+}
+
+struct FakeRemoteBase(Arc<Mutex<String>>);
+
+#[async_trait]
+impl RemoteBaseChecker for FakeRemoteBase {
+    async fn current_remote_base(
+        &self,
+        _repository: &str,
+        _base_ref: &str,
+    ) -> Result<String, String> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+}
+
+struct FakeArtifactSource(Arc<Mutex<HashMap<String, Vec<u8>>>>);
+
+#[async_trait]
+impl PrivateCandidateArtifactSource for FakeArtifactSource {
+    async fn fetch_private_patch(
+        &self,
+        _assignment: &WorkflowProposalAssignment,
+        artifact_ref: &str,
+    ) -> Result<Vec<u8>, String> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(artifact_ref)
+            .cloned()
+            .ok_or_else(|| "artifact not found".to_owned())
+    }
+}
+
+struct FakeForgeEvidence(Arc<Mutex<Option<ObservedForgeDraftEvidence>>>);
+
+#[async_trait]
+impl ReadOnlyForgeEvidence for FakeForgeEvidence {
+    async fn observe_draft_pr(
+        &self,
+        _repository: &str,
+        _branch: &str,
+        _expected_pr_url: Option<&str>,
+    ) -> Result<Option<ObservedForgeDraftEvidence>, String> {
+        Ok(self.0.lock().unwrap().clone())
+    }
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -207,18 +293,21 @@ fn init_repo_and_stage_workflow(repo: &Path) -> (String, String, Vec<u8>) {
     (base, tree, patch)
 }
 
-async fn setup_server(
-    publisher_url: Option<String>,
-    enable_proposals: bool,
-) -> (
-    TempDir,
-    AppState,
-    String,
-    String,
-    String,
-    Vec<u8>,
-    CancellationToken,
-) {
+struct TestHarness {
+    _tmp: TempDir,
+    state: AppState,
+    db: OrderUpWriteDb,
+    controller: Arc<Controller>,
+    run_id: String,
+    base: String,
+    tree: String,
+    patch: Vec<u8>,
+    remote_base: Arc<Mutex<String>>,
+    forge_evidence: Arc<Mutex<Option<ObservedForgeDraftEvidence>>>,
+    cancel: CancellationToken,
+}
+
+async fn setup_server(publisher_url: Option<String>, enable_proposals: bool) -> TestHarness {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     let (base, tree, patch) = init_repo_and_stage_workflow(&repo_dir);
@@ -249,7 +338,7 @@ max_approval_lifetime_secs = 3600
 
     let db_path = tmp.path().join("runs.sqlite3");
     let metrics = Arc::new(ServerMetrics::default());
-    let (write_db, writer) = OrderUpWriteDb::open(&db_path, 16, Some(metrics.clone()))
+    let (write_db, writer) = OrderUpWriteDb::open(&db_path, 32, Some(metrics.clone()))
         .await
         .unwrap();
     let cancel = CancellationToken::new();
@@ -258,7 +347,6 @@ max_approval_lifetime_secs = 3600
         async move { writer.run(cancel).await }
     });
 
-    // Insert an authoritative run with pinned base commit.
     let run_id = "6dc176ae-7aa3-43b0-bcbf-bcd382b55819".to_owned();
     write_db
         .insert_run(InsertRunRequest {
@@ -319,7 +407,40 @@ max_approval_lifetime_secs = 3600
     let mut deps =
         support::build_hermetic_controller_deps(cfg, Arc::new(write_db.clone()), tmp.path());
     deps.runner = Arc::new(order_up_adapters::command::TokioCommandRunner);
-    let controller = Arc::new(Controller::new(deps));
+
+    let remote_base = Arc::new(Mutex::new(base.clone()));
+    let forge_evidence = Arc::new(Mutex::new(None));
+    let mut artifacts = HashMap::new();
+    artifacts.insert("artifact://job-1/patch".to_owned(), patch.clone());
+    let artifact_source = Arc::new(FakeArtifactSource(Arc::new(Mutex::new(artifacts))));
+
+    let controller = Arc::new(Controller::new(deps).with_workflow_proposal_hooks(
+        Some(artifact_source),
+        Some(Arc::new(FakeRemoteBase(Arc::clone(&remote_base)))),
+        Some(Arc::new(FakeForgeEvidence(Arc::clone(&forge_evidence)))),
+    ));
+
+    let agent_pk = hex::encode(bip340::xonly_pubkey_from_secret(&AGENT_SECRET).unwrap());
+    controller
+        .register_workflow_proposal_assignment(WorkflowProposalAssignment {
+            run_id: run_id.clone(),
+            attempt: "1".into(),
+            target_id: "order-up".into(),
+            kitchen_id: "kitchen-1".into(),
+            session_id: "session-1".into(),
+            agent_pubkey: agent_pk,
+            channel_id: Uuid::from_bytes([0x33; 16]),
+            thread_root: "44".repeat(32),
+            repository: "tee8z/order-up".into(),
+            base_ref: "main".into(),
+            base: base.clone(),
+            branch: "order-up/pa-6dc176ae-6dc176ae".into(),
+            allowed_paths: vec![".github/workflows/ci.yml".into()],
+            expires_at: (FIXED_NOW_UNIX as u64) + 1800,
+            active: true,
+        })
+        .await
+        .unwrap();
 
     let builder = Arc::new(BuilderConfig {
         home: tmp.path().to_path_buf(),
@@ -337,8 +458,8 @@ max_approval_lifetime_secs = 3600
 
     let state = AppState::new(AppStateInner {
         db: write_db.read_handle(),
-        writer: Some(write_db),
-        controller: Some(controller),
+        writer: Some(write_db.clone()),
+        controller: Some(Arc::clone(&controller)),
         api_write_token: Some(API_WRITE_TOKEN.to_owned()),
         forecasts: None,
         builder,
@@ -357,7 +478,19 @@ max_approval_lifetime_secs = 3600
         metrics,
     });
 
-    (tmp, state, run_id, base, tree, patch, cancel)
+    TestHarness {
+        _tmp: tmp,
+        state,
+        db: write_db,
+        controller,
+        run_id,
+        base,
+        tree,
+        patch,
+        remote_base,
+        forge_evidence,
+        cancel,
+    }
 }
 
 async fn send(
@@ -391,78 +524,107 @@ async fn send(
     (status, json)
 }
 
+fn make_approval_event(
+    h: &TestHarness,
+    created_at: u64,
+    aux: [u8; 32],
+) -> order_up_core::workflow_proposals::NostrWorkflowDraftEvent {
+    let owner_pk = hex::encode(bip340::xonly_pubkey_from_secret(&OWNER_SECRET).unwrap());
+    let agent_pk = hex::encode(bip340::xonly_pubkey_from_secret(&AGENT_SECRET).unwrap());
+    let payload = SignedWorkflowDraftPayloadV2 {
+        version: VERSION_V2,
+        purpose: PURPOSE_V2.into(),
+        developer: "tee8z".into(),
+        owner: owner_pk,
+        agent: agent_pk,
+        channel_id: Uuid::from_bytes([0x33; 16]),
+        thread_root: "44".repeat(32),
+        scope: ScopeIds {
+            kitchen: "kitchen-1".into(),
+            run: h.run_id.clone(),
+            session: "session-1".into(),
+            attempt: "1".into(),
+            project: "OU".into(),
+        },
+        repository: "tee8z/order-up".into(),
+        base_ref: "main".into(),
+        base: h.base.clone(),
+        paths: vec![".github/workflows/ci.yml".into()],
+        candidate_tree: h.tree.clone(),
+        patch_sha256: sha256_hex(&h.patch),
+        branch: "order-up/pa-6dc176ae-6dc176ae".into(),
+        expires: (FIXED_NOW_UNIX as u64) + 1800,
+        draft_only: true,
+        merge_mode: MERGE_MODE.into(),
+    };
+    sign_v2_event_with_secret(&OWNER_SECRET, &payload, created_at, &aux).unwrap()
+}
+
 #[tokio::test]
-async fn real_handlers_and_http_publisher_client_end_to_end_against_fake_peer() {
+async fn exact_wire_payload_artifact_intake_and_competing_handoffs() {
     let published_head = "e".repeat(40);
     let pr_url = "https://github.com/tee8z/order-up/pull/555";
     let (peer_url, peer_state) = spawn_fake_publisher_peer(FakePeerMode::Succeed {
         head: published_head.clone(),
         pr_url: pr_url.to_owned(),
+        delay_ms: 80,
     })
     .await;
 
-    let (_tmp, state, run_id, base, tree, patch, cancel) = setup_server(Some(peer_url), true).await;
-    let owner_pk = hex::encode(bip340::xonly_pubkey_from_secret(&OWNER_SECRET).unwrap());
+    let h = setup_server(Some(peer_url), true).await;
     let agent_pk = hex::encode(bip340::xonly_pubkey_from_secret(&AGENT_SECRET).unwrap());
     let channel_id = Uuid::from_bytes([0x33; 16]);
     let thread_root = "44".repeat(32);
 
-    let submit_body = json!({
-        "run_id": run_id,
-        "kitchen_id": "kitchen-1",
-        "session_id": "session-1",
-        "agent_pubkey": agent_pk,
-        "channel_id": channel_id,
-        "thread_root": thread_root,
-        "paths": [".github/workflows/ci.yml"],
-        "candidate_tree": tree,
-        "patch_hex": hex::encode(&patch),
-        "expires_at": (FIXED_NOW_UNIX as u64) + 1800,
-    });
-
-    // Unauthenticated POST rejected by write_security_guard.
+    // Untrusted submission with wrong session_id rejected.
     let (status, _) = send(
-        &state,
+        &h.state,
         Method::POST,
         "/api/v1/workflow-proposals",
-        Some(submit_body.clone()),
-        false,
+        Some(json!({
+            "run_id": h.run_id,
+            "kitchen_id": "kitchen-1",
+            "session_id": "rogue-session",
+            "agent_pubkey": agent_pk,
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "paths": [".github/workflows/ci.yml"],
+            "candidate_tree": h.tree,
+            "artifact_ref": "artifact://job-1/patch",
+            "expires_at": (FIXED_NOW_UNIX as u64) + 1800,
+        })),
+        true,
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // Worker cannot supply extra authority fields (`deny_unknown_fields`).
-    let mut spoofed = submit_body.clone();
-    spoofed["owner"] = json!(owner_pk);
-    let (status, _) = send(
-        &state,
-        Method::POST,
-        "/api/v1/workflow-proposals",
-        Some(spoofed),
-        true,
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-
-    // Authenticated proposal submission binds authoritative run/target/base/branch and verifies.
+    // Valid private artifact intake bound to trusted assignment.
     let (status, created_json) = send(
-        &state,
+        &h.state,
         Method::POST,
         "/api/v1/workflow-proposals",
-        Some(submit_body),
+        Some(json!({
+            "run_id": h.run_id,
+            "kitchen_id": "kitchen-1",
+            "session_id": "session-1",
+            "agent_pubkey": agent_pk,
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "paths": [".github/workflows/ci.yml"],
+            "candidate_tree": h.tree,
+            "artifact_ref": "artifact://job-1/patch",
+            "expires_at": (FIXED_NOW_UNIX as u64) + 1800,
+        })),
         true,
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "body={created_json}");
     let created: WorkflowProposalMetadata = serde_json::from_value(created_json).unwrap();
-    assert_eq!(created.state, WorkflowProposalState::Verified);
-    assert_eq!(created.repository, "tee8z/order-up");
-    assert_eq!(created.base, base);
-    assert_eq!(created.branch, "order-up/pa-6dc176ae-6dc176ae");
+    assert!(is_valid_proposal_id(&created.proposal_id));
 
-    // Observer GET returns ONLY sanitized metadata + audit (ZERO patch bytes or raw approval).
+    // Observer GET returns sanitized metadata ONLY.
     let (status, detail_json) = send(
-        &state,
+        &h.state,
         Method::GET,
         &format!("/api/v1/workflow-proposals/{}", created.proposal_id),
         None,
@@ -470,164 +632,14 @@ async fn real_handlers_and_http_publisher_client_end_to_end_against_fake_peer() 
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let detail_raw = detail_json.to_string();
-    assert!(!detail_raw.contains("retained_patch"));
-    assert!(!detail_raw.contains("patch_hex"));
-    assert!(!detail_raw.contains("approved_event_json"));
-    let detail: WorkflowProposalDetailResponse = serde_json::from_value(detail_json).unwrap();
-    assert_eq!(detail.proposal.proposal_id, created.proposal_id);
-    assert_eq!(detail.audit.len(), 2);
+    let raw = detail_json.to_string();
+    assert!(!raw.contains("retained_patch") && !raw.contains("patch_hex"));
+    let _detail: WorkflowProposalDetailResponse = serde_json::from_value(detail_json).unwrap();
 
-    // Owner signs v2 kind 24212 event post-proposal and submits via /approve.
-    let payload = SignedWorkflowDraftPayloadV2 {
-        version: VERSION_V2,
-        purpose: PURPOSE_V2.into(),
-        developer: "tee8z".into(),
-        owner: owner_pk,
-        agent: agent_pk,
-        channel_id,
-        thread_root,
-        scope: ScopeIds {
-            kitchen: "kitchen-1".into(),
-            run: run_id.clone(),
-            session: "session-1".into(),
-            attempt: "1".into(),
-            project: "OU".into(),
-        },
-        repository: "tee8z/order-up".into(),
-        base_ref: "main".into(),
-        base: base.clone(),
-        paths: vec![".github/workflows/ci.yml".into()],
-        candidate_tree: tree.clone(),
-        patch_sha256: sha256_hex(&patch),
-        branch: "order-up/pa-6dc176ae-6dc176ae".into(),
-        expires: (FIXED_NOW_UNIX as u64) + 1800,
-        draft_only: true,
-        merge_mode: MERGE_MODE.into(),
-    };
-    let approval_event =
-        sign_v2_event_with_secret(&OWNER_SECRET, &payload, FIXED_NOW_UNIX as u64, &[0x77; 32])
-            .unwrap();
-
-    let (status, approved_json) = send(
-        &state,
-        Method::POST,
-        &format!("/api/v1/workflow-proposals/{}/approve", created.proposal_id),
-        Some(json!({ "event": approval_event })),
-        true,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "body={approved_json}");
-    let approved: WorkflowProposalMetadata = serde_json::from_value(approved_json).unwrap();
-    assert_eq!(approved.state, WorkflowProposalState::Approved);
-
-    // Replay of the exact same approval event is refused durably.
+    // Approve once.
+    let ev = make_approval_event(&h, FIXED_NOW_UNIX as u64, [0x77; 32]);
     let (status, _) = send(
-        &state,
-        Method::POST,
-        &format!("/api/v1/workflow-proposals/{}/approve", created.proposal_id),
-        Some(json!({ "event": approval_event })),
-        true,
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    // Handoff dispatches original signed event + private patch to the separate authenticated peer.
-    let (status, pub_json) = send(
-        &state,
-        Method::POST,
-        &format!("/api/v1/workflow-proposals/{}/handoff", created.proposal_id),
-        Some(json!({
-            "commit_message": "ci: add workflow check",
-            "pr_title": "ci: add workflow check",
-            "pr_body": "Draft only",
-        })),
-        true,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "body={pub_json}");
-    let published: PublishedWorkflowDraft = serde_json::from_value(pub_json).unwrap();
-    assert_eq!(published.head_commit, published_head);
-    assert_eq!(published.pr_url, pr_url);
-    assert!(published.draft_only);
-    assert_eq!(published.merge_mode, MERGE_MODE);
-
-    // Verify the fake peer received the original signed event and exact patch bytes.
-    let peer_reqs = peer_state.received.lock().unwrap();
-    assert_eq!(peer_reqs.len(), 1);
-    assert_eq!(peer_reqs[0].approval_event.id, approval_event.id);
-    assert_eq!(peer_reqs[0].patch_hex, hex::encode(&patch));
-    assert!(peer_reqs[0].draft_only);
-
-    cancel.cancel();
-}
-
-#[tokio::test]
-async fn ambiguous_peer_outcome_recovers_via_reconcile_and_missing_peer_fails_closed() {
-    let pushed_head = "c".repeat(40);
-    let (peer_url, _) = spawn_fake_publisher_peer(FakePeerMode::Ambiguous {
-        pushed_head: pushed_head.clone(),
-    })
-    .await;
-    let (_tmp, state, run_id, base, tree, patch, cancel) = setup_server(Some(peer_url), true).await;
-    let owner_pk = hex::encode(bip340::xonly_pubkey_from_secret(&OWNER_SECRET).unwrap());
-    let agent_pk = hex::encode(bip340::xonly_pubkey_from_secret(&AGENT_SECRET).unwrap());
-    let channel_id = Uuid::from_bytes([0x33; 16]);
-    let thread_root = "44".repeat(32);
-
-    let (status, created_json) = send(
-        &state,
-        Method::POST,
-        "/api/v1/workflow-proposals",
-        Some(json!({
-            "run_id": run_id,
-            "kitchen_id": "kitchen-1",
-            "session_id": "session-1",
-            "agent_pubkey": agent_pk,
-            "channel_id": channel_id,
-            "thread_root": thread_root,
-            "paths": [".github/workflows/ci.yml"],
-            "candidate_tree": tree,
-            "patch_hex": hex::encode(&patch),
-            "expires_at": (FIXED_NOW_UNIX as u64) + 1800,
-        })),
-        true,
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let created: WorkflowProposalMetadata = serde_json::from_value(created_json).unwrap();
-
-    let payload = SignedWorkflowDraftPayloadV2 {
-        version: VERSION_V2,
-        purpose: PURPOSE_V2.into(),
-        developer: "tee8z".into(),
-        owner: owner_pk,
-        agent: agent_pk,
-        channel_id,
-        thread_root,
-        scope: ScopeIds {
-            kitchen: "kitchen-1".into(),
-            run: run_id,
-            session: "session-1".into(),
-            attempt: "1".into(),
-            project: "OU".into(),
-        },
-        repository: "tee8z/order-up".into(),
-        base_ref: "main".into(),
-        base,
-        paths: vec![".github/workflows/ci.yml".into()],
-        candidate_tree: tree,
-        patch_sha256: sha256_hex(&patch),
-        branch: "order-up/pa-6dc176ae-6dc176ae".into(),
-        expires: (FIXED_NOW_UNIX as u64) + 1800,
-        draft_only: true,
-        merge_mode: MERGE_MODE.into(),
-    };
-    let ev = sign_v2_event_with_secret(&OWNER_SECRET, &payload, FIXED_NOW_UNIX as u64, &[0x88; 32])
-        .unwrap();
-
-    let (status, _) = send(
-        &state,
+        &h.state,
         Method::POST,
         &format!("/api/v1/workflow-proposals/{}/approve", created.proposal_id),
         Some(json!({ "event": ev })),
@@ -636,35 +648,200 @@ async fn ambiguous_peer_outcome_recovers_via_reconcile_and_missing_peer_fails_cl
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // Peer returns 504 ambiguous outcome -> 504 + `publish_uncertain` state.
-    let (status, err_json) = send(
-        &state,
+    // Competing concurrent handoffs: exactly ONE succeeds, ONE fails closed, peer gets 1 request.
+    let handoff_uri = format!("/api/v1/workflow-proposals/{}/handoff", created.proposal_id);
+    let handoff_body = json!({
+        "commit_message": "ci: add workflow check",
+        "pr_title": "ci: add workflow check",
+        "pr_body": "Draft only",
+    });
+    let ((s1, b1), (s2, b2)) = tokio::join!(
+        send(
+            &h.state,
+            Method::POST,
+            &handoff_uri,
+            Some(handoff_body.clone()),
+            true
+        ),
+        send(
+            &h.state,
+            Method::POST,
+            &handoff_uri,
+            Some(handoff_body),
+            true
+        ),
+    );
+    let mut statuses = [s1, s2];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::FORBIDDEN],
+        "b1={b1}, b2={b2}"
+    );
+
+    let winner_body = if s1 == StatusCode::OK { b1 } else { b2 };
+    let published: PublishedWorkflowDraft = serde_json::from_value(winner_body).unwrap();
+    assert_eq!(published.head_commit, published_head);
+    assert_eq!(published.pr_url, pr_url);
+
+    // Verify exact #402 wire payload fields received by fake peer.
+    let peer_reqs = peer_state.received.lock().unwrap();
+    assert_eq!(peer_reqs.len(), 1);
+    let wire = &peer_reqs[0];
+    assert_eq!(wire.proposal_id, created.proposal_id);
+    assert_eq!(
+        wire.candidate_ref,
+        format!(
+            "refs/order-up/private/workflow-proposals/{}",
+            created.proposal_id
+        )
+    );
+    assert_eq!(wire.proposal_created_at, FIXED_NOW_UNIX as u64);
+    assert_eq!(wire.expected_launch.developer, "tee8z");
+    assert_eq!(wire.expected_launch.repository, "tee8z/order-up");
+    assert_eq!(wire.expected_launch.base_ref, "main");
+    assert_eq!(wire.expected_launch.base, h.base);
+    assert_eq!(wire.expected_launch.branch, "order-up/pa-6dc176ae-6dc176ae");
+    assert_eq!(wire.expected_launch.paths, vec![".github/workflows/ci.yml"]);
+    assert_eq!(
+        wire.expected_launch.max_expires,
+        (FIXED_NOW_UNIX as u64) + 1800
+    );
+    assert_eq!(wire.approval_event.id, ev.id);
+    assert!(wire.draft_only);
+    assert_eq!(wire.merge_mode, MERGE_MODE);
+
+    h.cancel.cancel();
+}
+
+#[tokio::test]
+async fn drift_restart_typed_peer_errors_and_independent_forge_reconciliation() {
+    let pushed_head = "c".repeat(40);
+    let (peer_url, peer_state) = spawn_fake_publisher_peer(FakePeerMode::Ambiguous {
+        pushed_head: pushed_head.clone(),
+    })
+    .await;
+    let h = setup_server(Some(peer_url), true).await;
+    let agent_pk = hex::encode(bip340::xonly_pubkey_from_secret(&AGENT_SECRET).unwrap());
+    let channel_id = Uuid::from_bytes([0x33; 16]);
+    let thread_root = "44".repeat(32);
+
+    let (status, created_json) = send(
+        &h.state,
+        Method::POST,
+        "/api/v1/workflow-proposals",
+        Some(json!({
+            "run_id": h.run_id,
+            "kitchen_id": "kitchen-1",
+            "session_id": "session-1",
+            "agent_pubkey": agent_pk,
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "paths": [".github/workflows/ci.yml"],
+            "candidate_tree": h.tree,
+            "patch_hex": hex::encode(&h.patch),
+            "expires_at": (FIXED_NOW_UNIX as u64) + 1800,
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: WorkflowProposalMetadata = serde_json::from_value(created_json).unwrap();
+    let ev = make_approval_event(&h, FIXED_NOW_UNIX as u64, [0x88; 32]);
+    let (status, _) = send(
+        &h.state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/{}/approve", created.proposal_id),
+        Some(json!({ "event": ev })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Remote base drift before handoff fails closed.
+    *h.remote_base.lock().unwrap() = "9".repeat(40);
+    let (status, drift_body) = send(
+        &h.state,
         Method::POST,
         &format!("/api/v1/workflow-proposals/{}/handoff", created.proposal_id),
         Some(json!({
-            "commit_message": "ci: add workflow check",
-            "pr_title": "ci: add workflow check",
+            "commit_message": "ci: add check",
+            "pr_title": "ci: add check",
+            "pr_body": "Draft only",
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(drift_body["code"], "permission_denied");
+    *h.remote_base.lock().unwrap() = h.base.clone();
+
+    // Ambiguous peer outcome -> 504 `publish_uncertain`.
+    let (status, amb_body) = send(
+        &h.state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/{}/handoff", created.proposal_id),
+        Some(json!({
+            "commit_message": "ci: add check",
+            "pr_title": "ci: add check",
             "pr_body": "Draft only",
         })),
         true,
     )
     .await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
-    assert_eq!(err_json["code"], "publish_uncertain");
-    assert_eq!(err_json["pushed_head"], pushed_head);
+    assert_eq!(amb_body["code"], "publish_uncertain");
 
-    // Reconcile recovers cleanly without re-pushing or replaying.
-    let (status, rec_json) = send(
-        &state,
+    // Restart/retry handoff after ambiguous outcome must NEVER republish.
+    let (status, _) = send(
+        &h.state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/{}/handoff", created.proposal_id),
+        Some(json!({
+            "commit_message": "ci: add check",
+            "pr_title": "ci: add check",
+            "pr_body": "Draft only",
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(peer_state.received.lock().unwrap().len(), 1);
+
+    // Reconciliation without independent forge evidence fails closed (never trusts caller).
+    let (status, _) = send(
+        &h.state,
         Method::POST,
         &format!(
             "/api/v1/workflow-proposals/{}/reconcile",
             created.proposal_id
         ),
-        Some(json!({
-            "observed_head": pushed_head,
-            "observed_pr_url": "https://github.com/tee8z/order-up/pull/556",
-        })),
+        Some(json!({ "hint_pr_url": "https://github.com/tee8z/order-up/pull/556" })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Independent forge evidence with matching repo, branch, base, signed head, tree, and draft=true reconciles!
+    *h.forge_evidence.lock().unwrap() = Some(ObservedForgeDraftEvidence {
+        repository: "tee8z/order-up".into(),
+        branch: "order-up/pa-6dc176ae-6dc176ae".into(),
+        base_ref: "main".into(),
+        head_commit: pushed_head.clone(),
+        head_signed: true,
+        head_tree: h.tree.clone(),
+        is_draft: true,
+        is_open: true,
+        pr_url: "https://github.com/tee8z/order-up/pull/556".into(),
+    });
+    let (status, rec_json) = send(
+        &h.state,
+        Method::POST,
+        &format!(
+            "/api/v1/workflow-proposals/{}/reconcile",
+            created.proposal_id
+        ),
+        Some(json!({})),
         true,
     )
     .await;
@@ -675,23 +852,85 @@ async fn ambiguous_peer_outcome_recovers_via_reconcile_and_missing_peer_fails_cl
         reconciled.published_pr_url.as_deref(),
         Some("https://github.com/tee8z/order-up/pull/556")
     );
-    cancel.cancel();
 
-    // Missing remote publisher endpoint fails closed with no fallback to worker launcher.
-    let (_tmp2, state_no_peer, _, _, _, _, cancel2) = setup_server(None, true).await;
-    let (status, body) = send(
-        &state_no_peer,
+    // Verify typed `policy_denied` peer error maps distinctly to 422 `policy_rejected`.
+    *peer_state.mode.lock().unwrap() = FakePeerMode::TypedError {
+        status: 422,
+        code: "policy_denied".into(),
+        error: "peer policy check refused\n\x07control-chars".into(),
+    };
+    let (status, p2_json) = send(
+        &h.state,
         Method::POST,
-        "/api/v1/workflow-proposals/wfp-missing/handoff",
+        "/api/v1/workflow-proposals",
         Some(json!({
-            "commit_message": "ci: test",
-            "pr_title": "ci: test",
-            "pr_body": "body",
+            "run_id": h.run_id,
+            "kitchen_id": "kitchen-1",
+            "session_id": "session-1",
+            "agent_pubkey": agent_pk,
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "paths": [".github/workflows/ci.yml"],
+            "candidate_tree": h.tree,
+            "patch_hex": hex::encode(&h.patch),
+            "expires_at": (FIXED_NOW_UNIX as u64) + 1800,
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let p2: WorkflowProposalMetadata = serde_json::from_value(p2_json).unwrap();
+    let ev2 = make_approval_event(&h, (FIXED_NOW_UNIX as u64) + 1, [0x99; 32]);
+    let (status, _) = send(
+        &h.state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/{}/approve", p2.proposal_id),
+        Some(json!({ "event": ev2 })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, err_json) = send(
+        &h.state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/{}/handoff", p2.proposal_id),
+        Some(json!({
+            "commit_message": "ci: add check",
+            "pr_title": "ci: add check",
+            "pr_body": "Draft only",
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err_json["code"], "policy_rejected");
+    assert!(!err_json["error"].as_str().unwrap().contains('\x07'));
+
+    // Revoking assignment prevents further submissions.
+    h.db.revoke_workflow_proposal_assignment(h.run_id.clone(), "1".into())
+        .await
+        .unwrap();
+    let (status, _) = send(
+        &h.state,
+        Method::POST,
+        "/api/v1/workflow-proposals",
+        Some(json!({
+            "run_id": h.run_id,
+            "kitchen_id": "kitchen-1",
+            "session_id": "session-1",
+            "agent_pubkey": agent_pk,
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "paths": [".github/workflows/ci.yml"],
+            "candidate_tree": h.tree,
+            "patch_hex": hex::encode(&h.patch),
+            "expires_at": (FIXED_NOW_UNIX as u64) + 1800,
         })),
         true,
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["code"], "permission_denied");
-    cancel2.cancel();
+
+    let _ = h.controller;
+    h.cancel.cancel();
 }

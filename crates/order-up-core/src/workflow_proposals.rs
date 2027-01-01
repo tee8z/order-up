@@ -164,6 +164,7 @@ pub enum WorkflowProposalState {
     Proposed,
     Verified,
     Approved,
+    Publishing,
     Published,
     PublishUncertain,
     Failed,
@@ -176,6 +177,7 @@ impl WorkflowProposalState {
             Self::Proposed => "proposed",
             Self::Verified => "verified",
             Self::Approved => "approved",
+            Self::Publishing => "publishing",
             Self::Published => "published",
             Self::PublishUncertain => "publish_uncertain",
             Self::Failed => "failed",
@@ -188,6 +190,7 @@ impl WorkflowProposalState {
             "proposed" => Some(Self::Proposed),
             "verified" => Some(Self::Verified),
             "approved" => Some(Self::Approved),
+            "publishing" => Some(Self::Publishing),
             "published" => Some(Self::Published),
             "publish_uncertain" => Some(Self::PublishUncertain),
             "failed" => Some(Self::Failed),
@@ -1011,6 +1014,36 @@ fn check_timestamps(
         }
     }
     Ok(())
+}
+
+/// Trusted controller assignment binding an active run/attempt, job session,
+/// agent, channel, thread, base commit, managed branch, and exact owner-approved
+/// path scope before any worker proposal can be accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowProposalAssignment {
+    pub run_id: String,
+    pub attempt: String,
+    pub target_id: String,
+    pub kitchen_id: String,
+    pub session_id: String,
+    pub agent_pubkey: String,
+    pub channel_id: Uuid,
+    pub thread_root: String,
+    pub repository: String,
+    pub base_ref: String,
+    pub base: String,
+    pub branch: String,
+    /// Exact sorted unique paths authorized for this isolated assignment.
+    pub allowed_paths: Vec<String>,
+    pub expires_at: u64,
+    pub active: bool,
+}
+
+/// Validates a canonical proposal ID (`wfp-` followed by 32 lowercase hex chars).
+pub fn is_valid_proposal_id(s: &str) -> bool {
+    s.strip_prefix("wfp-")
+        .is_some_and(|rest| is_lower_hex(rest, 32))
 }
 
 /// Recoverable private candidate reference persisted for a workflow proposal.

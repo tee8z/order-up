@@ -21,7 +21,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use order_up_controller::workflow_proposals::{
-    PublishedWorkflowDraft, PublisherFailure, SignedDraftPublishPermit, SignedDraftPublisher,
+    HttpTrustedWorkflowPublisher, ObservedForgeDraftEvidence, PublishedWorkflowDraft,
+    PublisherFailure, ReadOnlyForgeEvidence, SignedDraftPublishPermit, SignedDraftPublisher,
     WorkerProposalSubmission, WorkflowProposalControllerConfig, WorkflowProposalCoordinator,
     WorkflowProposalCoordinatorError,
 };
@@ -429,6 +430,7 @@ async fn positive_mocked_end_to_end_flow_and_existing_workflow_edit() {
             "proposal_created",
             "candidate_verified",
             "approval_consumed",
+            "publish_claimed",
             "draft_published"
         ]
     );
@@ -1125,16 +1127,83 @@ async fn enforces_default_off_ordinary_restrictions_and_typed_publisher_failure_
         .await
         .is_err());
 
-    // Operator reconciles observed remote PR URL and head without re-pushing.
-    let reconciled = coord
-        .reconcile_ambiguous_publication(
-            &amb_prop.proposal_id,
-            &pushed_sha,
-            "https://github.com/tee8z/order-up/pull/1001",
-            now + 15,
-        )
+    // HTTPS-only enforced by production constructor (rejects both external and loopback http://).
+    assert!(HttpTrustedWorkflowPublisher::new(
+        "http://example.com".into(),
+        std::path::PathBuf::from("/tmp/token")
+    )
+    .is_err());
+    assert!(HttpTrustedWorkflowPublisher::new(
+        "http://127.0.0.1:8080".into(),
+        std::path::PathBuf::from("/tmp/token")
+    )
+    .is_err());
+
+    // Independent read-only forge evidence rejects forged/unsigned/wrong-tree/non-draft evidence,
+    // and reconciles cleanly when all invariants match.
+    struct FakeForge(Option<ObservedForgeDraftEvidence>);
+    #[async_trait]
+    impl ReadOnlyForgeEvidence for FakeForge {
+        async fn observe_draft_pr(
+            &self,
+            _repository: &str,
+            _branch: &str,
+            _expected_pr_url: Option<&str>,
+        ) -> Result<Option<ObservedForgeDraftEvidence>, String> {
+            Ok(self.0.clone())
+        }
+    }
+
+    // Unsigned commit rejected.
+    let bad_forge = FakeForge(Some(ObservedForgeDraftEvidence {
+        repository: "tee8z/order-up".into(),
+        branch: expected_branch_for_run(&run),
+        base_ref: "main".into(),
+        head_commit: pushed_sha.clone(),
+        head_signed: false,
+        head_tree: tree.clone(),
+        is_draft: true,
+        is_open: true,
+        pr_url: "https://github.com/tee8z/order-up/pull/1001".into(),
+    }));
+    assert!(coord
+        .reconcile_with_forge_evidence(&amb_prop.proposal_id, &bad_forge, None, now + 13)
         .await
-        .expect("reconcile ambiguous publish");
+        .is_err());
+
+    // Wrong tree rejected.
+    let wrong_tree_forge = FakeForge(Some(ObservedForgeDraftEvidence {
+        repository: "tee8z/order-up".into(),
+        branch: expected_branch_for_run(&run),
+        base_ref: "main".into(),
+        head_commit: pushed_sha.clone(),
+        head_signed: true,
+        head_tree: "0".repeat(40),
+        is_draft: true,
+        is_open: true,
+        pr_url: "https://github.com/tee8z/order-up/pull/1001".into(),
+    }));
+    assert!(coord
+        .reconcile_with_forge_evidence(&amb_prop.proposal_id, &wrong_tree_forge, None, now + 14)
+        .await
+        .is_err());
+
+    // Valid independent forge evidence reconciles cleanly without re-pushing or replaying.
+    let good_forge = FakeForge(Some(ObservedForgeDraftEvidence {
+        repository: "tee8z/order-up".into(),
+        branch: expected_branch_for_run(&run),
+        base_ref: "main".into(),
+        head_commit: pushed_sha.clone(),
+        head_signed: true,
+        head_tree: tree.clone(),
+        is_draft: true,
+        is_open: true,
+        pr_url: "https://github.com/tee8z/order-up/pull/1001".into(),
+    }));
+    let reconciled = coord
+        .reconcile_with_forge_evidence(&amb_prop.proposal_id, &good_forge, None, now + 15)
+        .await
+        .expect("reconcile ambiguous publish with independent forge evidence");
     assert_eq!(reconciled.state, WorkflowProposalState::Published);
     assert_eq!(
         reconciled.published_pr_url.as_deref(),

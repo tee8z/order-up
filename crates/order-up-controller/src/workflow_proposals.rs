@@ -1,27 +1,20 @@
-//! Controller-side orchestration and trusted publisher client for
-//! owner-authorized workflow draft proposals.
+//! Controller-side orchestration, trusted publisher client, and read-only
+//! forge reconciliation for owner-authorized workflow draft proposals.
 //!
 //! Enforces:
 //! - Default-off fail-closed gating (both controller and target must opt in).
-//! - Authoritative controller run/attempt, target, base, and managed branch
-//!   binding (workers cannot supply authority, owner, or publish flags).
-//! - Strict authority separation:
-//!   - Worker: submits bounded candidate patch, paths, and tree digest only.
-//!   - Observer ([`WorkflowProposalObserver`]): sanitized metadata & audit ONLY
-//!     (never accesses raw patch bytes or raw approval payloads).
-//!   - Verifier: restricted patch retrieval + independent complete diff
-//!     validation + structural YAML policy review -> [`VerifiedWorkflowCandidate`].
-//!   - Owner Approval Gate: verifies post-proposal authentic owner-signed
-//!     `kind: 24212` v2 event, durably consumes `event_id` once, and retains
-//!     the original signed event JSON for independent publisher verification ->
-//!     [`ConsumedWorkflowDraftApproval`].
-//!   - Trusted Signed Draft Publisher ([`SignedDraftPublisher`] /
-//!     [`HttpTrustedWorkflowPublisher`]): requires [`SignedDraftPublishPermit`]
-//!     carrying BOTH linear proofs plus the original signed event and private
-//!     patch bytes; never falls back to worker launchers.
-//! - Ambiguous publish outcome handling (`PublishUncertain`) with safe
-//!   reconciliation without re-pushing or replaying consumed approvals.
+//! - Trusted assignment binding for active run/attempt, session, agent,
+//!   channel, thread, base, managed branch, and exact approved paths.
+//! - Denied proposals remain recoverable for restricted review with zero
+//!   publication capability.
+//! - Atomic single-flight claim (`approved -> publishing`) before any
+//!   publisher I/O so concurrent requests and restarts never republish.
+//! - HTTPS-only publisher transport with no redirects in production
+//!   (loopback HTTP gated strictly to `test`/`test-support`).
+//! - Independent read-only forge evidence required for reconciliation of
+//!   uncertain outcomes (never trusting caller-provided URL/OID alone).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -34,16 +27,16 @@ use order_up_core::config::TargetProfile;
 use order_up_core::model::RunRow;
 use order_up_core::workflow_proposals::{
     expected_branch_for_run, is_lower_hex, is_valid_base_ref, is_valid_branch, is_valid_oid,
-    is_valid_repository, is_valid_run_id, is_valid_sha256, sha256_hex, validate_v2_paths,
-    verify_v2_event, ConsumedWorkflowDraftApproval, ExpectedWorkflowDraftV2,
+    is_valid_proposal_id, is_valid_repository, is_valid_run_id, is_valid_sha256, sha256_hex,
+    validate_v2_paths, verify_v2_event, ConsumedWorkflowDraftApproval, ExpectedWorkflowDraftV2,
     NostrWorkflowDraftEvent, ScopeIds, VerifiedWorkflowDraftPayload, WorkflowCandidateRef,
-    WorkflowDraftError, WorkflowProposalActorRole, WorkflowProposalAuditEntry,
-    WorkflowProposalFailureKind, WorkflowProposalMetadata, WorkflowProposalRecord,
-    WorkflowProposalState, MAX_LIFETIME_SECS, MAX_PATCH_BYTES, MERGE_MODE,
+    WorkflowDraftError, WorkflowProposalActorRole, WorkflowProposalAssignment,
+    WorkflowProposalAuditEntry, WorkflowProposalFailureKind, WorkflowProposalMetadata,
+    WorkflowProposalRecord, WorkflowProposalState, MAX_LIFETIME_SECS, MAX_PATCH_BYTES, MERGE_MODE,
 };
 use order_up_db::{
-    ConsumeApprovalEventOutcome, CreateWorkflowProposalRequest, OrderUpReadDb, OrderUpWriteDb,
-    RestrictedWorkflowProposalBundle,
+    ClaimPublishOutcome, ConsumeApprovalEventOutcome, CreateWorkflowProposalRequest, OrderUpReadDb,
+    OrderUpWriteDb, RestrictedWorkflowProposalBundle,
 };
 use order_up_policy::workflow_proposals::{
     validate_workflow_candidate_diff, VerifiedWorkflowCandidate, WorkflowPolicyViolation,
@@ -62,8 +55,7 @@ pub struct WorkflowProposalControllerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrolled_owner_pubkey: Option<String>,
     /// Base URL of the separate authenticated trusted publisher peer
-    /// (e.g. `https://workflow-publisher.internal:8443`). Never falls back to
-    /// worker launchers when absent.
+    /// (`https://...` required in production; never falls back to worker launchers).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publisher_url: Option<String>,
     /// Path to a dedicated bearer token file for the trusted publisher peer
@@ -105,7 +97,7 @@ impl WorkflowProposalControllerConfig {
 
     /// Constructs the concrete authenticated HTTP trusted publisher client when
     /// both `publisher_url` and `publisher_token_file` are explicitly configured.
-    /// Fails closed (returns `Err`) if either is absent—no fallback to worker launchers.
+    /// Production builds require `https://` with redirects disabled.
     pub fn build_http_publisher(&self) -> Result<HttpTrustedWorkflowPublisher, String> {
         let url = self
             .publisher_url
@@ -119,6 +111,10 @@ impl WorkflowProposalControllerConfig {
         let token_file = self.publisher_token_file.clone().ok_or_else(|| {
             "trusted workflow publisher bearer token file is not configured".to_owned()
         })?;
+        #[cfg(any(test, feature = "test-support"))]
+        if url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") {
+            return HttpTrustedWorkflowPublisher::new_loopback_for_test(url.to_owned(), token_file);
+        }
         HttpTrustedWorkflowPublisher::new(url.to_owned(), token_file)
     }
 }
@@ -142,8 +138,9 @@ pub struct WorkerProposalSubmission {
 }
 
 /// Untrusted worker-supplied fields for authoritative controller submission.
-/// Controller supplies `run`, `attempt`, `target_id`, `repository`, `base_ref`,
-/// `base`, `branch`, `developer`, and `owner_pubkey` authoritatively.
+/// Controller derives `run`, `attempt`, `target_id`, `repository`, `base_ref`,
+/// `base`, `branch`, `developer`, `owner_pubkey`, and exact `allowed_paths`
+/// authoritatively from controller DB and trusted assignment records.
 #[derive(Debug, Clone)]
 pub struct AuthoritativeProposalInput {
     pub kitchen_id: String,
@@ -157,11 +154,62 @@ pub struct AuthoritativeProposalInput {
     pub expires_at: u64,
 }
 
-/// Typed publisher failure preserving recoverability (e.g. `pushed_head` when
-/// branch push succeeded before draft PR creation failed, or `Ambiguous` on
-/// transport timeout/unknown outcome).
+/// Optional trusted private artifact transport for reading candidate patch bytes
+/// directly from an assigned job's private artifact store rather than untrusted
+/// worker message text.
+#[async_trait]
+pub trait PrivateCandidateArtifactSource: Send + Sync {
+    async fn fetch_private_patch(
+        &self,
+        assignment: &WorkflowProposalAssignment,
+        artifact_ref: &str,
+    ) -> Result<Vec<u8>, String>;
+}
+
+/// Independent read-only checker verifying the current remote base commit OID
+/// at handoff time (fail closed on drift or unavailability).
+#[async_trait]
+pub trait RemoteBaseChecker: Send + Sync {
+    async fn current_remote_base(&self, repository: &str, base_ref: &str)
+        -> Result<String, String>;
+}
+
+/// Independent read-only forge observation of a candidate draft PR used to
+/// reconcile ambiguous publish outcomes without trusting caller-supplied URLs or OIDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedForgeDraftEvidence {
+    pub repository: String,
+    pub branch: String,
+    pub base_ref: String,
+    pub head_commit: String,
+    pub head_signed: bool,
+    pub head_tree: String,
+    pub is_draft: bool,
+    pub is_open: bool,
+    pub pr_url: String,
+}
+
+/// Independent read-only forge query boundary for safe reconciliation of
+/// `publishing` / `publish_uncertain` / `failed` proposals.
+#[async_trait]
+pub trait ReadOnlyForgeEvidence: Send + Sync {
+    async fn observe_draft_pr(
+        &self,
+        repository: &str,
+        branch: &str,
+        expected_pr_url: Option<&str>,
+    ) -> Result<Option<ObservedForgeDraftEvidence>, String>;
+}
+
+/// Typed publisher failure preserving recoverability and distinct failure classes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublisherFailure {
+    Policy {
+        detail: String,
+    },
+    Permission {
+        detail: String,
+    },
     Sign {
         detail: String,
     },
@@ -181,6 +229,8 @@ pub enum PublisherFailure {
 impl PublisherFailure {
     pub fn failure_kind(&self) -> WorkflowProposalFailureKind {
         match self {
+            Self::Policy { .. } => WorkflowProposalFailureKind::Policy,
+            Self::Permission { .. } => WorkflowProposalFailureKind::Permission,
             Self::Sign { .. } => WorkflowProposalFailureKind::Sign,
             Self::Push { .. } => WorkflowProposalFailureKind::Push,
             Self::PullRequest { .. } | Self::Ambiguous { .. } => {
@@ -191,7 +241,9 @@ impl PublisherFailure {
 
     pub fn detail(&self) -> &str {
         match self {
-            Self::Sign { detail }
+            Self::Policy { detail }
+            | Self::Permission { detail }
+            | Self::Sign { detail }
             | Self::Push { detail }
             | Self::PullRequest { detail, .. }
             | Self::Ambiguous { detail, .. } => detail,
@@ -203,7 +255,10 @@ impl PublisherFailure {
             Self::PullRequest { pushed_head, .. } | Self::Ambiguous { pushed_head, .. } => {
                 pushed_head.as_deref()
             }
-            Self::Sign { .. } | Self::Push { .. } => None,
+            Self::Policy { .. }
+            | Self::Permission { .. }
+            | Self::Sign { .. }
+            | Self::Push { .. } => None,
         }
     }
 
@@ -212,8 +267,9 @@ impl PublisherFailure {
     }
 }
 
-/// Output of a successful signed draft publication.
+/// Output of a successful signed draft publication (`HTTP 200`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PublishedWorkflowDraft {
     pub head_commit: String,
     pub pr_url: String,
@@ -222,11 +278,7 @@ pub struct PublishedWorkflowDraft {
 }
 
 /// Authenticated controller API request to submit a workflow proposal for an
-/// existing authoritative run.
-///
-/// Intentionally excludes `repository`, `base_ref`, `base`, `branch`, `target_id`,
-/// `attempt`, `developer`, `owner`, and any approval boolean so workers cannot
-/// supply authority.
+/// existing authoritative run and active trusted assignment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SubmitWorkflowProposalRequest {
@@ -238,7 +290,11 @@ pub struct SubmitWorkflowProposalRequest {
     pub thread_root: String,
     pub paths: Vec<String>,
     pub candidate_tree: String,
-    pub patch_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_hex: Option<String>,
+    /// Optional private job artifact reference resolved via trusted transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_ref: Option<String>,
     pub expires_at: u64,
 }
 
@@ -261,12 +317,13 @@ pub struct HandoffWorkflowProposalRequest {
 }
 
 /// Authenticated controller API request to reconcile an ambiguous publish
-/// outcome once the remote draft PR and signed head are confirmed externally.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// outcome using independent read-only forge evidence (optional hint URL only;
+/// never trusted as proof).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReconcileWorkflowProposalRequest {
-    pub observed_head: String,
-    pub observed_pr_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint_pr_url: Option<String>,
 }
 
 /// Sanitized Observer API response for `GET /api/v1/workflow-proposals/{id}`.
@@ -277,30 +334,40 @@ pub struct WorkflowProposalDetailResponse {
     pub audit: Vec<WorkflowProposalAuditEntry>,
 }
 
-/// Linear non-`Clone` publication permit constructed ONLY by consuming BOTH:
-/// 1. [`VerifiedWorkflowCandidate`] (from independent diff & policy review)
-/// 2. [`ConsumedWorkflowDraftApproval`] (from authentic, post-proposal, durably
-///    consumed owner-signed `kind: 24212` v2 approval)
-///
-/// Carries the original signed `NostrWorkflowDraftEvent` and private patch bytes
-/// so the separate trusted publisher can independently verify the signature,
-/// patch digest, and tree before signing/pushing. Never passes a normalized
-/// worker object as proof.
+/// Trusted controller launch expectations transmitted alongside the original
+/// signed `kind: 24212` event so the remote trusted publisher can independently
+/// verify every bound field against controller records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedPublisherExpectedLaunch {
+    pub developer: String,
+    pub owner: String,
+    pub agent: String,
+    pub channel_id: Uuid,
+    pub thread_root: String,
+    pub scope: ScopeIds,
+    pub repository: String,
+    pub base_ref: String,
+    pub base: String,
+    pub branch: String,
+    pub paths: Vec<String>,
+    pub max_expires: u64,
+}
+
+/// Linear non-`Clone` publication permit constructed ONLY after:
+/// 1. Independent diff + structural YAML verification (`VerifiedWorkflowCandidate`)
+/// 2. Durable single-use owner approval consumption (`ConsumedWorkflowDraftApproval`)
+/// 3. Atomic single-flight DB claim (`approved -> publishing`)
 #[derive(Debug)]
 pub struct SignedDraftPublishPermit {
     proposal_id: String,
-    repository: String,
-    base_ref: String,
-    base: String,
-    branch: String,
-    paths: Vec<String>,
+    proposal_created_at: u64,
+    expected_launch: TrustedPublisherExpectedLaunch,
     candidate_ref: String,
     candidate_tree: String,
     patch_sha256: String,
     retained_patch: Vec<u8>,
     approval_event: NostrWorkflowDraftEvent,
-    owner_pubkey: String,
-    expires_at: u64,
     draft_only: bool,
     merge_mode: String,
     commit_message: String,
@@ -313,24 +380,32 @@ impl SignedDraftPublishPermit {
         &self.proposal_id
     }
 
+    pub fn proposal_created_at(&self) -> u64 {
+        self.proposal_created_at
+    }
+
+    pub fn expected_launch(&self) -> &TrustedPublisherExpectedLaunch {
+        &self.expected_launch
+    }
+
     pub fn repository(&self) -> &str {
-        &self.repository
+        &self.expected_launch.repository
     }
 
     pub fn base_ref(&self) -> &str {
-        &self.base_ref
+        &self.expected_launch.base_ref
     }
 
     pub fn base(&self) -> &str {
-        &self.base
+        &self.expected_launch.base
     }
 
     pub fn branch(&self) -> &str {
-        &self.branch
+        &self.expected_launch.branch
     }
 
     pub fn paths(&self) -> &[String] {
-        &self.paths
+        &self.expected_launch.paths
     }
 
     pub fn candidate_ref(&self) -> &str {
@@ -358,11 +433,11 @@ impl SignedDraftPublishPermit {
     }
 
     pub fn owner_pubkey(&self) -> &str {
-        &self.owner_pubkey
+        &self.expected_launch.owner
     }
 
-    pub fn expires_at(&self) -> u64 {
-        self.expires_at
+    pub fn max_expires(&self) -> u64 {
+        self.expected_launch.max_expires
     }
 
     pub fn draft_only(&self) -> bool {
@@ -395,11 +470,8 @@ pub trait SignedDraftPublisher: Send + Sync {
     ) -> Result<PublishedWorkflowDraft, PublisherFailure>;
 }
 
-/// Wire request sent to the separate authenticated trusted publisher peer
+/// Exact wire request sent to the separate authenticated trusted publisher peer
 /// (`POST /v1/workflow-proposals/publish`).
-///
-/// Carries the original owner-signed `kind: 24212` Nostr event plus private
-/// retained patch bytes (hex-encoded) for independent remote verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrustedPublisherHttpRequest {
@@ -409,6 +481,8 @@ pub struct TrustedPublisherHttpRequest {
     pub patch_sha256: String,
     pub patch_hex: String,
     pub approval_event: NostrWorkflowDraftEvent,
+    pub proposal_created_at: u64,
+    pub expected_launch: TrustedPublisherExpectedLaunch,
     pub commit_message: String,
     pub pr_title: String,
     pub pr_body: String,
@@ -416,8 +490,9 @@ pub struct TrustedPublisherHttpRequest {
     pub merge_mode: String,
 }
 
-/// Wire error response returned by the trusted publisher peer.
+/// Typed peer error payload returned by the trusted publisher peer.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TrustedPublisherErrorBody {
     #[serde(default)]
     code: String,
@@ -427,9 +502,8 @@ struct TrustedPublisherErrorBody {
     pushed_head: Option<String>,
 }
 
-/// Concrete authenticated HTTP client for a separate trusted workflow publisher
-/// service. Reads its dedicated bearer token per request and never falls back
-/// to worker launchers.
+/// Concrete authenticated HTTP client for the separate trusted workflow
+/// publisher peer. Enforces `https://` with redirects disabled in production.
 #[derive(Debug, Clone)]
 pub struct HttpTrustedWorkflowPublisher {
     endpoint_url: String,
@@ -438,17 +512,34 @@ pub struct HttpTrustedWorkflowPublisher {
 }
 
 impl HttpTrustedWorkflowPublisher {
+    /// Production constructor: enforces `https://` only with redirects disabled.
     pub fn new(base_url: String, token_file: PathBuf) -> Result<Self, String> {
+        let trimmed = base_url.trim().trim_end_matches('/');
+        if !trimmed.starts_with("https://") {
+            return Err(
+                "trusted workflow publisher URL must use https:// in production".to_owned(),
+            );
+        }
+        Self::build(trimmed, token_file)
+    }
+
+    /// Isolated test constructor allowing loopback `http://127.0.0.1` or
+    /// `http://localhost` only when compiled with `test` or `test-support`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_loopback_for_test(base_url: String, token_file: PathBuf) -> Result<Self, String> {
         let trimmed = base_url.trim().trim_end_matches('/');
         if !(trimmed.starts_with("https://")
             || trimmed.starts_with("http://127.0.0.1")
             || trimmed.starts_with("http://localhost"))
         {
             return Err(
-                "trusted workflow publisher URL must use https:// (or loopback http:// for isolated tests)"
-                    .to_owned(),
+                "isolated test publisher URL must use https:// or loopback http://".to_owned(),
             );
         }
+        Self::build(trimmed, token_file)
+    }
+
+    fn build(trimmed: &str, token_file: PathBuf) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(60))
@@ -462,17 +553,32 @@ impl HttpTrustedWorkflowPublisher {
     }
 
     fn read_bearer_token(&self) -> Result<String, PublisherFailure> {
-        let raw =
-            std::fs::read_to_string(&self.token_file).map_err(|_| PublisherFailure::Sign {
+        let raw = std::fs::read_to_string(&self.token_file).map_err(|_| {
+            PublisherFailure::Permission {
                 detail: "trusted publisher bearer token file unreadable".to_owned(),
-            })?;
+            }
+        })?;
         let token = raw.trim().to_owned();
         if token.is_empty() {
-            return Err(PublisherFailure::Sign {
+            return Err(PublisherFailure::Permission {
                 detail: "trusted publisher bearer token is empty".to_owned(),
             });
         }
         Ok(token)
+    }
+}
+
+fn sanitize_peer_error(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(240)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -482,6 +588,11 @@ impl SignedDraftPublisher for HttpTrustedWorkflowPublisher {
         &self,
         permit: SignedDraftPublishPermit,
     ) -> Result<PublishedWorkflowDraft, PublisherFailure> {
+        if !is_valid_proposal_id(&permit.proposal_id) {
+            return Err(PublisherFailure::Permission {
+                detail: "invalid proposal_id format".to_owned(),
+            });
+        }
         let token = self.read_bearer_token()?;
         let body = TrustedPublisherHttpRequest {
             proposal_id: permit.proposal_id.clone(),
@@ -490,6 +601,8 @@ impl SignedDraftPublisher for HttpTrustedWorkflowPublisher {
             patch_sha256: permit.patch_sha256.clone(),
             patch_hex: hex::encode(&permit.retained_patch),
             approval_event: permit.approval_event.clone(),
+            proposal_created_at: permit.proposal_created_at,
+            expected_launch: permit.expected_launch.clone(),
             commit_message: permit.commit_message.clone(),
             pr_title: permit.pr_title.clone(),
             pr_body: permit.pr_body.clone(),
@@ -504,8 +617,9 @@ impl SignedDraftPublisher for HttpTrustedWorkflowPublisher {
             .json(&body)
             .send()
             .await
-            .map_err(|e| PublisherFailure::Ambiguous {
-                detail: format!("trusted publisher request outcome uncertain: {e}"),
+            .map_err(|_| PublisherFailure::Ambiguous {
+                detail: "trusted publisher transport error; publication outcome uncertain"
+                    .to_owned(),
                 pushed_head: None,
             })?;
 
@@ -513,8 +627,9 @@ impl SignedDraftPublisher for HttpTrustedWorkflowPublisher {
         let text = response
             .text()
             .await
-            .map_err(|e| PublisherFailure::Ambiguous {
-                detail: format!("trusted publisher response body unreadable: {e}"),
+            .map_err(|_| PublisherFailure::Ambiguous {
+                detail: "trusted publisher response unreadable; publication outcome uncertain"
+                    .to_owned(),
                 pushed_head: None,
             })?;
 
@@ -532,14 +647,18 @@ impl SignedDraftPublisher for HttpTrustedWorkflowPublisher {
             .as_ref()
             .map(|b| b.code.clone())
             .unwrap_or_default();
+        let fallback = format!("trusted publisher returned HTTP {}", status.as_u16());
         let detail = err_body
             .as_ref()
-            .map(|b| b.error.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("trusted publisher returned HTTP {}", status.as_u16()));
-        let pushed_head = err_body.and_then(|b| b.pushed_head);
+            .map(|b| sanitize_peer_error(&b.error, &fallback))
+            .unwrap_or(fallback);
+        let pushed_head = err_body
+            .and_then(|b| b.pushed_head)
+            .filter(|h| is_valid_oid(h));
 
         Err(match code.as_str() {
+            "policy_denied" => PublisherFailure::Policy { detail },
+            "permission_denied" => PublisherFailure::Permission { detail },
             "sign_failed" => PublisherFailure::Sign { detail },
             "push_failed" => PublisherFailure::Push { detail },
             "pr_failed" => PublisherFailure::PullRequest {
@@ -550,7 +669,11 @@ impl SignedDraftPublisher for HttpTrustedWorkflowPublisher {
                 detail,
                 pushed_head,
             },
-            _ if status.as_u16() == 504 || status.as_u16() == 503 => PublisherFailure::Ambiguous {
+            _ if status.as_u16() == 401 || status.as_u16() == 403 => {
+                PublisherFailure::Permission { detail }
+            }
+            _ if status.as_u16() == 422 => PublisherFailure::Policy { detail },
+            _ if status.as_u16() == 503 || status.as_u16() == 504 => PublisherFailure::Ambiguous {
                 detail,
                 pushed_head,
             },
@@ -650,7 +773,6 @@ impl WorkflowProposalObserver {
         Self { read_db }
     }
 
-    /// Returns sanitized proposal metadata ONLY (never patch bytes).
     pub async fn get_proposal(
         &self,
         proposal_id: &str,
@@ -684,8 +806,6 @@ impl WorkflowProposalObserver {
     }
 }
 
-/// Restricted patch & signed-event accessor strictly private to Verifier and
-/// Trusted Publisher paths inside this module (never exposed to observers).
 struct RestrictedProposalAccess<'a> {
     read_db: &'a OrderUpReadDb,
 }
@@ -711,7 +831,8 @@ impl<'a> RestrictedProposalAccess<'a> {
 }
 
 /// Controller coordinator orchestrating the isolated end-to-end workflow
-/// proposal lifecycle with fail-closed gates and full recoverability.
+/// proposal lifecycle with fail-closed gates, single-flight publication
+/// claiming, and independent read-only forge reconciliation.
 pub struct WorkflowProposalCoordinator {
     config: WorkflowProposalControllerConfig,
     db: OrderUpWriteDb,
@@ -737,9 +858,32 @@ impl WorkflowProposalCoordinator {
             .await
     }
 
-    /// Authoritative controller entry point: derives `run`, `attempt`, `target`,
-    /// `repository`, `base_ref`, `base`, and managed `branch` from the controller's
-    /// authoritative [`RunRow`] and [`TargetProfile`] so workers cannot supply authority.
+    /// Registers a trusted controller assignment binding an active run/attempt,
+    /// job session, agent, channel, thread, base, managed branch, and exact
+    /// owner-approved path scope.
+    pub async fn register_assignment(
+        &self,
+        assignment: WorkflowProposalAssignment,
+    ) -> Result<(), WorkflowProposalCoordinatorError> {
+        if validate_v2_paths(&assignment.allowed_paths).is_err() {
+            return Err(WorkflowProposalCoordinatorError::Policy {
+                proposal_id: None,
+                violations: vec![WorkflowPolicyViolation::PathScopeViolation {
+                    path: assignment.allowed_paths.join(", "),
+                    reason: "assignment allowed_paths must be valid sorted v2 paths".to_owned(),
+                }],
+                summary: "invalid assignment allowed_paths".to_owned(),
+            });
+        }
+        self.db
+            .upsert_workflow_proposal_assignment(assignment)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))
+    }
+
+    /// Authoritative controller entry point: requires an active trusted
+    /// [`WorkflowProposalAssignment`] matching the run, active attempt, session,
+    /// agent, channel, thread, base, branch, and exact approved path scope.
     pub async fn propose_for_authoritative_run(
         &self,
         run: &RunRow,
@@ -754,12 +898,65 @@ impl WorkflowProposalCoordinator {
                 reason: "cannot propose workflow for a cancelled run".to_owned(),
             });
         }
+        let attempt_str = run.attempt.to_string();
+        let assignment = self
+            .db
+            .read_handle()
+            .get_workflow_proposal_assignment(&run.id, &attempt_str)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "missing trusted workflow proposal assignment for run/attempt".to_owned(),
+            })?;
+
         let branch = expected_branch_for_run(&run.id);
+        if !assignment.active || now >= assignment.expires_at {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "trusted workflow proposal assignment is inactive or expired".to_owned(),
+            });
+        }
+        if assignment.target_id != run.target_id
+            || assignment.kitchen_id != input.kitchen_id
+            || assignment.session_id != input.session_id
+            || assignment.agent_pubkey != input.agent_pubkey
+            || assignment.channel_id != input.channel_id
+            || assignment.thread_root != input.thread_root
+            || assignment.repository != target.repository
+            || assignment.base_ref != target.branch
+            || assignment.base != current_base
+            || assignment.branch != branch
+        {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "proposal submission does not match trusted controller assignment"
+                    .to_owned(),
+            });
+        }
+
+        let allowed_set: BTreeSet<&str> = assignment
+            .allowed_paths
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if input.paths.is_empty() || !input.paths.iter().all(|p| allowed_set.contains(p.as_str())) {
+            return Err(WorkflowProposalCoordinatorError::Policy {
+                proposal_id: None,
+                violations: vec![WorkflowPolicyViolation::PathScopeViolation {
+                    path: input.paths.join(", "),
+                    reason: "submitted paths exceed exact owner-approved assignment scope"
+                        .to_owned(),
+                }],
+                summary: "submitted paths exceed assignment scope".to_owned(),
+            });
+        }
+
         let scope = ScopeIds {
             kitchen: input.kitchen_id,
             run: run.id.clone(),
             session: input.session_id,
-            attempt: run.attempt.to_string(),
+            attempt: attempt_str,
             project: target.project.clone(),
         };
         let submission = WorkerProposalSubmission {
@@ -775,7 +972,7 @@ impl WorkflowProposalCoordinator {
             paths: input.paths,
             candidate_tree: input.candidate_tree,
             retained_patch: input.retained_patch,
-            expires_at: input.expires_at,
+            expires_at: input.expires_at.min(assignment.expires_at),
         };
         self.propose_candidate(target, submission, now).await
     }
@@ -932,6 +1129,8 @@ impl WorkflowProposalCoordinator {
 
     /// Step 2 (Verifier authority): Uses restricted patch access to run
     /// independent complete diff validation and structural YAML policy review.
+    /// Denied proposals remain recoverable for restricted review with zero
+    /// publication capability.
     pub async fn verify_proposal(
         &self,
         runner: &dyn CommandRunner,
@@ -1026,7 +1225,7 @@ impl WorkflowProposalCoordinator {
     /// Step 3 (Owner Approval Gate): Verifies an authentic owner-signed `kind: 24212`
     /// v2 event created at or after proposal creation, durably consumes its unique
     /// event ID once, and persists the original signed event JSON for the trusted
-    /// publisher.
+    /// publisher. Refuses policy-denied proposals (zero publication capability).
     pub async fn verify_and_consume_owner_approval(
         &self,
         target: &TargetProfile,
@@ -1052,6 +1251,15 @@ impl WorkflowProposalCoordinator {
                 proposal_id: Some(proposal_id.to_owned()),
                 reason: "workflow proposal not found".to_owned(),
             })?;
+
+        if proposal.state == WorkflowProposalState::Failed
+            && proposal.last_failure_kind == Some(WorkflowProposalFailureKind::Policy)
+        {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: "policy-denied workflow proposal has no publication capability".to_owned(),
+            });
+        }
 
         let Some(event) = approval_event else {
             let reason = "fresh authentic owner-signed approval event is absent".to_owned();
@@ -1159,9 +1367,6 @@ impl WorkflowProposalCoordinator {
                 {
                     Ok(ConsumeApprovalEventOutcome::Consumed) => Ok(()),
                     Ok(ConsumeApprovalEventOutcome::AlreadyConsumed) => {
-                        // `consume_workflow_approval_event` already recorded an
-                        // `"approval_replayed"` audit entry; do NOT overwrite an
-                        // already-`Approved` proposal's state with `Failed`.
                         let reason = WorkflowDraftError::Replayed.to_string();
                         Err(WorkflowProposalCoordinatorError::Permission {
                             proposal_id: Some(pid),
@@ -1180,11 +1385,9 @@ impl WorkflowProposalCoordinator {
             .await
     }
 
-    /// Step 4 (Signed Draft Publisher handoff): Requires BOTH linear proofs,
-    /// rechecks complete binding (including live target/base/branch, original
-    /// signed event, and private patch digest), hands a [`SignedDraftPublishPermit`]
-    /// to the separate authenticated trusted publisher, and preserves
-    /// recoverability on any error or ambiguous outcome.
+    /// Step 4 (Direct linear-proof handoff): Atomically claims `approved -> publishing`
+    /// BEFORE any publisher I/O, verifies all bindings, and dispatches to the
+    /// trusted publisher.
     #[allow(clippy::too_many_arguments)]
     pub async fn publish_signed_draft(
         &self,
@@ -1232,6 +1435,9 @@ impl WorkflowProposalCoordinator {
             });
         };
 
+        let max_expires = now
+            .saturating_add(target.workflow_proposals.effective_max_lifetime_secs())
+            .min(proposal.expires_at);
         let binding_ok = proposal.developer == developer
             && proposal.owner_pubkey == owner_pubkey
             && proposal.repository == target.repository
@@ -1278,20 +1484,46 @@ impl WorkflowProposalCoordinator {
             });
         }
 
+        // Atomic single-flight claim BEFORE any publisher I/O.
+        match self
+            .db
+            .claim_workflow_proposal_for_publish(proposal_id.to_owned(), now)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+        {
+            ClaimPublishOutcome::Claimed => {}
+            ClaimPublishOutcome::AlreadyClaimedOrNotApproved => {
+                return Err(WorkflowProposalCoordinatorError::Permission {
+                    proposal_id: Some(proposal_id.to_owned()),
+                    reason:
+                        "workflow proposal is not in `approved` state or was already claimed for publication"
+                            .to_owned(),
+                });
+            }
+        }
+
         let permit = SignedDraftPublishPermit {
             proposal_id: proposal.proposal_id.clone(),
-            repository: proposal.repository.clone(),
-            base_ref: proposal.base_ref.clone(),
-            base: proposal.base.clone(),
-            branch: proposal.branch.clone(),
-            paths: proposal.paths.clone(),
+            proposal_created_at: proposal.created_at,
+            expected_launch: TrustedPublisherExpectedLaunch {
+                developer: proposal.developer.clone(),
+                owner: proposal.owner_pubkey.clone(),
+                agent: proposal.agent_pubkey.clone(),
+                channel_id: proposal.channel_id,
+                thread_root: proposal.thread_root.clone(),
+                scope: proposal.scope.clone(),
+                repository: proposal.repository.clone(),
+                base_ref: proposal.base_ref.clone(),
+                base: proposal.base.clone(),
+                branch: proposal.branch.clone(),
+                paths: proposal.paths.clone(),
+                max_expires,
+            },
             candidate_ref: proposal.candidate.candidate_ref.clone(),
             candidate_tree: proposal.candidate.candidate_tree.clone(),
             patch_sha256: proposal.candidate.patch_sha256.clone(),
             retained_patch,
             approval_event,
-            owner_pubkey: consumed_approval.owner_pubkey().to_owned(),
-            expires_at: approved.expires,
             draft_only: true,
             merge_mode: MERGE_MODE.to_owned(),
             commit_message,
@@ -1303,18 +1535,19 @@ impl WorkflowProposalCoordinator {
             .await
     }
 
-    /// Controller handler handoff path: rechecks live target/base/branch,
-    /// re-verifies the complete diff and structural YAML policy, re-verifies
-    /// the durably consumed original signed event against current time/scope,
-    /// and dispatches to the separate trusted publisher (never through worker launchers).
+    /// Controller handler handoff path: rechecks live active attempt, trusted
+    /// assignment, expiry, current remote base, independent diff/policy, and
+    /// consumed original signed event, then atomically claims `approved -> publishing`
+    /// BEFORE any publisher I/O.
     #[allow(clippy::too_many_arguments)]
     pub async fn handoff_approved_proposal(
         &self,
         runner: &dyn CommandRunner,
         repo: &Path,
         publisher: &dyn SignedDraftPublisher,
+        remote_base_checker: &dyn RemoteBaseChecker,
+        run: &RunRow,
         target: &TargetProfile,
-        current_base: &str,
         proposal_id: &str,
         commit_message: String,
         pr_title: String,
@@ -1345,28 +1578,64 @@ impl WorkflowProposalCoordinator {
                 ),
             });
         }
-        if proposal.base != current_base
+
+        // Recheck active run, active attempt, and trusted assignment.
+        if run.is_cancelled()
+            || run.id != proposal.scope.run
+            || run.attempt.to_string() != proposal.scope.attempt
+        {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: "authoritative run is cancelled or active attempt drifted before handoff"
+                    .to_owned(),
+            });
+        }
+        let assignment = read_db
+            .get_workflow_proposal_assignment(&proposal.scope.run, &proposal.scope.attempt)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: "trusted workflow proposal assignment missing at handoff".to_owned(),
+            })?;
+        if !assignment.active
+            || now >= assignment.expires_at
+            || assignment.target_id != proposal.target_id
+            || assignment.kitchen_id != proposal.scope.kitchen
+            || assignment.session_id != proposal.scope.session
+            || assignment.agent_pubkey != proposal.agent_pubkey
+            || assignment.channel_id != proposal.channel_id
+            || assignment.thread_root != proposal.thread_root
+            || assignment.repository != proposal.repository
+            || assignment.base_ref != proposal.base_ref
+            || assignment.base != proposal.base
+            || assignment.branch != proposal.branch
+        {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: "trusted workflow proposal assignment is inactive, expired, or drifted"
+                    .to_owned(),
+            });
+        }
+
+        // Recheck current remote base commit (fail closed if unavailable or moved).
+        let remote_base = remote_base_checker
+            .current_remote_base(&proposal.repository, &proposal.base_ref)
+            .await
+            .map_err(|reason| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: format!("could not verify current remote base before handoff: {reason}"),
+            })?;
+        let run_base = run.base.as_deref().map(str::trim).unwrap_or_default();
+        if remote_base != proposal.base
+            || run_base != proposal.base
             || proposal.repository != target.repository
             || proposal.base_ref != target.branch
             || proposal.branch != expected_branch_for_run(&proposal.scope.run)
         {
-            let reason =
-                "proposal base, repository, target branch, or managed branch drifted before handoff"
-                    .to_owned();
-            let _ = self
-                .db
-                .record_workflow_proposal_failure(
-                    proposal_id.to_owned(),
-                    WorkflowProposalActorRole::Publisher,
-                    WorkflowProposalFailureKind::Permission,
-                    reason.clone(),
-                    None,
-                    now,
-                )
-                .await;
             return Err(WorkflowProposalCoordinatorError::Permission {
                 proposal_id: Some(proposal_id.to_owned()),
-                reason,
+                reason: "remote base, run base, repository, target branch, or managed branch drifted before handoff".to_owned(),
             });
         }
 
@@ -1415,9 +1684,10 @@ impl WorkflowProposalCoordinator {
                 reason: "stored approval event ID does not match consumed record".to_owned(),
             });
         }
-        let max_bound = now
+        let max_expires = now
             .saturating_add(target.workflow_proposals.effective_max_lifetime_secs())
-            .min(proposal.expires_at);
+            .min(proposal.expires_at)
+            .min(assignment.expires_at);
         let expected = ExpectedWorkflowDraftV2 {
             developer,
             owner_pubkey,
@@ -1433,30 +1703,56 @@ impl WorkflowProposalCoordinator {
             candidate_tree: &proposal.candidate.candidate_tree,
             patch_sha256: &proposal.candidate.patch_sha256,
             proposal_created_at: proposal.created_at,
-            max_expires: Some(max_bound),
+            max_expires: Some(max_expires),
             now,
         };
-        let verified_approval = verify_v2_event(&approval_event, &expected).map_err(|err| {
+        let _verified_approval = verify_v2_event(&approval_event, &expected).map_err(|err| {
             WorkflowProposalCoordinatorError::Permission {
                 proposal_id: Some(proposal_id.to_owned()),
                 reason: format!("consumed approval failed handoff re-verification: {err}"),
             }
         })?;
 
+        // Atomic single-flight claim (`approved -> publishing`) BEFORE any publisher I/O.
+        match self
+            .db
+            .claim_workflow_proposal_for_publish(proposal_id.to_owned(), now)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+        {
+            ClaimPublishOutcome::Claimed => {}
+            ClaimPublishOutcome::AlreadyClaimedOrNotApproved => {
+                return Err(WorkflowProposalCoordinatorError::Permission {
+                    proposal_id: Some(proposal_id.to_owned()),
+                    reason:
+                        "workflow proposal was already claimed for publication (concurrent handoff or restart)"
+                            .to_owned(),
+                });
+            }
+        }
+
         let permit = SignedDraftPublishPermit {
             proposal_id: proposal.proposal_id.clone(),
-            repository: proposal.repository.clone(),
-            base_ref: proposal.base_ref.clone(),
-            base: verified_candidate.base().to_owned(),
-            branch: proposal.branch.clone(),
-            paths: verified_candidate.paths().to_vec(),
+            proposal_created_at: proposal.created_at,
+            expected_launch: TrustedPublisherExpectedLaunch {
+                developer: developer.to_owned(),
+                owner: owner_pubkey.to_owned(),
+                agent: proposal.agent_pubkey.clone(),
+                channel_id: proposal.channel_id,
+                thread_root: proposal.thread_root.clone(),
+                scope: proposal.scope.clone(),
+                repository: proposal.repository.clone(),
+                base_ref: proposal.base_ref.clone(),
+                base: verified_candidate.base().to_owned(),
+                branch: proposal.branch.clone(),
+                paths: verified_candidate.paths().to_vec(),
+                max_expires,
+            },
             candidate_ref: proposal.candidate.candidate_ref.clone(),
             candidate_tree: verified_candidate.candidate_tree().to_owned(),
             patch_sha256: verified_candidate.patch_sha256().to_owned(),
             retained_patch,
             approval_event,
-            owner_pubkey: verified_approval.owner_pubkey().to_owned(),
-            expires_at: verified_approval.expires(),
             draft_only: true,
             merge_mode: MERGE_MODE.to_owned(),
             commit_message,
@@ -1547,6 +1843,19 @@ impl WorkflowProposalCoordinator {
                     )
                     .await;
                 Err(match err {
+                    PublisherFailure::Policy { detail } => {
+                        WorkflowProposalCoordinatorError::Policy {
+                            proposal_id: Some(proposal_id.to_owned()),
+                            violations: Vec::new(),
+                            summary: detail,
+                        }
+                    }
+                    PublisherFailure::Permission { detail } => {
+                        WorkflowProposalCoordinatorError::Permission {
+                            proposal_id: Some(proposal_id.to_owned()),
+                            reason: detail,
+                        }
+                    }
                     PublisherFailure::Sign { detail } => WorkflowProposalCoordinatorError::Sign {
                         proposal_id: proposal_id.to_owned(),
                         detail,
@@ -1569,29 +1878,99 @@ impl WorkflowProposalCoordinator {
         }
     }
 
-    /// Safe recovery after an ambiguous publish outcome (`PublishUncertain` or
-    /// `Failed` with an already-pushed head): records the confirmed remote draft
-    /// PR URL and signed head without re-pushing or replaying approval consumption.
-    pub async fn reconcile_ambiguous_publication(
+    /// Safe recovery after an ambiguous or interrupted publish (`publishing`,
+    /// `publish_uncertain`, or `failed` with consumed approval) using
+    /// **independent read-only forge evidence**. Never trusts caller-provided
+    /// URLs or commit OIDs alone.
+    pub async fn reconcile_with_forge_evidence(
         &self,
         proposal_id: &str,
-        observed_head: &str,
-        observed_pr_url: &str,
+        forge: &dyn ReadOnlyForgeEvidence,
+        hint_pr_url: Option<&str>,
         now: u64,
     ) -> Result<WorkflowProposalMetadata, WorkflowProposalCoordinatorError> {
-        if !is_valid_oid(observed_head) || !observed_pr_url.starts_with("https://github.com/") {
+        let proposal = self
+            .db
+            .read_handle()
+            .get_workflow_proposal_metadata(proposal_id)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: "workflow proposal not found".to_owned(),
+            })?;
+
+        if proposal.approved_event_id.is_none()
+            || !matches!(
+                proposal.state,
+                WorkflowProposalState::Publishing
+                    | WorkflowProposalState::PublishUncertain
+                    | WorkflowProposalState::Failed
+            )
+        {
             return Err(WorkflowProposalCoordinatorError::Permission {
                 proposal_id: Some(proposal_id.to_owned()),
-                reason: "reconciliation requires a valid 40-hex head SHA and GitHub PR URL"
-                    .to_owned(),
+                reason: format!(
+                    "proposal in state `{}` is not eligible for forge reconciliation",
+                    proposal.state.as_str()
+                ),
             });
         }
+
+        let evidence = forge
+            .observe_draft_pr(&proposal.repository, &proposal.branch, hint_pr_url)
+            .await
+            .map_err(|err| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: format!("read-only forge observation failed: {err}"),
+            })?
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: "no matching remote draft PR found in independent forge evidence"
+                    .to_owned(),
+            })?;
+
+        let expected_pr_prefix = format!("https://github.com/{}/pull/", proposal.repository);
+        let head_matches_prior = proposal
+            .published_head
+            .as_deref()
+            .is_none_or(|prev| prev == evidence.head_commit);
+        if evidence.repository != proposal.repository
+            || evidence.branch != proposal.branch
+            || evidence.base_ref != proposal.base_ref
+            || !evidence.is_open
+            || !evidence.is_draft
+            || !evidence.head_signed
+            || !is_valid_oid(&evidence.head_commit)
+            || evidence.head_tree != proposal.candidate.candidate_tree
+            || !evidence.pr_url.starts_with(&expected_pr_prefix)
+            || !head_matches_prior
+        {
+            let _ = self
+                .db
+                .append_workflow_proposal_audit(
+                    proposal_id.to_owned(),
+                    "reconciliation_rejected".to_owned(),
+                    WorkflowProposalActorRole::Controller,
+                    Some(WorkflowProposalFailureKind::Permission),
+                    "Independent read-only forge evidence did not match proposal repo, branch, base, signed head, tree, or draft state".to_owned(),
+                    now,
+                )
+                .await;
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason:
+                    "independent forge evidence did not match repo, managed branch, base, signed head, candidate tree, or draft state"
+                        .to_owned(),
+            });
+        }
+
         let updated = self
             .db
             .reconcile_workflow_proposal_publication(
                 proposal_id.to_owned(),
-                observed_head.to_owned(),
-                observed_pr_url.to_owned(),
+                evidence.head_commit,
+                evidence.pr_url,
                 now,
             )
             .await
@@ -1599,10 +1978,10 @@ impl WorkflowProposalCoordinator {
         if !updated {
             return Err(WorkflowProposalCoordinatorError::Permission {
                 proposal_id: Some(proposal_id.to_owned()),
-                reason: "proposal is not eligible for ambiguous publication reconciliation"
-                    .to_owned(),
+                reason: "proposal could not transition to published on reconciliation".to_owned(),
             });
         }
+
         self.observer()
             .get_proposal(proposal_id)
             .await?

@@ -10,22 +10,22 @@ configuration must opt in explicitly before any proposal can proceed.
 
 Workflow proposals separate authority across four distinct roles:
 
-- **Worker**: produces an isolated candidate patch and tree metadata. Workers
-  never supply repository, base, branch, owner, tokens, grants, or approval
-  authority.
+- **Worker**: produces an isolated candidate patch and tree metadata under an
+  active trusted assignment. Workers never supply repository, base, branch,
+  owner, tokens, grants, or approval authority.
 - **Observer**: inspects sanitized proposal metadata and audit entries read-only
   through `WorkflowProposalObserver`. Observers never receive raw patch bytes or
   raw approval payloads.
 - **Verifier**: retrieves retained patch bytes through restricted access and
   runs independent complete diff validation plus structural YAML policy review
   without executing repository code.
-- **Signed Draft Publisher**: requires both a `VerifiedWorkflowCandidate` proof
-  and a `ConsumedWorkflowDraftApproval` proof to sign, push, and open a draft
-  pull request.
+- **Signed Draft Publisher**: requires both a `VerifiedWorkflowCandidate` proof,
+  a `ConsumedWorkflowDraftApproval` proof, and an atomic single-flight claim
+  (`approved -> publishing`) before any publisher I/O.
 
-Ready promotion and automated landing are forbidden for workflow proposals. Every
-published pull request enforces `draft_only = true` and
-`merge_mode = "human_manual"`.
+Denied proposals remain persisted for restricted review with zero publication
+capability. Ready promotion and automated landing are forbidden. Every published
+pull request enforces `draft_only = true` and `merge_mode = "human_manual"`.
 
 ## Signed Approval Contract (Kind 24212)
 
@@ -41,12 +41,6 @@ Required event tags (exact allowlist, no duplicates):
 - `["purpose", "buzz:workflow-draft:v2"]`
 - `["expiration", "<unix-seconds>"]`
 
-The signed JSON payload in `event.content` rejects unknown fields and duplicate
-keys. It binds the enrolled owner, developer, agent, channel, thread root,
-`ScopeIds`, repository, `base_ref`, `base`, managed `branch`, `expires`,
-`paths`, `candidate_tree`, `patch_sha256`, `draft_only: true`, and
-`merge_mode: "human_manual"`.
-
 Interoperability fixtures:
 
 - Ghost Kitchen `#311` public fixture (imported unchanged):
@@ -59,16 +53,19 @@ Interoperability fixtures:
 Authenticated controller endpoints (guarded by `x-order-up-local` and
 `x-order-up-token`, disabled by default):
 
-- `POST /api/v1/workflow-proposals`: binds authoritative controller run, attempt,
-  target, base, and managed branch; retains candidate and runs verification.
+- `POST /api/v1/workflow-proposals`: binds authoritative run, active attempt,
+  trusted assignment, target, base, managed branch, and exact allowed paths;
+  supports private artifact intake (`artifact_ref`) and verifies candidate.
 - `GET /api/v1/workflow-proposals/{id}`: returns sanitized metadata and audit
   entries only (no patch bytes).
 - `POST /api/v1/workflow-proposals/{id}/approve`: verifies and durably consumes
   an authentic post-proposal owner-signed `kind: 24212` v2 event once.
-- `POST /api/v1/workflow-proposals/{id}/handoff`: rechecks live binding and
-  hands off to the separate authenticated trusted publisher peer.
-- `POST /api/v1/workflow-proposals/{id}/reconcile`: reconciles an ambiguous
-  publish outcome (`publish_uncertain`) without re-pushing or replaying.
+- `POST /api/v1/workflow-proposals/{id}/handoff`: rechecks active attempt,
+  assignment, expiry, and current remote base, atomically claims
+  `approved -> publishing`, and hands off to the trusted publisher peer.
+- `POST /api/v1/workflow-proposals/{id}/reconcile`: reconciles `publishing`,
+  `publish_uncertain`, or `failed` proposals using independent read-only forge
+  evidence (never trusting caller-provided URL or OID alone).
 
 The controller never sends v2 workflow approvals through the worker launcher.
 When `workflow_proposals.publisher_url` or `publisher_token_file` is absent,
@@ -78,19 +75,37 @@ handoff fails closed with `permission_denied` and no fallback.
 
 Endpoint: `POST <publisher_url>/v1/workflow-proposals/publish`
 
-Authentication: `Authorization: Bearer <dedicated-publisher-token>` read per
-request from `publisher_token_file`.
+Transport: production builds enforce `https://` with redirects disabled.
+Loopback `http://` is permitted only in `test` and `test-support` builds.
 
-Request JSON (`TrustedPublisherHttpRequest`):
+Authentication: `Authorization: Bearer <dedicated-service-token>` read per
+request from `publisher_token_file`. Never log credentials or patch bytes.
+
+Request JSON (`TrustedPublisherHttpRequest`, `deny_unknown_fields`):
 
 ```json
 {
-  "proposal_id": "wfp-...",
-  "candidate_ref": "refs/order-up/private/workflow-proposals/wfp-...",
+  "proposal_id": "wfp-0123456789abcdef0123456789abcdef",
+  "candidate_ref": "refs/order-up/private/workflow-proposals/wfp-0123456789abcdef0123456789abcdef",
   "candidate_tree": "<40 lowercase hex>",
   "patch_sha256": "<64 lowercase hex>",
   "patch_hex": "<hex-encoded exact retained patch bytes>",
-  "approval_event": { "id": "...", "pubkey": "...", "kind": 24212, "sig": "..." },
+  "approval_event": { "id": "...", "pubkey": "...", "created_at": 1800000010, "kind": 24212, "tags": [], "content": "...", "sig": "..." },
+  "proposal_created_at": 1800000000,
+  "expected_launch": {
+    "developer": "tee8z",
+    "owner": "<64 lowercase hex>",
+    "agent": "<64 lowercase hex>",
+    "channel_id": "33333333-3333-3333-3333-333333333333",
+    "thread_root": "<64 lowercase hex>",
+    "scope": { "kitchen": "k", "run": "<uuid>", "session": "s", "attempt": "1", "project": "OU" },
+    "repository": "tee8z/order-up",
+    "base_ref": "main",
+    "base": "<40 lowercase hex>",
+    "branch": "order-up/pa-<run8>-<run8>",
+    "paths": [".github/workflows/ci.yml"],
+    "max_expires": 1800001800
+  },
   "commit_message": "ci: ...",
   "pr_title": "ci: ...",
   "pr_body": "...",
@@ -99,10 +114,7 @@ Request JSON (`TrustedPublisherHttpRequest`):
 }
 ```
 
-The peer must independently verify `approval_event`'s BIP-340 signature,
-`patch_sha256`, and `candidate_tree` from `patch_hex` before signing or pushing.
-
-Success response (`200 OK`):
+Success response (`HTTP 200`):
 
 ```json
 {
@@ -113,10 +125,18 @@ Success response (`200 OK`):
 }
 ```
 
-Typed error responses return JSON `{"code": "...", "error": "...", "pushed_head": null}`
-with `code` in `sign_failed`, `push_failed`, `pr_failed`, or `ambiguous_outcome`.
-Transport timeouts or `503`/`504` responses transition the proposal to
-`publish_uncertain` while keeping `event.id` durably consumed.
+Error response (`HTTP 4xx`/`5xx`):
+
+```json
+{
+  "code": "policy_denied | permission_denied | sign_failed | push_failed | pr_failed | ambiguous_outcome",
+  "error": "<sanitized error message>",
+  "pushed_head": null
+}
+```
+
+Transport errors and `503`/`504` responses record `publish_uncertain` while
+keeping the single-use approval consumed.
 
 ## Structural YAML Policy Review and Ghost Kitchen Workflow Shapes
 
@@ -124,13 +144,9 @@ Workflow YAML files are parsed structurally with `yaml-rust2` and an event-level
 syntax guard. Unsupported YAML constructs (anchors, aliases, merge keys, explicit
 tags, multi-document streams, duplicate keys) fail closed.
 
-Offline checks against representative Ghost Kitchen workflows establish the exact
-policy boundary without weakening controls:
-
 - **Proposable**: read-only `pull_request`, `workflow_dispatch`, or
   branch-pinned `push` workflows using explicit read-only `permissions`,
-  40-hex SHA-pinned non-privileged actions, and standard GitHub-hosted runners
-  (`ubuntu-latest`, `ubuntu-24.04-arm`, etc.).
+  40-hex SHA-pinned non-privileged actions, and standard GitHub-hosted runners.
 - **Blocked (must remain blocked)**: Ghost Kitchen `ci.yml` shapes using YAML
   anchors (`&hermit`), dynamic runner expressions (`vars.*`), or `secrets.*`
   cache credentials; and `images.yml` shapes using cloud OIDC (`id-token: write`,

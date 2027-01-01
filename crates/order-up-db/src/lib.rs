@@ -139,7 +139,8 @@ pub use unlaunched_coder_cleanup::{
     SessionCheckOutcome, UnlaunchedCookCandidate, UnlaunchedOverLimitCleanupProof,
 };
 pub use workflow_proposals::{
-    ConsumeApprovalEventOutcome, CreateWorkflowProposalRequest, RestrictedWorkflowProposalBundle,
+    ClaimPublishOutcome, ConsumeApprovalEventOutcome, CreateWorkflowProposalRequest,
+    RestrictedWorkflowProposalBundle,
 };
 pub use write_db::{OrderUpWriteDb, OrderWriteError, DEFAULT_WRITE_CAPACITY};
 pub use write_store::{
