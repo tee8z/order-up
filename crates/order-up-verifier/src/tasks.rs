@@ -16,7 +16,9 @@ use order_up_core::runtime_trace::{
     RuntimePathChange, RuntimeSpanChild, RuntimeSpanNode, RuntimeTraceChange, RuntimeTraceDiff,
     RuntimeTraceDiffEvidence, RuntimeTraceDivergence, RuntimeTraceRecord, MAX_SAFE_WIRE_INT,
 };
-use order_up_policy::integrity::{parse_git_diff_raw_z, GitDiffStatus};
+use order_up_policy::integrity::{
+    is_lint_graduation_allowed_path, parse_git_diff_raw_z, GitDiffStatus,
+};
 use order_up_policy::stages::{plan_from_repo, plan_from_repo_with_fallback, TracePolicy};
 use regex::Regex;
 use serde_json::{Map, Value};
@@ -33,6 +35,7 @@ pub const FLAKY: &str = "flaky-test";
 pub const SKILL_CONSOLIDATE: &str = "skill-consolidate";
 pub const REGRESSION_FIX: &str = "regression-fix";
 pub const BOOTSTRAP_VERIFICATION: &str = "bootstrap-verification";
+pub const LINT_GRADUATION: &str = "lint-graduation";
 pub const REQUIRED_VERIFICATION_PILLARS: &[&str] =
     &["launch", "doctor", "drive", "evidence", "cleanup"];
 pub const REPETITIONS: usize = 20;
@@ -189,6 +192,7 @@ fn is_supported_task_kind(kind: &str) -> bool {
     kind == "implement"
         || kind == SKILL_CONSOLIDATE
         || kind == BOOTSTRAP_VERIFICATION
+        || kind == LINT_GRADUATION
         || deterministic_spec(kind).is_some()
 }
 
@@ -331,7 +335,7 @@ where
         .into_iter()
         .map(ToOwned::to_owned)
         .collect()
-    } else if kind == BOOTSTRAP_VERIFICATION {
+    } else if kind == BOOTSTRAP_VERIFICATION || kind == LINT_GRADUATION {
         [
             "identifier",
             "title",
@@ -2300,6 +2304,1241 @@ pub async fn validate_bootstrap_verification_in_repo(
     })
 }
 
+/// Structured result of validating a `lint-graduation` candidate commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LintProofOutcome {
+    pub rule_ids: Vec<String>,
+    pub rule_files: Vec<String>,
+    pub test_files: Vec<String>,
+    pub clippy_disallowed_added: Vec<String>,
+    pub ast_grep_tests_passed: bool,
+    pub base_scan_clean: bool,
+}
+
+const CLIPPY_DISALLOWED_KEYS: &[&str] = &[
+    "disallowed-methods",
+    "disallowed-types",
+    "disallowed-macros",
+];
+const CLIPPY_DISALLOWED_ENTRY_KEYS: &[&str] = &["path", "reason", "replacement", "allow-invalid"];
+const MAX_LINT_YAML_BYTES: usize = 256 * 1024;
+const MAX_CLIPPY_TOML_BYTES: usize = 512 * 1024;
+const MAX_AST_GREP_DIAG_CHARS: usize = 4000;
+
+fn is_valid_ast_grep_rule_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn is_yaml_doc_marker(line: &str, marker: &str) -> bool {
+    let Some(rest) = line.strip_prefix(marker) else {
+        return false;
+    };
+    rest.is_empty()
+        || rest.starts_with(' ')
+        || rest.starts_with('\t')
+        || rest.starts_with('\r')
+        || rest.starts_with('#')
+}
+
+fn is_valid_yaml_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    key.len() <= 64
+        && (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn strip_plain_inline_comment(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'#' && (i == 0 || bytes[i - 1] == b' ') {
+            return &raw[..i];
+        }
+    }
+    raw
+}
+
+fn is_trailing_comment_or_empty(after: &str) -> bool {
+    let trimmed = after.trim_start_matches(' ');
+    trimmed.is_empty() || (after.starts_with(' ') && trimmed.starts_with('#'))
+}
+
+fn split_canonical_mapping_entry(s: &str) -> Option<(&str, &str)> {
+    let (key, rest) = s.split_once(':')?;
+    if !is_valid_yaml_key(key) {
+        return None;
+    }
+    if !rest.is_empty() && !rest.starts_with(' ') {
+        return None;
+    }
+    Some((key, rest))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanonicalValueKind {
+    Empty,
+    BlockScalar,
+    Scalar,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BlockScalarState {
+    parent_indent: usize,
+    content_indent: Option<usize>,
+    max_leading_blank_indent: usize,
+}
+
+/// Validates a single-line canonical YAML value (mapping RHS or sequence item).
+///
+/// Rejects ALL YAML flow collections (`[...]` / `{...}`), anchors/aliases/tags
+/// (`&`/`*`/`!`), directives (`%`), explicit keys (`?`), multiline quoted
+/// scalars, quotes or brackets inside plain scalars, and unquoted `: ` mapping
+/// indicators so every construct outside an indentation-scoped `|`/`>` block
+/// scalar is strictly single-line.
+fn validate_canonical_yaml_value(
+    raw: &str,
+) -> std::result::Result<CanonicalValueKind, &'static str> {
+    let trimmed = raw.trim_start_matches(' ');
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Ok(CanonicalValueKind::Empty);
+    }
+
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut chars = rest.char_indices();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\\' {
+                if chars.next().is_none() {
+                    return Err("trailing backslash escape in double-quoted YAML scalar");
+                }
+            } else if ch == '"' {
+                let after = &rest[idx + 1..];
+                if !is_trailing_comment_or_empty(after) {
+                    return Err("unexpected content after closing double quote in YAML scalar");
+                }
+                return Ok(CanonicalValueKind::Scalar);
+            }
+        }
+        return Err(
+            "unclosed or multiline double-quoted scalar is not permitted; use a single-line quote or YAML block scalar (`|`)",
+        );
+    }
+
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        let bytes = rest.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                let after = &rest[i + 1..];
+                if !is_trailing_comment_or_empty(after) {
+                    return Err("unexpected content after closing single quote in YAML scalar");
+                }
+                return Ok(CanonicalValueKind::Scalar);
+            }
+            i += 1;
+        }
+        return Err(
+            "unclosed or multiline single-quoted scalar is not permitted; use a single-line quote or YAML block scalar (`|`)",
+        );
+    }
+
+    let plain = strip_plain_inline_comment(trimmed).trim_end_matches(' ');
+    if matches!(plain, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
+        return Ok(CanonicalValueKind::BlockScalar);
+    }
+
+    if let Some(first) = plain.chars().next() {
+        if matches!(
+            first,
+            '[' | ']'
+                | '{'
+                | '}'
+                | '&'
+                | '*'
+                | '!'
+                | '|'
+                | '>'
+                | '?'
+                | '%'
+                | '@'
+                | '`'
+                | ','
+                | '"'
+                | '\''
+        ) {
+            return Err(
+                "YAML flow collections, anchors/aliases/tags, and non-canonical scalar indicators are not permitted; use canonical block YAML",
+            );
+        }
+        if plain == "-" || plain.starts_with("- ") || plain == ":" || plain.starts_with(": ") {
+            return Err("unexpected YAML block indicator in plain scalar");
+        }
+    }
+
+    if plain.contains('"') || plain.contains('\'') {
+        return Err(
+            "quotes inside unquoted YAML plain scalars are not permitted; quote the scalar or use a block scalar (`|`)",
+        );
+    }
+    if plain.contains('[') || plain.contains(']') || plain.contains('{') || plain.contains('}') {
+        return Err(
+            "YAML flow brackets/braces inside plain scalars are not permitted; quote the scalar or use a block scalar (`|`)",
+        );
+    }
+    if plain.contains(": ") || plain.ends_with(':') {
+        return Err(
+            "mapping colon indicator inside unquoted YAML plain scalar is not permitted; quote the scalar or use a block scalar (`|`)",
+        );
+    }
+
+    Ok(CanonicalValueKind::Scalar)
+}
+
+fn validate_canonical_sequence_item(
+    trimmed: &str,
+    indent: usize,
+) -> std::result::Result<(Option<usize>, Option<usize>), &'static str> {
+    let after_dash_raw = trimmed.strip_prefix('-').unwrap_or("");
+    let after_dash = after_dash_raw.trim_start_matches(' ');
+    if after_dash.is_empty() || after_dash.starts_with('#') {
+        return Ok((None, None));
+    }
+    if after_dash == "-" || after_dash.starts_with("- ") {
+        return Err("nested inline YAML sequence items (`- - ...`) are not permitted");
+    }
+    if let Some((_, rest)) = split_canonical_mapping_entry(after_dash) {
+        let kind = validate_canonical_yaml_value(rest)?;
+        let key_col = indent + (trimmed.len() - after_dash.len());
+        return match kind {
+            CanonicalValueKind::Empty => Ok((None, None)),
+            CanonicalValueKind::BlockScalar => Ok((Some(key_col), Some(key_col))),
+            CanonicalValueKind::Scalar => Ok((None, Some(key_col))),
+        };
+    }
+    let kind = validate_canonical_yaml_value(after_dash)?;
+    match kind {
+        CanonicalValueKind::Empty => Ok((None, None)),
+        CanonicalValueKind::BlockScalar => Ok((Some(indent), Some(indent))),
+        CanonicalValueKind::Scalar => Ok((None, Some(indent))),
+    }
+}
+
+fn parse_yaml_scalar_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start_matches(' ');
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let inner = &rest[..end];
+        let after = &rest[end + 1..];
+        if inner.is_empty() || inner.contains('\\') || !is_trailing_comment_or_empty(after) {
+            return None;
+        }
+        return Some(inner.to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        let inner = &rest[..end];
+        let after = &rest[end + 1..];
+        if inner.is_empty() || !is_trailing_comment_or_empty(after) {
+            return None;
+        }
+        return Some(inner.to_owned());
+    }
+    let plain = strip_plain_inline_comment(trimmed).trim_end_matches(' ');
+    if plain.is_empty() || plain.contains('"') || plain.contains('\'') {
+        return None;
+    }
+    Some(plain.to_owned())
+}
+
+/// Strictly parses a single-document canonical block-mapping YAML file used by
+/// `.ast-grep/rules/*.yml` and `.ast-grep/tests/*.yml`.
+///
+/// Outside explicit indentation-scoped block scalars (`|`, `|-`, `|+`, `>`,
+/// `>-`, `>+`), every non-blank, non-comment line must be either a canonical
+/// block mapping entry (`<ascii-key>: <single-line-value>`) or a canonical
+/// block sequence item (`- <single-line-value-or-entry>`). Control/non-LF
+/// characters, multi-document markers (`---`/`...`), YAML directives (`%`),
+/// flow collections (`[...]`/`{...}`), anchors/aliases/tags, quoted keys,
+/// multiline quoted or plain scalars, and duplicate top-level keys are
+/// rejected.
+fn parse_canonical_single_yaml_doc(
+    path: &str,
+    yaml: &str,
+) -> std::result::Result<BTreeMap<String, Vec<String>>, StageRunError> {
+    if yaml
+        .chars()
+        .any(|c| (c.is_control() && c != '\n') || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}'))
+    {
+        return Err(StageRunError::CommandFailed(format!(
+            "YAML file `{path}` contains disallowed control or non-LF line-break characters."
+        )));
+    }
+    let mut sections: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut seen_first_content = false;
+    let mut block_scalar: Option<BlockScalarState> = None;
+    let mut max_next_indent: Option<usize> = None;
+    let mut current_key: Option<String> = None;
+
+    for line in yaml.lines() {
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        if let Some(ref mut bs) = block_scalar {
+            if line.trim_matches(' ').is_empty() {
+                if bs.content_indent.is_none() {
+                    bs.max_leading_blank_indent = bs.max_leading_blank_indent.max(indent);
+                }
+                if let Some(ref key) = current_key {
+                    sections.get_mut(key).unwrap().push(line.to_owned());
+                }
+                continue;
+            }
+            if indent > bs.parent_indent {
+                match bs.content_indent {
+                    None => {
+                        if indent < bs.max_leading_blank_indent {
+                            return Err(StageRunError::CommandFailed(format!(
+                                "Inconsistent leading blank indentation in YAML block scalar in `{path}`."
+                            )));
+                        }
+                        bs.content_indent = Some(indent);
+                    }
+                    Some(ci) if indent < ci => {
+                        return Err(StageRunError::CommandFailed(format!(
+                            "Inconsistent indentation inside YAML block scalar in `{path}`."
+                        )));
+                    }
+                    Some(_) => {}
+                }
+                if let Some(ref key) = current_key {
+                    sections.get_mut(key).unwrap().push(line.to_owned());
+                }
+                continue;
+            }
+            block_scalar = None;
+        }
+
+        if indent == 0 {
+            let trimmed = line.trim_matches(' ');
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('%') {
+                return Err(StageRunError::CommandFailed(format!(
+                    "YAML directives are not permitted in `{path}`."
+                )));
+            }
+            if is_yaml_doc_marker(line, "...") {
+                return Err(StageRunError::CommandFailed(format!(
+                    "Multi-document YAML markers (`...`) are not permitted in `{path}`; \
+                     use one single-document mapping per file."
+                )));
+            }
+            if is_yaml_doc_marker(line, "---") {
+                if !seen_first_content && trimmed == "---" {
+                    seen_first_content = true;
+                    continue;
+                }
+                return Err(StageRunError::CommandFailed(format!(
+                    "Multi-document YAML separators (`---`) are not permitted in `{path}`; \
+                     place one rule or test fixture per file."
+                )));
+            }
+            seen_first_content = true;
+
+            if line == "-" || line.starts_with("- ") {
+                let Some(ref key) = current_key else {
+                    return Err(StageRunError::CommandFailed(format!(
+                        "YAML file `{path}` must be a top-level mapping, not a sequence."
+                    )));
+                };
+                let (bs_parent, next_max) =
+                    validate_canonical_sequence_item(line, 0).map_err(|msg| {
+                        StageRunError::CommandFailed(format!(
+                            "Invalid YAML under `{key}:` in `{path}`: {msg}"
+                        ))
+                    })?;
+                if let Some(parent_indent) = bs_parent {
+                    block_scalar = Some(BlockScalarState {
+                        parent_indent,
+                        content_indent: None,
+                        max_leading_blank_indent: 0,
+                    });
+                }
+                max_next_indent = next_max;
+                sections.get_mut(key).unwrap().push(line.to_owned());
+                continue;
+            }
+
+            let Some((key_raw, rest)) = split_canonical_mapping_entry(line) else {
+                return Err(StageRunError::CommandFailed(format!(
+                    "Invalid or non-canonical top-level YAML line in `{path}`; \
+                     expected canonical block mapping `key: value`."
+                )));
+            };
+            if sections.contains_key(key_raw) {
+                return Err(StageRunError::CommandFailed(format!(
+                    "Duplicate top-level YAML key `{key_raw}` in `{path}`."
+                )));
+            }
+            let kind = validate_canonical_yaml_value(rest).map_err(|msg| {
+                StageRunError::CommandFailed(format!(
+                    "Invalid YAML value for `{key_raw}:` in `{path}`: {msg}"
+                ))
+            })?;
+            match kind {
+                CanonicalValueKind::Empty => {
+                    max_next_indent = None;
+                }
+                CanonicalValueKind::BlockScalar => {
+                    block_scalar = Some(BlockScalarState {
+                        parent_indent: 0,
+                        content_indent: None,
+                        max_leading_blank_indent: 0,
+                    });
+                    max_next_indent = Some(0);
+                }
+                CanonicalValueKind::Scalar => {
+                    max_next_indent = Some(0);
+                }
+            }
+            sections.insert(key_raw.to_owned(), vec![rest.to_owned()]);
+            current_key = Some(key_raw.to_owned());
+        } else {
+            let trimmed = &line[indent..];
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some(ref key) = current_key else {
+                return Err(StageRunError::CommandFailed(format!(
+                    "Unexpected indented YAML line before any top-level key in `{path}`."
+                )));
+            };
+            if let Some(max_i) = max_next_indent {
+                if indent > max_i {
+                    return Err(StageRunError::CommandFailed(format!(
+                        "Unexpected indented YAML line under `{key}:` in `{path}` after a \
+                         single-line scalar."
+                    )));
+                }
+            }
+            if trimmed == "-" || trimmed.starts_with("- ") {
+                let (bs_parent, next_max) = validate_canonical_sequence_item(trimmed, indent)
+                    .map_err(|msg| {
+                        StageRunError::CommandFailed(format!(
+                            "Invalid YAML under `{key}:` in `{path}`: {msg}"
+                        ))
+                    })?;
+                if let Some(parent_indent) = bs_parent {
+                    block_scalar = Some(BlockScalarState {
+                        parent_indent,
+                        content_indent: None,
+                        max_leading_blank_indent: 0,
+                    });
+                }
+                max_next_indent = next_max;
+            } else if let Some((_, rest)) = split_canonical_mapping_entry(trimmed) {
+                let kind = validate_canonical_yaml_value(rest).map_err(|msg| {
+                    StageRunError::CommandFailed(format!(
+                        "Invalid YAML under `{key}:` in `{path}`: {msg}"
+                    ))
+                })?;
+                match kind {
+                    CanonicalValueKind::Empty => {
+                        max_next_indent = None;
+                    }
+                    CanonicalValueKind::BlockScalar => {
+                        block_scalar = Some(BlockScalarState {
+                            parent_indent: indent,
+                            content_indent: None,
+                            max_leading_blank_indent: 0,
+                        });
+                        max_next_indent = Some(indent);
+                    }
+                    CanonicalValueKind::Scalar => {
+                        max_next_indent = Some(indent);
+                    }
+                }
+            } else {
+                return Err(StageRunError::CommandFailed(format!(
+                    "Invalid YAML under `{key}:` in `{path}`: expected a canonical block mapping \
+                     entry (`key: value`) or sequence item (`- ...`)."
+                )));
+            }
+            sections.get_mut(key).unwrap().push(line.to_owned());
+        }
+    }
+
+    if sections.is_empty() {
+        return Err(StageRunError::CommandFailed(format!(
+            "YAML file `{path}` is empty."
+        )));
+    }
+    Ok(sections)
+}
+
+fn parse_ast_grep_rule_id(path: &str, yaml: &str) -> std::result::Result<String, StageRunError> {
+    let sections = parse_canonical_single_yaml_doc(path, yaml)?;
+    let Some(id_lines) = sections.get("id") else {
+        return Err(StageRunError::CommandFailed(format!(
+            "ast-grep rule file `{path}` must declare a top-level `id:`."
+        )));
+    };
+    if id_lines.len() != 1 {
+        return Err(StageRunError::CommandFailed(format!(
+            "ast-grep rule file `{path}` must declare a single-line scalar `id:`."
+        )));
+    }
+    let Some(id) = parse_yaml_scalar_value(&id_lines[0]) else {
+        return Err(StageRunError::CommandFailed(format!(
+            "ast-grep rule file `{path}` declares an empty `id:`."
+        )));
+    };
+    if !is_valid_ast_grep_rule_id(&id) {
+        return Err(StageRunError::CommandFailed(format!(
+            "ast-grep rule file `{path}` declares an invalid rule id `{id}`."
+        )));
+    }
+    let Some(sev_lines) = sections.get("severity") else {
+        return Err(StageRunError::CommandFailed(format!(
+            "ast-grep rule `{id}` in `{path}` must explicitly declare a single-line plain \
+             `severity:` (`error`, `warning`, `info`, or `hint`)."
+        )));
+    };
+    if sev_lines.len() != 1 {
+        return Err(StageRunError::CommandFailed(format!(
+            "ast-grep rule `{id}` in `{path}` must declare a single-line plain `severity:` \
+             (`error`, `warning`, `info`, or `hint`)."
+        )));
+    }
+    let sev_plain = strip_plain_inline_comment(&sev_lines[0]).trim_matches(' ');
+    if !matches!(sev_plain, "error" | "warning" | "info" | "hint") {
+        return Err(StageRunError::CommandFailed(format!(
+            "ast-grep rule `{id}` in `{path}` declares unsupported `severity: {sev_plain}`; \
+             expected one of `error`, `warning`, `info`, or `hint`."
+        )));
+    }
+    Ok(id)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AstGrepTestDoc {
+    id: String,
+    has_valid: bool,
+    has_invalid: bool,
+}
+
+fn yaml_section_has_sequence_items(lines: &[String]) -> bool {
+    let Some(first) = lines.first() else {
+        return false;
+    };
+    // `valid:` / `invalid:` must be a block sequence (nothing after `:` except optional comment).
+    if !strip_plain_inline_comment(first)
+        .trim_matches(' ')
+        .is_empty()
+    {
+        return false;
+    }
+    // The very first child line of the section must be a sequence item (`-` or `- ...`),
+    // preventing block scalars (`valid: |`) or nested mappings from masquerading as sequences.
+    let Some(first_child) = lines.get(1) else {
+        return false;
+    };
+    let trimmed = first_child.trim_start_matches(' ');
+    trimmed == "-" || trimmed.starts_with("- ")
+}
+
+fn parse_ast_grep_test_doc(
+    path: &str,
+    yaml: &str,
+) -> std::result::Result<AstGrepTestDoc, StageRunError> {
+    let sections = parse_canonical_single_yaml_doc(path, yaml)?;
+    let Some(id_lines) = sections.get("id") else {
+        return Err(StageRunError::CommandFailed(format!(
+            "ast-grep test file `{path}` must declare a top-level `id:`."
+        )));
+    };
+    if id_lines.len() != 1 {
+        return Err(StageRunError::CommandFailed(format!(
+            "ast-grep test file `{path}` must declare a single-line scalar `id:`."
+        )));
+    }
+    let Some(id) = parse_yaml_scalar_value(&id_lines[0]) else {
+        return Err(StageRunError::CommandFailed(format!(
+            "ast-grep test file `{path}` declares an empty `id:`."
+        )));
+    };
+    if !is_valid_ast_grep_rule_id(&id) {
+        return Err(StageRunError::CommandFailed(format!(
+            "ast-grep test file `{path}` references an invalid rule id `{id}`."
+        )));
+    }
+    let has_valid = sections
+        .get("valid")
+        .is_some_and(|lines| yaml_section_has_sequence_items(lines));
+    let has_invalid = sections
+        .get("invalid")
+        .is_some_and(|lines| yaml_section_has_sequence_items(lines));
+    Ok(AstGrepTestDoc {
+        id,
+        has_valid,
+        has_invalid,
+    })
+}
+
+fn validate_clippy_disallowed_entry(
+    key: &str,
+    entry: &toml::Value,
+) -> std::result::Result<String, StageRunError> {
+    match entry {
+        toml::Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains('\n') {
+                return Err(StageRunError::CommandFailed(format!(
+                    "`clippy.toml` entry under `{key}` must be a non-empty single-line path string."
+                )));
+            }
+            Ok(trimmed.to_owned())
+        }
+        toml::Value::Table(tbl) => {
+            for k in tbl.keys() {
+                if !CLIPPY_DISALLOWED_ENTRY_KEYS.contains(&k.as_str()) {
+                    return Err(StageRunError::CommandFailed(format!(
+                        "`clippy.toml` entry under `{key}` contains unsupported key `{k}`."
+                    )));
+                }
+            }
+            let Some(path) = tbl.get("path").and_then(toml::Value::as_str) else {
+                return Err(StageRunError::CommandFailed(format!(
+                    "`clippy.toml` table entry under `{key}` must declare a string `path`."
+                )));
+            };
+            let trimmed = path.trim();
+            if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains('\n') {
+                return Err(StageRunError::CommandFailed(format!(
+                    "`clippy.toml` table entry under `{key}` has an invalid `path`."
+                )));
+            }
+            for str_key in ["reason", "replacement"] {
+                if let Some(val) = tbl.get(str_key) {
+                    if val.as_str().is_none() {
+                        return Err(StageRunError::CommandFailed(format!(
+                            "`clippy.toml` entry under `{key}` must use a string for `{str_key}`."
+                        )));
+                    }
+                }
+            }
+            if let Some(val) = tbl.get("allow-invalid") {
+                if val.as_bool().is_none() {
+                    return Err(StageRunError::CommandFailed(format!(
+                        "`clippy.toml` entry under `{key}` must use a boolean for `allow-invalid`."
+                    )));
+                }
+            }
+            Ok(trimmed.to_owned())
+        }
+        _ => Err(StageRunError::CommandFailed(format!(
+            "`clippy.toml` entries under `{key}` must be strings or inline tables."
+        ))),
+    }
+}
+
+fn validate_clippy_toml_additive(
+    base_raw: Option<&str>,
+    head_raw: &str,
+) -> std::result::Result<Vec<String>, StageRunError> {
+    let base_table: toml::Table = match base_raw {
+        Some(raw) => toml::from_str(raw).map_err(|e| {
+            StageRunError::Internal(anyhow!("Failed to parse base clippy.toml: {e}"))
+        })?,
+        None => toml::Table::new(),
+    };
+    let head_table: toml::Table = toml::from_str(head_raw).map_err(|e| {
+        StageRunError::CommandFailed(format!("Candidate `clippy.toml` is not valid TOML: {e}"))
+    })?;
+
+    let all_keys: BTreeSet<&str> = base_table
+        .keys()
+        .chain(head_table.keys())
+        .map(String::as_str)
+        .collect();
+    for key in &all_keys {
+        if !CLIPPY_DISALLOWED_KEYS.contains(key) && base_table.get(*key) != head_table.get(*key) {
+            return Err(StageRunError::CommandFailed(format!(
+                "Lint graduation may only add entries under `disallowed-methods`, \
+                 `disallowed-types`, or `disallowed-macros` in `clippy.toml` (found change to `{key}`)."
+            )));
+        }
+    }
+
+    let mut added = Vec::new();
+    for &key in CLIPPY_DISALLOWED_KEYS {
+        let base_items: &[toml::Value] = match base_table.get(key) {
+            None => &[],
+            Some(toml::Value::Array(arr)) => arr.as_slice(),
+            Some(_) => {
+                return Err(StageRunError::Internal(anyhow!(
+                    "Base clippy.toml key `{key}` is not an array"
+                )));
+            }
+        };
+        let head_items: &[toml::Value] = match head_table.get(key) {
+            None => &[],
+            Some(toml::Value::Array(arr)) => arr.as_slice(),
+            Some(_) => {
+                return Err(StageRunError::CommandFailed(format!(
+                    "Candidate `clippy.toml` key `{key}` must be an array."
+                )));
+            }
+        };
+        if base_items == head_items {
+            continue;
+        }
+        // Validate all candidate entries first.
+        let mut head_paths = Vec::with_capacity(head_items.len());
+        for item in head_items {
+            head_paths.push(validate_clippy_disallowed_entry(key, item)?);
+        }
+        let mut base_paths = BTreeSet::new();
+        for base_item in base_items {
+            if let Ok(path) = validate_clippy_disallowed_entry(key, base_item) {
+                base_paths.insert(path);
+            }
+        }
+        // Verify additive-only preservation: every base entry must remain intact.
+        let mut remaining_head: Vec<(usize, &toml::Value)> =
+            head_items.iter().enumerate().collect();
+        for base_item in base_items {
+            let Some(pos) = remaining_head.iter().position(|(_, h)| *h == base_item) else {
+                return Err(StageRunError::CommandFailed(format!(
+                    "Lint graduation may only add entries to `{key}` in `clippy.toml`; \
+                     existing entries must not be removed or weakened."
+                )));
+            };
+            remaining_head.remove(pos);
+        }
+        let mut seen_new_paths = BTreeSet::new();
+        for (idx, _) in remaining_head {
+            let new_path = &head_paths[idx];
+            if base_paths.contains(new_path) || !seen_new_paths.insert(new_path.clone()) {
+                return Err(StageRunError::CommandFailed(format!(
+                    "Lint graduation added duplicate `{key}` entry `{new_path}` in `clippy.toml`."
+                )));
+            }
+            added.push(format!("{key}:{new_path}"));
+        }
+    }
+    added.sort();
+    added.dedup();
+    if added.is_empty() {
+        return Err(StageRunError::CommandFailed(
+            "Candidate modified `clippy.toml` without adding any new disallowed-methods, \
+             disallowed-types, or disallowed-macros entry."
+                .to_owned(),
+        ));
+    }
+    Ok(added)
+}
+
+fn read_git_blob_utf8(
+    repo: &Path,
+    rev: &str,
+    path: &str,
+    max_bytes: usize,
+) -> std::result::Result<String, StageRunError> {
+    let spec = format!("{rev}:{path}");
+    let size_out = Command::new("git")
+        .args(["-c", "core.hooksPath=/dev/null", "-C"])
+        .arg(repo)
+        .args(["cat-file", "-s", &spec])
+        .output()
+        .map_err(|e| StageRunError::Internal(anyhow!("git cat-file -s failed: {e}")))?;
+    if !size_out.status.success() {
+        return Err(StageRunError::CommandFailed(format!(
+            "Failed to read `{path}` at revision `{rev}`."
+        )));
+    }
+    let blob_size: usize = String::from_utf8_lossy(&size_out.stdout)
+        .trim()
+        .parse()
+        .map_err(|e| StageRunError::Internal(anyhow!("parse git cat-file -s size: {e}")))?;
+    if blob_size > max_bytes {
+        return Err(StageRunError::CommandFailed(format!(
+            "File `{path}` exceeds maximum size ({max_bytes} bytes) for lint graduation."
+        )));
+    }
+
+    let mut child = Command::new("git")
+        .args(["-c", "core.hooksPath=/dev/null", "-C"])
+        .arg(repo)
+        .args(["show", &spec])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| StageRunError::Internal(anyhow!("git show spawn failed: {e}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| StageRunError::Internal(anyhow!("git show missing stdout pipe")))?;
+    let bytes = match read_bounded(stdout, max_bytes) {
+        Ok(b) => b,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(StageRunError::CommandFailed(format!(
+                "File `{path}` exceeds maximum size ({max_bytes} bytes) for lint graduation."
+            )));
+        }
+    };
+    let status = child
+        .wait()
+        .map_err(|e| StageRunError::Internal(anyhow!("git show wait failed: {e}")))?;
+    if !status.success() {
+        return Err(StageRunError::CommandFailed(format!(
+            "Failed to read `{path}` at revision `{rev}`."
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| StageRunError::CommandFailed(format!("File `{path}` is not valid UTF-8.")))
+}
+
+fn git_blob_exists(repo: &Path, rev: &str, path: &str) -> std::result::Result<bool, StageRunError> {
+    let status = Command::new("git")
+        .args(["-c", "core.hooksPath=/dev/null", "-C"])
+        .arg(repo)
+        .args(["cat-file", "-e", &format!("{rev}:{path}")])
+        .status()
+        .map_err(|e| StageRunError::Internal(anyhow!("git cat-file failed: {e}")))?;
+    Ok(status.success())
+}
+
+fn list_safe_ast_grep_files_at(
+    repo: &Path,
+    rev: &str,
+    subdir: &str,
+) -> std::result::Result<Vec<String>, StageRunError> {
+    let out = Command::new("git")
+        .args(["-c", "core.hooksPath=/dev/null", "-C"])
+        .arg(repo)
+        .args(["ls-tree", "-r", "-z", rev, "--", subdir])
+        .output()
+        .map_err(|e| StageRunError::Internal(anyhow!("git ls-tree failed: {e}")))?;
+    if !out.status.success() {
+        return Err(StageRunError::CommandFailed(format!(
+            "Failed to inspect `{subdir}` at candidate commit."
+        )));
+    }
+    let mut paths = Vec::new();
+    for raw_entry in out.stdout.split(|&b| b == 0) {
+        if raw_entry.is_empty() {
+            continue;
+        }
+        let Some(tab_pos) = raw_entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta = std::str::from_utf8(&raw_entry[..tab_pos]).unwrap_or("");
+        let mode = meta.split(' ').next().unwrap_or("");
+        let Ok(path) = std::str::from_utf8(&raw_entry[tab_pos + 1..]) else {
+            return Err(StageRunError::CommandFailed(format!(
+                "Non-UTF-8 path found under `{subdir}`."
+            )));
+        };
+        if mode != "100644" {
+            return Err(StageRunError::CommandFailed(format!(
+                "Refusing non-regular file mode `{mode}` under `{subdir}`: {path}"
+            )));
+        }
+        if !is_lint_graduation_allowed_path(path) {
+            return Err(StageRunError::CommandFailed(format!(
+                "Disallowed file found under `{subdir}`: `{path}`"
+            )));
+        }
+        paths.push(path.to_owned());
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn bounded_command_output(out: &std::process::Output) -> String {
+    let mut combined = String::new();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stdout.trim().is_empty() {
+        combined.push_str(stdout.trim());
+    }
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(stderr.trim());
+    }
+    if combined.chars().count() > MAX_AST_GREP_DIAG_CHARS {
+        let mut truncated: String = combined.chars().take(MAX_AST_GREP_DIAG_CHARS).collect();
+        truncated.push_str("\n...(truncated)");
+        truncated
+    } else {
+        combined
+    }
+}
+
+/// Validates a `lint-graduation` candidate commit strictly and safely:
+/// 1. Enforces the declarative allowlist (`.ast-grep/rules/*.yml`, `.ast-grep/tests/*.yml`,
+///    and root `clippy.toml`) as additive, non-executable regular files.
+/// 2. Validates additive-only `disallowed-methods` / `disallowed-types` / `disallowed-macros`
+///    entries when `clippy.toml` changed.
+/// 3. For added/updated `ast-grep` rules, requires paired `.ast-grep/tests/*.yml` cases with
+///    both `valid:` and `invalid:` fixtures, executes `ast-grep test` under a verifier-owned
+///    temporary `sgconfig.yml` (never candidate `sgconfig.yml`), and executes `ast-grep scan
+///    --error` against an exported copy of the frozen `base` commit tree.
+pub fn validate_lint_graduation_in_repo(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    environment: &BTreeMap<String, String>,
+    scratch_parent: &Path,
+) -> std::result::Result<LintProofOutcome, StageRunError> {
+    let diff_out = Command::new("git")
+        .args(["-c", "core.hooksPath=/dev/null", "-C"])
+        .arg(repo)
+        .args(["diff", "--raw", "--no-renames", "-z", base, head])
+        .output()
+        .map_err(|e| StageRunError::Internal(anyhow!("git diff failed: {e}")))?;
+    if !diff_out.status.success() {
+        return Err(StageRunError::Internal(anyhow!(
+            "git diff --raw --no-renames -z failed"
+        )));
+    }
+    let diff_raw = String::from_utf8(diff_out.stdout).map_err(|_| {
+        StageRunError::CommandFailed("Candidate diff contains non-UTF-8 file paths.".to_owned())
+    })?;
+    let diff_entries = parse_git_diff_raw_z(&diff_raw)
+        .map_err(|e| StageRunError::Internal(anyhow!("parse git diff raw: {e}")))?;
+    if diff_entries.is_empty() {
+        return Err(StageRunError::CommandFailed(
+            "Lint graduation candidate produced no file changes.".to_owned(),
+        ));
+    }
+
+    let mut changed_rule_files = Vec::new();
+    let mut changed_test_files = Vec::new();
+    let mut clippy_changed = false;
+
+    for entry in &diff_entries {
+        if !is_lint_graduation_allowed_path(&entry.path) {
+            return Err(StageRunError::CommandFailed(format!(
+                "Disallowed path modified by lint-graduation candidate: `{}`",
+                entry.path
+            )));
+        }
+        if entry.status == GitDiffStatus::Deleted {
+            return Err(StageRunError::CommandFailed(format!(
+                "Lint graduation must be additive and may not delete `{}`.",
+                entry.path
+            )));
+        }
+        if !entry.new_mode.is_absent_or_non_executable_regular() {
+            return Err(StageRunError::CommandFailed(format!(
+                "Disallowed Git file mode `{}` for `{}`.",
+                entry.new_mode, entry.path
+            )));
+        }
+        if entry.path == "clippy.toml" {
+            clippy_changed = true;
+        } else if entry.path.starts_with(".ast-grep/rules/") {
+            changed_rule_files.push(entry.path.clone());
+        } else if entry.path.starts_with(".ast-grep/tests/") {
+            changed_test_files.push(entry.path.clone());
+        }
+    }
+    changed_rule_files.sort();
+    changed_test_files.sort();
+
+    if changed_rule_files.is_empty() && !clippy_changed {
+        return Err(StageRunError::CommandFailed(
+            "Lint graduation must add or update at least one `.ast-grep/rules/*.yml` rule or \
+             add disallowed entries in `clippy.toml`."
+                .to_owned(),
+        ));
+    }
+    if changed_rule_files.is_empty() && !changed_test_files.is_empty() {
+        return Err(StageRunError::CommandFailed(
+            "Lint graduation modified `.ast-grep/tests/*.yml` without adding or updating a \
+             corresponding rule under `.ast-grep/rules/*.yml`."
+                .to_owned(),
+        ));
+    }
+
+    let clippy_disallowed_added = if clippy_changed {
+        let base_clippy = if git_blob_exists(repo, base, "clippy.toml")? {
+            Some(read_git_blob_utf8(
+                repo,
+                base,
+                "clippy.toml",
+                MAX_CLIPPY_TOML_BYTES,
+            )?)
+        } else {
+            if git_blob_exists(repo, base, ".clippy.toml")? {
+                return Err(StageRunError::CommandFailed(
+                    "Base repository already tracks `.clippy.toml`; refusing to create conflicting `clippy.toml`."
+                        .to_owned(),
+                ));
+            }
+            None
+        };
+        let head_clippy = read_git_blob_utf8(repo, head, "clippy.toml", MAX_CLIPPY_TOML_BYTES)?;
+        validate_clippy_toml_additive(base_clippy.as_deref(), &head_clippy)?
+    } else {
+        Vec::new()
+    };
+
+    if changed_rule_files.is_empty() {
+        return Ok(LintProofOutcome {
+            rule_ids: Vec::new(),
+            rule_files: Vec::new(),
+            test_files: Vec::new(),
+            clippy_disallowed_added,
+            ast_grep_tests_passed: false,
+            base_scan_clean: false,
+        });
+    }
+
+    // Inspect all rule and test files at `head` under `.ast-grep/{rules,tests}` and
+    // enforce rule ID uniqueness across ALL rule files (not only changed ones).
+    let all_rule_files = list_safe_ast_grep_files_at(repo, head, ".ast-grep/rules")?;
+    let all_test_files = list_safe_ast_grep_files_at(repo, head, ".ast-grep/tests")?;
+    let changed_rule_set: BTreeSet<&str> = changed_rule_files.iter().map(String::as_str).collect();
+    let mut rule_ids = Vec::new();
+    let mut seen_rule_ids = BTreeSet::new();
+    let mut changed_rule_blobs: BTreeMap<String, String> = BTreeMap::new();
+    let mut all_rule_blobs: BTreeMap<String, String> = BTreeMap::new();
+    for rule_path in &all_rule_files {
+        let yaml = read_git_blob_utf8(repo, head, rule_path, MAX_LINT_YAML_BYTES)?;
+        let id = parse_ast_grep_rule_id(rule_path, &yaml)?;
+        if !seen_rule_ids.insert(id.clone()) {
+            return Err(StageRunError::CommandFailed(format!(
+                "Duplicate ast-grep rule id `{id}` across `.ast-grep/rules/*.yml`."
+            )));
+        }
+        if changed_rule_set.contains(rule_path.as_str()) {
+            rule_ids.push(id);
+            changed_rule_blobs.insert(rule_path.clone(), yaml.clone());
+        }
+        all_rule_blobs.insert(rule_path.clone(), yaml);
+    }
+    rule_ids.sort();
+
+    if all_test_files.is_empty() {
+        return Err(StageRunError::CommandFailed(
+            "Lint graduation requires `.ast-grep/tests/*.yml` fixtures with both `valid:` and \
+             `invalid:` cases for every proposed rule."
+                .to_owned(),
+        ));
+    }
+
+    let mut test_coverage: BTreeMap<String, (bool, bool, Vec<String>)> = BTreeMap::new();
+    let mut all_test_blobs: BTreeMap<String, String> = BTreeMap::new();
+    for test_path in &all_test_files {
+        let yaml = read_git_blob_utf8(repo, head, test_path, MAX_LINT_YAML_BYTES)?;
+        let doc = parse_ast_grep_test_doc(test_path, &yaml)?;
+        let entry = test_coverage
+            .entry(doc.id)
+            .or_insert_with(|| (false, false, Vec::new()));
+        entry.0 |= doc.has_valid;
+        entry.1 |= doc.has_invalid;
+        if !entry.2.contains(test_path) {
+            entry.2.push(test_path.clone());
+        }
+        all_test_blobs.insert(test_path.clone(), yaml);
+    }
+
+    let mut covered_test_files = BTreeSet::new();
+    for rule_id in &rule_ids {
+        let Some((has_valid, has_invalid, files)) = test_coverage.get(rule_id) else {
+            return Err(StageRunError::CommandFailed(format!(
+                "Proposed ast-grep rule `{rule_id}` is missing a test fixture under `.ast-grep/tests/`."
+            )));
+        };
+        if !*has_valid || !*has_invalid {
+            return Err(StageRunError::CommandFailed(format!(
+                "Test fixture for ast-grep rule `{rule_id}` must declare both non-empty `valid:` \
+                 (negative) and `invalid:` (positive) cases."
+            )));
+        }
+        for f in files {
+            covered_test_files.insert(f.clone());
+        }
+    }
+    let test_files: Vec<String> = covered_test_files.into_iter().collect();
+
+    // Execute `ast-grep test` and `ast-grep scan` using verifier-synthesized sgconfig.yml files
+    // inside a private scratch directory (NEVER reading candidate-authored sgconfig.yml).
+    let ast_grep_bin = std::env::var("ORDER_UP_AST_GREP_BIN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "ast-grep".to_owned());
+
+    let scratch = TempBuilder::new()
+        .prefix("lint-proof-")
+        .tempdir_in(scratch_parent)
+        .map_err(|e| StageRunError::Internal(anyhow!("create lint-proof tempdir: {e}")))?;
+
+    // 1) Materialize all verified rules & tests from `head` and run `ast-grep test`.
+    let test_env = scratch.path().join("test-env");
+    let test_rules_dir = test_env.join("rules");
+    let test_cases_dir = test_env.join("tests");
+    std::fs::create_dir_all(&test_rules_dir)
+        .and_then(|()| std::fs::create_dir_all(&test_cases_dir))
+        .map_err(|e| StageRunError::Internal(anyhow!("create ast-grep test dirs: {e}")))?;
+
+    for (rule_path, content) in &all_rule_blobs {
+        let name = rule_path
+            .strip_prefix(".ast-grep/rules/")
+            .ok_or_else(|| StageRunError::Internal(anyhow!("unexpected rule path: {rule_path}")))?;
+        std::fs::write(test_rules_dir.join(name), content)
+            .map_err(|e| StageRunError::Internal(anyhow!("write rule file {name}: {e}")))?;
+    }
+    for (test_path, content) in &all_test_blobs {
+        let name = test_path
+            .strip_prefix(".ast-grep/tests/")
+            .ok_or_else(|| StageRunError::Internal(anyhow!("unexpected test path: {test_path}")))?;
+        std::fs::write(test_cases_dir.join(name), content)
+            .map_err(|e| StageRunError::Internal(anyhow!("write test file {name}: {e}")))?;
+    }
+    let test_sgconfig = test_env.join("sgconfig.yml");
+    std::fs::write(
+        &test_sgconfig,
+        "ruleDirs:\n  - rules\ntestConfigs:\n  - testDir: tests\n",
+    )
+    .map_err(|e| StageRunError::Internal(anyhow!("write test sgconfig.yml: {e}")))?;
+
+    let mut test_cmd = Command::new(&ast_grep_bin);
+    test_cmd
+        .args(["test", "-c"])
+        .arg(&test_sgconfig)
+        .arg("--skip-snapshot-tests")
+        .current_dir(&test_env)
+        .env_clear();
+    for (k, v) in environment {
+        test_cmd.env(k, v);
+    }
+    if !environment.contains_key("PATH") {
+        if let Ok(path) = std::env::var("PATH") {
+            test_cmd.env("PATH", path);
+        }
+    }
+    let test_out = test_cmd.output().map_err(|e| {
+        StageRunError::Internal(anyhow!("Failed to execute `{ast_grep_bin} test`: {e}"))
+    })?;
+    if !test_out.status.success() {
+        return Err(StageRunError::CommandFailed(format!(
+            "ast-grep rule test suite failed:\n{}",
+            bounded_command_output(&test_out)
+        )));
+    }
+
+    // 2) Export the frozen `base` tree and scan it rule-by-rule with `--rule` from
+    //    `base_tree_dir` so rule-level `files:`/`ignores:` globs resolve relative to
+    //    the repository root while ignoring any repo-local `sgconfig.yml`.
+    let base_scan = scratch.path().join("base-scan");
+    let scan_rules_dir = base_scan.join("rules");
+    let base_tree_dir = base_scan.join("tree");
+    std::fs::create_dir_all(&scan_rules_dir)
+        .and_then(|()| std::fs::create_dir_all(&base_tree_dir))
+        .map_err(|e| StageRunError::Internal(anyhow!("create ast-grep base scan dirs: {e}")))?;
+    let mut materialized_scan_rules = Vec::with_capacity(changed_rule_blobs.len());
+    for (rule_path, content) in &changed_rule_blobs {
+        let name = rule_path
+            .strip_prefix(".ast-grep/rules/")
+            .ok_or_else(|| StageRunError::Internal(anyhow!("unexpected rule path: {rule_path}")))?;
+        let dest = scan_rules_dir.join(name);
+        std::fs::write(&dest, content)
+            .map_err(|e| StageRunError::Internal(anyhow!("write scan rule {name}: {e}")))?;
+        materialized_scan_rules.push((rule_path.clone(), dest));
+    }
+
+    let temp_index = base_scan.join("base.index");
+    let read_tree = Command::new("git")
+        .args(["-c", "core.hooksPath=/dev/null", "-C"])
+        .arg(repo)
+        .args(["read-tree", base])
+        .env("GIT_INDEX_FILE", &temp_index)
+        .output()
+        .map_err(|e| StageRunError::Internal(anyhow!("git read-tree base failed: {e}")))?;
+    if !read_tree.status.success() {
+        return Err(StageRunError::Internal(anyhow!(
+            "git read-tree {base} failed: {}",
+            bounded_command_output(&read_tree)
+        )));
+    }
+    let mut prefix = base_tree_dir.as_os_str().to_os_string();
+    prefix.push("/");
+    let checkout_index = Command::new("git")
+        .args(["-c", "core.hooksPath=/dev/null", "-C"])
+        .arg(repo)
+        .args(["checkout-index", "-a", "-f"])
+        .arg({
+            let mut arg = std::ffi::OsString::from("--prefix=");
+            arg.push(&prefix);
+            arg
+        })
+        .env("GIT_INDEX_FILE", &temp_index)
+        .output()
+        .map_err(|e| StageRunError::Internal(anyhow!("git checkout-index base failed: {e}")))?;
+    if !checkout_index.status.success() {
+        return Err(StageRunError::Internal(anyhow!(
+            "git checkout-index {base} failed: {}",
+            bounded_command_output(&checkout_index)
+        )));
+    }
+
+    for (rule_path, scan_rule_file) in &materialized_scan_rules {
+        let mut scan_cmd = Command::new(&ast_grep_bin);
+        scan_cmd
+            .args(["scan", "--rule"])
+            .arg(scan_rule_file)
+            .args(["--error", "."])
+            .current_dir(&base_tree_dir)
+            .env_clear();
+        for (k, v) in environment {
+            scan_cmd.env(k, v);
+        }
+        if !environment.contains_key("PATH") {
+            if let Ok(path) = std::env::var("PATH") {
+                scan_cmd.env("PATH", path);
+            }
+        }
+        let scan_out = scan_cmd.output().map_err(|e| {
+            StageRunError::Internal(anyhow!("Failed to execute `{ast_grep_bin} scan`: {e}"))
+        })?;
+        if !scan_out.status.success() {
+            return Err(StageRunError::CommandFailed(format!(
+                "Proposed ast-grep rule `{rule_path}` reported existing violations against frozen base `{}`:\n{}",
+                &base[..base.len().min(12)],
+                bounded_command_output(&scan_out)
+            )));
+        }
+    }
+
+    Ok(LintProofOutcome {
+        rule_ids,
+        rule_files: changed_rule_files,
+        test_files,
+        clippy_disallowed_added,
+        ast_grep_tests_passed: true,
+        base_scan_clean: true,
+    })
+}
+
 fn locked_shell(repo: &Path, lock: &Path) -> Result<PathBuf> {
     let repo_canon = std::fs::canonicalize(repo)?;
     let mut cursor = lock.parent();
@@ -2875,6 +4114,7 @@ mod tests {
             SKILL_CONSOLIDATE,
             REGRESSION_FIX,
             BOOTSTRAP_VERIFICATION,
+            LINT_GRADUATION,
         ] {
             let task = load_implementation(&root, kind)
                 .unwrap_or_else(|e| panic!("failed to load kitchen task `{kind}`: {e}"));
@@ -2889,6 +4129,10 @@ mod tests {
             }
             if kind == BOOTSTRAP_VERIFICATION {
                 assert_eq!(task.prompt_name, "bootstrap-verification-v1.txt");
+                assert_eq!(task.max_minutes, 30);
+            }
+            if kind == LINT_GRADUATION {
+                assert_eq!(task.prompt_name, "lint-graduation-v1.txt");
                 assert_eq!(task.max_minutes, 30);
             }
         }

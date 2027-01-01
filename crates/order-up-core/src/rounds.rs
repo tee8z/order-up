@@ -24,6 +24,7 @@ pub enum RoundDetail {
     Full(FullRoundDetail),
     RegressionProof(Box<RegressionProofRoundDetail>),
     BootstrapVerify(BootstrapVerifyRoundDetail),
+    LintProof(LintProofRoundDetail),
     Review(Box<ReviewRoundDetail>),
 }
 
@@ -45,6 +46,9 @@ impl RoundDetail {
                 .map_err(parse_err),
             "bootstrap_verify" => serde_json::from_str::<BootstrapVerifyRoundDetail>(raw)
                 .map(Self::BootstrapVerify)
+                .map_err(parse_err),
+            "lint_proof" => serde_json::from_str::<LintProofRoundDetail>(raw)
+                .map(Self::LintProof)
                 .map_err(parse_err),
             "review" => serde_json::from_str::<ReviewRoundDetail>(raw)
                 .map(|detail| Self::Review(Box::new(detail)))
@@ -175,6 +179,25 @@ pub struct BootstrapVerifyRoundDetail {
     pub skill_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pillars: Vec<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Detail payload for `rounds.kind = "lint_proof"`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LintProofRoundDetail {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clippy_disallowed_added: Vec<String>,
+    #[serde(default)]
+    pub ast_grep_tests_passed: bool,
+    #[serde(default)]
+    pub base_scan_clean: bool,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
@@ -766,5 +789,31 @@ mod tests {
         );
         assert_eq!(findings[1].file, None);
         assert_eq!(findings[1].line, Some(10));
+    }
+
+    #[test]
+    fn lint_proof_round_detail_parses_structured_evidence() {
+        let raw = json!({
+            "rule_ids": ["no-direct-unwrap"],
+            "rule_files": [".ast-grep/rules/no-direct-unwrap.yml"],
+            "test_files": [".ast-grep/tests/no-direct-unwrap.yml"],
+            "clippy_disallowed_added": ["disallowed-methods:std::env::set_var"],
+            "ast_grep_tests_passed": true,
+            "base_scan_clean": true
+        })
+        .to_string();
+        let RoundDetail::LintProof(lp) = RoundDetail::parse_for_kind("lint_proof", &raw).unwrap()
+        else {
+            panic!("expected LintProof");
+        };
+        assert_eq!(lp.rule_ids, vec!["no-direct-unwrap"]);
+        assert_eq!(lp.rule_files, vec![".ast-grep/rules/no-direct-unwrap.yml"]);
+        assert_eq!(lp.test_files, vec![".ast-grep/tests/no-direct-unwrap.yml"]);
+        assert_eq!(
+            lp.clippy_disallowed_added,
+            vec!["disallowed-methods:std::env::set_var"]
+        );
+        assert!(lp.ast_grep_tests_passed);
+        assert!(lp.base_scan_clean);
     }
 }

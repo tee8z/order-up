@@ -71,7 +71,7 @@ Put the check key at the end of the same line.
 [AC-docs] Document the change
 ```
 
-Use `quick/<stage>`, `verification/<stage>`, `test/<exact_test_name>`, `browser/<criterion>`, `regression-proof`, `bootstrap-verify`, `independent-review` or `remote-ci`.
+Use `quick/<stage>`, `verification/<stage>`, `test/<exact_test_name>`, `browser/<criterion>`, `regression-proof`, `bootstrap-verify`, `lint-proof`, `independent-review` or `remote-ci`.
 Use up to 80 ASCII letters, digits, dots, hyphens, underscores or slashes per ID suffix and stage/criterion key.
 For `test/<exact_test_name>`, use an exact Rust libtest path (`foo` or `mod::foo`, up to 128 ASCII identifier characters).
 Named tests require a Rust workspace with tracked `Cargo.toml` and `Cargo.lock` files at its root.
@@ -190,3 +190,26 @@ argv = [
 Ensure `cargo-mutants` is available in the stage's environment (or wrap the command with `nix develop --no-update-lock-file --command`).
 Keep `paths` and `-p` scoped to critical crates, or use `trigger = ["extended"]` to run diff-scoped mutations outside routine PR verification.
 Updating `.order-up.toml` requires a separately reviewed CI policy PR; see [Land a reviewed CI policy update](operations.md#land-a-reviewed-ci-policy-or-nix-update).
+
+## Graduate recurring findings into declarative AST lints
+
+When recurring lessons are flagged `deterministic_check_candidate` across at least two distinct runs within the decay window, an enrolled target can opt into declarative AST lint graduation under `[targets.<id>.dreams]`:
+
+```toml
+[targets.example.dreams]
+enabled = true
+lint_graduation = true
+lint_graduation_max_per_sweep = 1
+lint_graduation_decay_days = 30
+```
+
+During Dreams sweeps, the controller deduplicates corroborated clusters and opens draft `lint-graduation` upkeep PRs for human review.
+The [verifier](../crates/order-up-verifier/src/tasks.rs) enforces a strict declarative allowlist:
+
+- Only non-executable regular files under `.ast-grep/rules/*.yml`, `.ast-grep/tests/*.yml`, and additive `disallowed-methods`, `disallowed-types`, or `disallowed-macros` entries in root `clippy.toml` are permitted.
+- `.order-up.toml`, `sgconfig.yml`, `scripts/`, `nix/`, and product code remain blocked.
+- Every added or updated `ast-grep` rule must include paired `valid:` and `invalid:` cases under `.ast-grep/tests/*.yml`, pass `ast-grep test` under a verifier-synthesized temporary `sgconfig.yml`, and scan cleanly against the frozen base commit.
+
+To enforce merged `.ast-grep/rules/*.yml` rules on later PRs without weakening them, use the base-frozen [ast-grep type](../kitchen/types/ast-grep.toml) (`type = "ast-grep"`).
+You can also add a `[stages.ast-grep]` stage in `.order-up.toml` that loads rules strictly from `KITCHEN_BASE`.
+Updating `.order-up.toml` requires a separately reviewed CI policy PR.

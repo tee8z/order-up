@@ -350,6 +350,75 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
         rows.push(("`bootstrap-verify`".to_owned(), status, detail_text));
     }
 
+    // Declarative AST lint graduation proof round (if present).
+    let mut has_lint_proof = false;
+    if let Some(lp_round) = input
+        .records
+        .rounds
+        .iter()
+        .rev()
+        .find(|r| r.kind == "lint_proof")
+    {
+        has_lint_proof = true;
+        let status = match lp_round.outcome.as_deref() {
+            Some("pass") => "PASS",
+            Some("fail") => "FAIL",
+            _ => "NOT_RUN",
+        };
+        let detail_text = lp_round
+            .detail
+            .as_deref()
+            .and_then(|raw| {
+                order_up_core::rounds::RoundDetail::parse_for_kind("lint_proof", raw).ok()
+            })
+            .and_then(|parsed| match parsed {
+                order_up_core::rounds::RoundDetail::LintProof(lp) => Some(lp),
+                _ => None,
+            })
+            .map(|lp| {
+                let mut parts = Vec::new();
+                if !lp.rule_ids.is_empty() {
+                    let ids = lp
+                        .rule_ids
+                        .iter()
+                        .take(4)
+                        .map(|id| format!("`{}`", sanitize_cell(id)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let suffix = if lp.rule_ids.len() > 4 {
+                        format!(" (+{})", lp.rule_ids.len() - 4)
+                    } else {
+                        String::new()
+                    };
+                    parts.push(format!(
+                        "{} ast-grep rule(s) ({ids}{suffix}), {} test file(s)",
+                        lp.rule_ids.len(),
+                        lp.test_files.len()
+                    ));
+                    if lp.ast_grep_tests_passed {
+                        parts.push("`ast-grep test` passed".to_owned());
+                    }
+                    if lp.base_scan_clean {
+                        parts.push("frozen base scan clean".to_owned());
+                    }
+                }
+                if !lp.clippy_disallowed_added.is_empty() {
+                    parts.push(format!(
+                        "{} `clippy.toml` disallowed addition(s)",
+                        lp.clippy_disallowed_added.len()
+                    ));
+                }
+                if parts.is_empty() {
+                    "declarative lint proof passed".to_owned()
+                } else {
+                    parts.join(" · ")
+                }
+            })
+            .unwrap_or_else(|| "declarative lint validation passed".to_owned());
+        checks.insert("lint-proof".to_owned(), status);
+        rows.push(("`lint-proof`".to_owned(), status, detail_text));
+    }
+
     // Browser acceptance criteria verdicts from verifier_result.
     if let Some(browser_obj) = verifier_result
         .as_ref()
@@ -587,6 +656,12 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
     if has_bootstrap_verify {
         limitations.push(
             "Drafted `.order-up.toml` commands were statically validated (never auto-executed as `order-up-expo` prior to human review); inspect the manifest diff and run a manual trial before merging."
+                .to_owned(),
+        );
+    }
+    if has_lint_proof {
+        limitations.push(
+            "Graduated declarative lint rules are proposed as a draft PR for human review; verify rule scope, test fixtures, and base-frozen enforcement before merging."
                 .to_owned(),
         );
     }
@@ -1740,6 +1815,62 @@ mod tests {
         assert_eq!(
             sanitize_trace_code_text("a`b```c\n|@owner", 64),
             "a b   c  @owner"
+        );
+    }
+
+    #[test]
+    fn renders_lint_proof_row_and_draft_limitation() {
+        let records = PrEvidenceRecords {
+            rounds: vec![PrEvidenceRoundRow {
+                kind: "lint_proof".to_owned(),
+                outcome: Some("pass".to_owned()),
+                started: "2026-12-25T00:00:00+00:00".to_owned(),
+                finished: Some("2026-12-25T00:00:10+00:00".to_owned()),
+                reviewer_provider: None,
+                detail: Some(
+                    json!({
+                        "rule_ids": ["no-direct-unwrap"],
+                        "rule_files": [".ast-grep/rules/no-direct-unwrap.yml"],
+                        "test_files": [".ast-grep/tests/no-direct-unwrap.yml"],
+                        "clippy_disallowed_added": ["disallowed-methods:std::env::set_var"],
+                        "ast_grep_tests_passed": true,
+                        "base_scan_clean": true
+                    })
+                    .to_string(),
+                ),
+            }],
+            verifier_inputs: None,
+            verifier_result: None,
+        };
+        let body = render_pr_body_with_criteria(
+            &PrBodyInput {
+                title: "Graduate recurring rust lint check",
+                identifier: "LINT-1",
+                head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                tree: "cccccccccccccccccccccccccccccccccccccccc",
+                base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                deployment: "Manual.",
+                consolidation_note: "",
+                records: &records,
+                evidence_unavailable: false,
+                test_integrity: None,
+                changed_files: Some(3),
+                unrun_trigger_stages: BTreeMap::new(),
+                stage_matrix_counts: BTreeMap::new(),
+            },
+            "[AC-proof] Verify rule tests and base scan [check:lint-proof]",
+        );
+        assert!(
+            body.contains("| `lint-proof` | PASS | 1 ast-grep rule(s) (`no-direct-unwrap`), 1 test file(s) · `ast-grep test` passed · frozen base scan clean · 1 `clippy.toml` disallowed addition(s) |"),
+            "body:\n{body}"
+        );
+        assert!(
+            body.contains("| `AC-proof` | `lint-proof` | PASS |"),
+            "expected AC-proof mapping:\n{body}"
+        );
+        assert!(
+            body.contains("Graduated declarative lint rules are proposed as a draft PR"),
+            "body:\n{body}"
         );
     }
 }

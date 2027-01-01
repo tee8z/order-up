@@ -52,6 +52,22 @@ pub const DEFAULT_FRICTION_RETENTION_DAYS: u32 = 30;
 /// Upper bound accepted for `friction_retention_days`.
 pub const MAX_FRICTION_RETENTION_DAYS: u32 = 365;
 
+/// Default opt-in setting for scheduled declarative lint graduation during dreams sweeps.
+pub const DEFAULT_LINT_GRADUATION_ENABLED: bool = false;
+
+/// Default maximum corroborated lint graduation clusters queued per target per dreams sweep.
+pub const DEFAULT_LINT_GRADUATION_MAX_PER_SWEEP: u32 = 1;
+
+/// Upper bound accepted for `lint_graduation_max_per_sweep`.
+pub const MAX_LINT_GRADUATION_MAX_PER_SWEEP: u32 = 5;
+
+/// Default age decay window (days) for review findings eligible for lint graduation.
+pub const DEFAULT_LINT_GRADUATION_DECAY_DAYS: u32 = 30;
+
+/// Upper bound accepted for `lint_graduation_decay_days` (matches the 90-day
+/// SQL retention window for observed `work_lessons`).
+pub const MAX_LINT_GRADUATION_DECAY_DAYS: u32 = 90;
+
 const fn default_dreams_enabled() -> bool {
     true
 }
@@ -78,6 +94,18 @@ const fn default_friction_max_per_sweep() -> u32 {
 
 const fn default_friction_retention_days() -> u32 {
     DEFAULT_FRICTION_RETENTION_DAYS
+}
+
+const fn default_lint_graduation_enabled() -> bool {
+    DEFAULT_LINT_GRADUATION_ENABLED
+}
+
+const fn default_lint_graduation_max_per_sweep() -> u32 {
+    DEFAULT_LINT_GRADUATION_MAX_PER_SWEEP
+}
+
+const fn default_lint_graduation_decay_days() -> u32 {
+    DEFAULT_LINT_GRADUATION_DECAY_DAYS
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -109,6 +137,12 @@ pub struct TargetDreamsConfig {
     pub friction_max_per_sweep: u32,
     #[serde(default = "default_friction_retention_days")]
     pub friction_retention_days: u32,
+    #[serde(default = "default_lint_graduation_enabled")]
+    pub lint_graduation: bool,
+    #[serde(default = "default_lint_graduation_max_per_sweep")]
+    pub lint_graduation_max_per_sweep: u32,
+    #[serde(default = "default_lint_graduation_decay_days")]
+    pub lint_graduation_decay_days: u32,
 }
 
 impl Default for TargetDreamsConfig {
@@ -121,6 +155,9 @@ impl Default for TargetDreamsConfig {
             friction_triage: default_friction_triage_enabled(),
             friction_max_per_sweep: default_friction_max_per_sweep(),
             friction_retention_days: default_friction_retention_days(),
+            lint_graduation: default_lint_graduation_enabled(),
+            lint_graduation_max_per_sweep: default_lint_graduation_max_per_sweep(),
+            lint_graduation_decay_days: default_lint_graduation_decay_days(),
         }
     }
 }
@@ -151,6 +188,16 @@ impl TargetDreamsConfig {
         if !(1..=MAX_FRICTION_RETENTION_DAYS).contains(&self.friction_retention_days) {
             return Err(OrderUpError::Config(format!(
                 "dreams.friction_retention_days must be between 1 and {MAX_FRICTION_RETENTION_DAYS}"
+            )));
+        }
+        if !(1..=MAX_LINT_GRADUATION_MAX_PER_SWEEP).contains(&self.lint_graduation_max_per_sweep) {
+            return Err(OrderUpError::Config(format!(
+                "dreams.lint_graduation_max_per_sweep must be between 1 and {MAX_LINT_GRADUATION_MAX_PER_SWEEP}"
+            )));
+        }
+        if !(1..=MAX_LINT_GRADUATION_DECAY_DAYS).contains(&self.lint_graduation_decay_days) {
+            return Err(OrderUpError::Config(format!(
+                "dreams.lint_graduation_decay_days must be between 1 and {MAX_LINT_GRADUATION_DECAY_DAYS}"
             )));
         }
         Ok(())
@@ -504,5 +551,38 @@ enabled = false
         // Disabled target `beta` does not affect next_due_unix.
         assert_eq!(st.next_due_unix(&reg, 10_500), Some(13_600));
         assert_eq!(st.next_due_unix(&reg, 13_600), Some(13_600));
+    }
+
+    #[test]
+    fn lint_graduation_dreams_config_defaults_and_bounds() {
+        let cfg = TargetDreamsConfig::default();
+        assert!(!cfg.lint_graduation);
+        assert_eq!(cfg.lint_graduation_max_per_sweep, 1);
+        assert_eq!(cfg.lint_graduation_decay_days, 30);
+        assert!(cfg.validate().is_ok());
+
+        let bad_cap = TargetDreamsConfig {
+            lint_graduation_max_per_sweep: 0,
+            ..TargetDreamsConfig::default()
+        };
+        assert!(bad_cap.validate().is_err());
+
+        let over_cap = TargetDreamsConfig {
+            lint_graduation_max_per_sweep: 6,
+            ..TargetDreamsConfig::default()
+        };
+        assert!(over_cap.validate().is_err());
+
+        let bad_decay = TargetDreamsConfig {
+            lint_graduation_decay_days: 0,
+            ..TargetDreamsConfig::default()
+        };
+        assert!(bad_decay.validate().is_err());
+
+        let over_decay = TargetDreamsConfig {
+            lint_graduation_decay_days: 91,
+            ..TargetDreamsConfig::default()
+        };
+        assert!(over_decay.validate().is_err());
     }
 }

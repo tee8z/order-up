@@ -20,7 +20,10 @@ use order_up_core::{
         VerificationIdentity,
     },
     land_queue::LandQueueEntry,
-    lessons::{run_task_kind, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, PR_REVIEW_TASK},
+    lessons::{
+        run_task_kind, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, LINT_GRADUATION_TASK,
+        PR_REVIEW_TASK,
+    },
     model::RunRow,
 };
 use order_up_db::{EnqueueLandOutcome, EnqueueLandRequest, OrderUpWriteDb};
@@ -230,13 +233,21 @@ fn pr_for_repository(url: &str, repository: &str) -> Result<PrRef> {
 fn is_approval_paseo_excluded_task(run: &RunRow) -> bool {
     matches!(
         run_task_kind(run.task_spec.as_deref()).as_deref(),
-        Some(BOOTSTRAP_VERIFICATION_TASK | FRICTION_UPKEEP_TASK | PR_REVIEW_TASK)
+        Some(
+            BOOTSTRAP_VERIFICATION_TASK
+                | FRICTION_UPKEEP_TASK
+                | LINT_GRADUATION_TASK
+                | PR_REVIEW_TASK
+        )
     )
 }
 
 fn eligible(run: &RunRow, profile: &TargetProfile) -> bool {
     !run.is_cancelled()
-        && run_task_kind(run.task_spec.as_deref()).as_deref() != Some(BOOTSTRAP_VERIFICATION_TASK)
+        && !matches!(
+            run_task_kind(run.task_spec.as_deref()).as_deref(),
+            Some(BOOTSTRAP_VERIFICATION_TASK | LINT_GRADUATION_TASK)
+        )
         && if profile.uses_git_queue() {
             run.stage == "ready"
         } else {
@@ -3311,5 +3322,66 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("Check the Land Queue"), "{err}");
+    }
+
+    #[test]
+    fn lint_graduation_task_is_excluded_from_paseo_approval_and_auto_enrollment() {
+        use order_up_core::config::ProjectRegistry;
+
+        let mut run = RunRow {
+            id: "run-lint-1".to_owned(),
+            issue_id: 1,
+            identifier: "LINT-1".to_owned(),
+            title: "Graduate recurring lint check".to_owned(),
+            instructions: String::new(),
+            fingerprint: "f".repeat(64),
+            stage: "pr_open".to_owned(),
+            attempt: 1,
+            created: "2026-12-15T00:00:00Z".to_owned(),
+            updated: "2026-12-15T00:00:00Z".to_owned(),
+            head: Some("b".repeat(40)),
+            tree: Some("c".repeat(40)),
+            agent_id: None,
+            summary: String::new(),
+            pr_url: Some("https://github.com/example/demo/pull/10".to_owned()),
+            cancel: 0,
+            base: Some("a".repeat(40)),
+            target_id: "demo".to_owned(),
+            profile_hash: "p".repeat(64),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(
+                json!({
+                    "inputs": {
+                        "kind": LINT_GRADUATION_TASK,
+                        "target_id": "demo",
+                        "rule_ref": "no-direct-unwrap",
+                    }
+                })
+                .to_string(),
+            ),
+            feedback_parent: None,
+            published_head: None,
+            published_branch: None,
+            order_id: None,
+        };
+        let profile = ProjectRegistry::from_toml_str(
+            "version = 2\n[targets.demo]\nname = 'Demo'\nproject = 'DEMO'\n\
+             repository = 'example/demo'\nbranch = 'main'\ndeployment = 'test'\n\
+             merge = 'review'\n",
+        )
+        .unwrap()
+        .targets
+        .remove("demo")
+        .unwrap();
+
+        assert!(is_approval_paseo_excluded_task(&run));
+        assert!(!eligible(&run, &profile));
+
+        // Control: an ordinary implementation run on the same merge=review profile IS eligible.
+        run.task_spec = None;
+        assert!(!is_approval_paseo_excluded_task(&run));
+        assert!(eligible(&run, &profile));
     }
 }

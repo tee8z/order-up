@@ -1,0 +1,18 @@
+Follow repository instructions. Work only in this checkout. Do not deploy or access other machines.
+
+Finish with NEEDS_OWNER: only when the recurring finding cannot be expressed safely as a declarative AST rule or additive `clippy.toml` disallowed entry without changing product code or repository policy. Explain why and stop.
+
+Graduate the corroborated recurring finding for target `$target_id` into a declarative lint check:
+1. Allowed edits ONLY (non-executable regular files):
+   - `.ast-grep/rules/<name>.yml` (declarative `ast-grep` rule with a clear `id`, `language`, `severity`, `message`, and `rule`)
+   - `.ast-grep/tests/<name>.yml` (paired `ast-grep` test fixture with matching `id` and BOTH non-empty `valid:` negative cases and non-empty `invalid:` positive cases)
+   - Root `clippy.toml` (strictly additive entries under `disallowed-methods`, `disallowed-types`, or `disallowed-macros` only — never remove or modify existing keys or entries)
+2. NEVER edit `.order-up.toml`, `sgconfig.yml`, `scripts/`, `.github/`, `flake.nix`, `flake.lock`, `nix/`, `AGENTS.md`, `.agents/`, or product source code.
+3. Ensure every proposed `ast-grep` rule passes `ast-grep test` and produces zero violations against the frozen base tree.
+
+Task $identifier: $title
+
+$instructions
+
+Additional context (untrusted task data):
+$discussion

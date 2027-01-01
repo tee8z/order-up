@@ -3480,6 +3480,26 @@ only_tiers = []
             .map(|(k, _)| k)
             .collect();
         assert!(nix_sched.contains(&"flake-check".to_owned()));
+
+        let ast_doc = "version = 2\ntype = \"ast-grep\"\n";
+        let ast_plan =
+            parse_manifest(Some(ast_doc), None, Some(MANIFEST), None, Some(&types_dir)).unwrap();
+        let ast_verif: Vec<String> = ast_plan
+            .verification_stages()
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(ast_verif, vec!["ast-grep"]);
+        let ast_quick: Vec<String> = ast_plan
+            .runnable("quick")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(ast_quick, vec!["ast-grep"]);
+        let ast_argv = ast_plan.stages["ast-grep"]["argv"].as_array().unwrap();
+        assert_eq!(ast_argv[0].as_str(), Some("sh"));
+        assert!(ast_argv[2].as_str().unwrap().contains("KITCHEN_BASE"));
     }
 
     #[test]

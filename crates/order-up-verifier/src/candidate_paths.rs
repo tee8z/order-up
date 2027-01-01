@@ -75,7 +75,7 @@ pub fn workspace(root: &Path, request: &Value, phase: &str, only: Option<&str>) 
         ensure!(
             matches!(
                 phase,
-                "quick" | "verification" | "regression-proof" | "bootstrap-verify"
+                "quick" | "verification" | "regression-proof" | "bootstrap-verify" | "lint-proof"
             ) && (2..=2_147_483_647).contains(&generation),
             "Invalid verification execution generation"
         );

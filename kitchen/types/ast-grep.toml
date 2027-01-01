@@ -1,0 +1,16 @@
+# Declarative AST lint enforcement using ast-grep with rules frozen from
+# KITCHEN_BASE so a candidate commit cannot weaken or bypass its own lint rules.
+# A repository using this type writes `type = "ast-grep"` in its `.order-up.toml`
+# (or adds `[stages.ast-grep]` alongside another manifest type) and stores
+# declarative YAML rules under `.ast-grep/rules/*.yml`.
+version = 1
+description = "Base-frozen ast-grep declarative AST lint verification"
+
+[stages.ast-grep]
+name = "Declarative AST lints (ast-grep)"
+trigger = ["quick", "verification"]
+argv = [
+  "sh", "-c",
+  "set -eu; base=\"${KITCHEN_BASE:-HEAD}\"; git -c core.hooksPath=/dev/null rev-parse --verify \"${base}^{commit}\" >/dev/null 2>&1 || { echo \"Missing base commit: ${base}\" >&2; exit 1; }; rules=\"$(git -c core.hooksPath=/dev/null -c core.quotepath=false ls-tree -r --name-only \"$base\" -- .ast-grep/rules | grep '\\.yml$' || true)\"; [ -n \"$rules\" ] || exit 0; tmp=\"$(mktemp -d)\"; trap 'rm -rf \"$tmp\"' EXIT; mkdir -p \"$tmp/rules\"; git -c core.hooksPath=/dev/null -c core.quotepath=false ls-tree -r \"$base\" -- .ast-grep/rules | while IFS= read -r entry; do mode=\"${entry%% *}\"; path=\"${entry#*\t}\"; [ \"$mode\" = \"100644\" ] || { echo \"Refusing non-regular rule mode $mode: $path\" >&2; exit 1; }; name=\"${path#.ast-grep/rules/}\"; case \"$name\" in ''|*/*|*..*) echo \"Refusing unsafe rule path: $path\" >&2; exit 1 ;; *.yml) git -c core.hooksPath=/dev/null show \"${base}:${path}\" > \"$tmp/rules/$name\" ;; *) echo \"Refusing non-YAML rule path: $path\" >&2; exit 1 ;; esac; done; for rule in \"$tmp/rules\"/*.yml; do [ -f \"$rule\" ] || continue; ast-grep scan --rule \"$rule\" --error .; done",
+]
+hours = 1

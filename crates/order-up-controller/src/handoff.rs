@@ -135,8 +135,8 @@ fn strip_legacy_clauses(template: &str) -> String {
 mod tests {
     use super::*;
     use crate::pipeline::{
-        DEFAULT_BOOTSTRAP_VERIFICATION_PROMPT, DEFAULT_REGRESSION_FIX_PROMPT,
-        DEFAULT_SKILL_CONSOLIDATE_PROMPT,
+        DEFAULT_BOOTSTRAP_VERIFICATION_PROMPT, DEFAULT_LINT_GRADUATION_PROMPT,
+        DEFAULT_REGRESSION_FIX_PROMPT, DEFAULT_SKILL_CONSOLIDATE_PROMPT,
     };
 
     const STALE: &str = "Follow repository instructions. Work only in this checkout. Do not commit, push, deploy, or access other machines. Leave all changes in the working tree; that is how you hand in your change.\n\n\
@@ -170,9 +170,11 @@ mod tests {
             include_str!("../../../kitchen/prompts/dependency-update-v2.txt"),
             include_str!("../../../kitchen/prompts/flaky-test-v2.txt"),
             include_str!("../../../kitchen/prompts/implement-v2.txt"),
+            include_str!("../../../kitchen/prompts/lint-graduation-v1.txt"),
             include_str!("../../../kitchen/prompts/regression-fix-v1.txt"),
             include_str!("../../../kitchen/prompts/skill-consolidate-v1.txt"),
             DEFAULT_BOOTSTRAP_VERIFICATION_PROMPT,
+            DEFAULT_LINT_GRADUATION_PROMPT,
             DEFAULT_REGRESSION_FIX_PROMPT,
             DEFAULT_SKILL_CONSOLIDATE_PROMPT,
         ] {

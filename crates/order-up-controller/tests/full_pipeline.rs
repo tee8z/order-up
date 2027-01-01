@@ -32,8 +32,8 @@ use order_up_adapters::paseo::{
 };
 use order_up_adapters::tracker::{CreateIssueRequest, Issue, Project, Tracker};
 use order_up_adapters::verifier::{
-    BootstrapVerifyEvidence, RegressionProofEvidence, VerificationEvidence, VerificationOutcome,
-    Verifier, VerifierLimits, VerifierPhase, VerifierRequest,
+    BootstrapVerifyEvidence, LintProofEvidence, RegressionProofEvidence, VerificationEvidence,
+    VerificationOutcome, Verifier, VerifierLimits, VerifierPhase, VerifierRequest,
 };
 use order_up_controller::delivery_forecasts::{compute_distribution, ObservationPoint};
 use order_up_controller::{Controller, ControllerConfig, ControllerDeps, ControllerLock};
@@ -552,6 +552,7 @@ enum CoderBehavior {
     ModifyProtectedPath,
     UpdateSkillsAndAgents,
     BootstrapVerification,
+    LintGraduation,
 }
 
 type ReviewHook = Arc<
@@ -1252,6 +1253,20 @@ fn mul_test() {{
                         "# Verify Demo\n\n## Launch\nStart.\n## Doctor\nCheck.\n## Drive\nRun.\n## Evidence\nSave.\n## Cleanup\nStop.\n",
                     )?;
                 }
+                CoderBehavior::LintGraduation => {
+                    let rules_dir = req.cwd.join(".ast-grep/rules");
+                    let tests_dir = req.cwd.join(".ast-grep/tests");
+                    std::fs::create_dir_all(&rules_dir)?;
+                    std::fs::create_dir_all(&tests_dir)?;
+                    std::fs::write(
+                        rules_dir.join("no-direct-unwrap.yml"),
+                        "id: no-direct-unwrap\nlanguage: Rust\nseverity: error\nmessage: Avoid direct unwrap\nrule:\n  pattern: $EXPR.unwrap()\n",
+                    )?;
+                    std::fs::write(
+                        tests_dir.join("no-direct-unwrap.yml"),
+                        "id: no-direct-unwrap\nvalid:\n  - \"fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\"\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+                    )?;
+                }
             }
         }
         let agent_id = Uuid::new_v4();
@@ -1912,6 +1927,19 @@ impl Verifier for MockVerifier {
             } else {
                 None
             };
+            let lint_proof =
+                if !self.suppress_phase_evidence && request.phase == VerifierPhase::LintProof {
+                    Some(LintProofEvidence {
+                        rule_ids: vec!["no-direct-unwrap".to_owned()],
+                        rule_files: vec![".ast-grep/rules/no-direct-unwrap.yml".to_owned()],
+                        test_files: vec![".ast-grep/tests/no-direct-unwrap.yml".to_owned()],
+                        clippy_disallowed_added: Vec::new(),
+                        ast_grep_tests_passed: true,
+                        base_scan_clean: true,
+                    })
+                } else {
+                    None
+                };
             let acceptance_tests =
                 if !self.suppress_phase_evidence && request.phase == VerifierPhase::Verification {
                     request
@@ -1945,6 +1973,7 @@ impl Verifier for MockVerifier {
                 skipped_phases: Vec::new(),
                 regression_proof,
                 bootstrap_verify,
+                lint_proof,
                 acceptance_tests,
                 artifact_sha256: None,
                 timings_ms: BTreeMap::new(),
@@ -1973,6 +2002,7 @@ impl Verifier for MockVerifier {
                 skipped_phases: Vec::new(),
                 regression_proof: None,
                 bootstrap_verify: None,
+                lint_proof: None,
                 acceptance_tests: BTreeMap::new(),
                 artifact_sha256: None,
                 timings_ms: BTreeMap::new(),
@@ -47764,5 +47794,384 @@ mod unlaunched_over_limit_coder_cleanup_tests {
         drop(restarted);
         drop(reopened_db);
         close_writer(reopened_writer).await;
+    }
+
+    #[tokio::test]
+    async fn lint_graduation_triage_corroborates_dedups_decays_and_verifies_draft_pr() {
+        use order_up_db::RecordWorkLessonRequest;
+
+        let h = setup_harness(CoderBehavior::LintGraduation, true).await;
+        let t_old = time::macros::datetime!(2026-10-01 12:00 UTC);
+        let t0 = time::macros::datetime!(2026-12-15 12:00 UTC);
+
+        // Opt target `demo` into lint graduation with max_per_sweep = 1 and decay_days = 30.
+        let projects_path = h.controller.config().projects_file.clone().unwrap();
+        let mut projects_toml = std::fs::read_to_string(&projects_path).unwrap();
+        projects_toml.push_str(
+            "\n[targets.demo.dreams]\nenabled = true\nlint_graduation = true\nlint_graduation_max_per_sweep = 1\nlint_graduation_decay_days = 30\n",
+        );
+        std::fs::write(&projects_path, projects_toml).unwrap();
+
+        // Seed 1 decayed lesson (>30d) for rule `stale-rule`.
+        h.db.mutations().clock().pin(Some(t_old));
+        h.db.record_work_lesson(RecordWorkLessonRequest {
+            id: None,
+            target_id: "demo".into(),
+            run_id: Some("r-stale-1".into()),
+            attempt: Some(1),
+            issue_ref: None,
+            pr_url: None,
+            source_kind: "review_finding".into(),
+            explicitness: "observed".into(),
+            scope: "repo".into(),
+            rule_ref: Some("stale-rule".into()),
+            repeat_violation: true,
+            deterministic_check_candidate: true,
+            summary: "Avoid stale pattern".into(),
+            file_path: Some("src/lib.rs".into()),
+            area: Some("rust".into()),
+            created_at: None,
+        })
+        .await
+        .unwrap();
+
+        // Seed at t0:
+        // - `no-direct-unwrap`: 2 distinct recent runs -> corroborated (queued sweep 1)
+        // - `no-env-set`: 2 distinct recent runs -> corroborated (capped sweep 1, queued sweep 2)
+        // - `stale-rule`: 1 fresh + 1 decayed -> NOT corroborated
+        // - `single-run`: 1 fresh run -> NOT corroborated
+        h.db.mutations().clock().pin(Some(t0));
+        for (run_id, rule_ref, summary) in [
+            (
+                "r-unwrap-1",
+                "no-direct-unwrap",
+                "Avoid unwrap on Option in parser",
+            ),
+            (
+                "r-unwrap-2",
+                "no-direct-unwrap",
+                "Avoid unwrap on Result in handler",
+            ),
+            (
+                "r-env-1",
+                "no-env-set",
+                "Avoid mutating process env in tests",
+            ),
+            ("r-env-2", "no-env-set", "Avoid std::env::set_var in worker"),
+            ("r-stale-2", "stale-rule", "Avoid stale pattern"),
+            ("r-single-1", "single-run", "One-off finding"),
+        ] {
+            h.db.record_work_lesson(RecordWorkLessonRequest {
+                id: None,
+                target_id: "demo".into(),
+                run_id: Some(run_id.into()),
+                attempt: Some(1),
+                issue_ref: None,
+                pr_url: None,
+                source_kind: "review_finding".into(),
+                explicitness: "observed".into(),
+                scope: "repo".into(),
+                rule_ref: Some(rule_ref.into()),
+                repeat_violation: true,
+                deterministic_check_candidate: true,
+                summary: summary.into(),
+                file_path: Some("src/lib.rs".into()),
+                area: Some("rust".into()),
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        // Sweep 1: finds 2 corroborated clusters, queues 1, caps 1.
+        let s1 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s1.clusters_found, 2);
+        assert_eq!(s1.queued_runs.len(), 1);
+        assert_eq!(s1.skipped_cap, 1);
+        let run1_id = s1.queued_runs[0].clone();
+
+        // Sweep 2: dedupes the first cluster, queues the second cluster.
+        let s2 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s2.deduped_existing, 1);
+        assert_eq!(s2.queued_runs.len(), 1);
+        assert_eq!(s2.skipped_cap, 0);
+
+        // Sweep 3: both clusters deduped.
+        let s3 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s3.deduped_existing, 2);
+        assert!(s3.queued_runs.is_empty());
+
+        // Drive run1 through coding -> packaging -> verification + lint-proof -> review -> ready.
+        let cancel = CancellationToken::new();
+        for _ in 0..10 {
+            h.controller.run_tick(cancel.clone(), true).await.unwrap();
+            let r =
+                h.db.read_handle()
+                    .run_by_id(&run1_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            if r.stage == "ready" {
+                break;
+            }
+        }
+        let ready =
+            h.db.read_handle()
+                .run_by_id(&run1_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(ready.stage, "ready", "summary: {}", ready.summary);
+
+        let calls = h.verifier.calls.lock().unwrap().clone();
+        assert!(
+            calls
+                .iter()
+                .any(|(phase, stages)| phase == "lint-proof"
+                    && stages == &vec!["lint-proof".to_owned()]),
+            "expected lint-proof verifier phase call, got: {calls:?}"
+        );
+
+        // Publish draft PR: must remain draft (never auto-promoted) and include lint-proof evidence.
+        h.controller
+            .handle_rpc(json!({
+                "action": "publish",
+                "run_id": run1_id,
+                "head": ready.head.as_deref().unwrap()
+            }))
+            .await
+            .unwrap();
+        h.controller.run_tick(cancel.clone(), true).await.unwrap();
+        assert!(
+            h.github.ready_prs.lock().unwrap().is_empty(),
+            "lint-graduation PR must stay draft for human review"
+        );
+        let bodies = h.github.created_pr_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("Orderup declarative AST lint graduation draft PR for `demo`"),
+            "body:\n{}",
+            bodies[0]
+        );
+        assert!(
+            bodies[0].contains("| `lint-proof` | PASS | 1 ast-grep rule(s) (`no-direct-unwrap`), 1 test file(s) · `ast-grep test` passed · frozen base scan clean |"),
+            "body:\n{}",
+            bodies[0]
+        );
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn lint_graduation_retries_after_terminal_failure_cooldown_and_respects_bounds_and_merged(
+    ) {
+        use order_up_db::{RecordRunEventRequest, RecordWorkLessonRequest};
+
+        let h = setup_harness(CoderBehavior::LintGraduation, true).await;
+        let projects_path = h.controller.config().projects_file.clone().unwrap();
+        let mut projects_toml = std::fs::read_to_string(&projects_path).unwrap();
+        projects_toml.push_str(
+            "\n[targets.demo.dreams]\nenabled = true\nlint_graduation = true\nlint_graduation_max_per_sweep = 4\nlint_graduation_decay_days = 30\n",
+        );
+        std::fs::write(&projects_path, projects_toml).unwrap();
+
+        let t0 = time::macros::datetime!(2026-12-15 12:00 UTC);
+        h.db.mutations().clock().pin(Some(t0));
+
+        for (run_id, rule_ref, summary) in [
+            ("r-fail-1", "flaky-rule", "Avoid flaky pattern in parser"),
+            ("r-fail-2", "flaky-rule", "Avoid flaky pattern in handler"),
+            ("r-done-1", "merged-rule", "Avoid merged pattern in parser"),
+            ("r-done-2", "merged-rule", "Avoid merged pattern in handler"),
+        ] {
+            h.db.record_work_lesson(RecordWorkLessonRequest {
+                id: None,
+                target_id: "demo".into(),
+                run_id: Some(run_id.into()),
+                attempt: Some(1),
+                issue_ref: None,
+                pr_url: None,
+                source_kind: "review_finding".into(),
+                explicitness: "observed".into(),
+                scope: "repo".into(),
+                rule_ref: Some(rule_ref.into()),
+                repeat_violation: true,
+                deterministic_check_candidate: true,
+                summary: summary.into(),
+                file_path: Some("src/lib.rs".into()),
+                area: Some("rust".into()),
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        // Sweep 1 queues both corroborated clusters.
+        let s1 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s1.queued_runs.len(), 2);
+
+        let mut flaky_run_id = None;
+        let mut merged_run_id = None;
+        for id in &s1.queued_runs {
+            let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+            if row.title.contains("flaky-rule") {
+                flaky_run_id = Some(id.clone());
+            } else if row.title.contains("merged-rule") {
+                merged_run_id = Some(id.clone());
+            }
+        }
+        let flaky_1 = flaky_run_id.expect("flaky-rule run queued");
+        let merged_1 = merged_run_id.expect("merged-rule run queued");
+
+        // Mark `merged-rule` as merged and `flaky-rule` as failed at t0.
+        h.db.record_run_event(RecordRunEventRequest {
+            run_id: merged_1.clone(),
+            stage: "merged".into(),
+            summary: "Merged graduation PR".into(),
+            stamp: None,
+            notice: None,
+            emit_outbox: false,
+        })
+        .await
+        .unwrap();
+        h.db.record_run_event(RecordRunEventRequest {
+            run_id: flaky_1.clone(),
+            stage: "failed".into(),
+            summary: "Transient sandbox failure".into(),
+            stamp: None,
+            notice: None,
+            emit_outbox: false,
+        })
+        .await
+        .unwrap();
+
+        // Immediate sweep within 24h cooldown: merged is deduped, failed is cooling down (not tight-looped).
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::hours(2)));
+        let s2 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert!(s2.queued_runs.is_empty());
+        assert_eq!(s2.deduped_existing, 1);
+        assert_eq!(s2.cooling_down_failed, 1);
+        assert_eq!(s2.exhausted_failed, 0);
+
+        // After 25h cooldown: retry #1 is queued for `flaky-rule`; `merged-rule` stays deduped.
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::hours(25)));
+        let s3 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s3.queued_runs.len(), 1);
+        assert_eq!(s3.deduped_existing, 1);
+        let flaky_2 = s3.queued_runs[0].clone();
+        assert_ne!(flaky_2, flaky_1);
+
+        // Fail retry #1, advance 25h, queue retry #2, fail retry #2.
+        h.db.record_run_event(RecordRunEventRequest {
+            run_id: flaky_2.clone(),
+            stage: "failed".into(),
+            summary: "Second failure".into(),
+            stamp: None,
+            notice: None,
+            emit_outbox: false,
+        })
+        .await
+        .unwrap();
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::hours(50)));
+        let s4 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s4.queued_runs.len(), 1);
+        let flaky_3 = s4.queued_runs[0].clone();
+        assert_ne!(flaky_3, flaky_1);
+        assert_ne!(flaky_3, flaky_2);
+
+        h.db.record_run_event(RecordRunEventRequest {
+            run_id: flaky_3.clone(),
+            stage: "failed".into(),
+            summary: "Third failure".into(),
+            stamp: None,
+            notice: None,
+            emit_outbox: false,
+        })
+        .await
+        .unwrap();
+
+        // After another 25h on the SAME evidence snapshot: retries are exhausted (bounded!).
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::hours(75)));
+        let s5 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert!(s5.queued_runs.is_empty());
+        assert_eq!(s5.deduped_existing, 1);
+        assert_eq!(s5.exhausted_failed, 1);
+
+        // Adding fresh corroborating evidence for both rules unlocks a new attempt for `flaky-rule`
+        // (after cooldown) while `merged-rule` remains permanently deduped.
+        for (run_id, rule_ref) in [("r-fail-3", "flaky-rule"), ("r-done-3", "merged-rule")] {
+            h.db.record_work_lesson(RecordWorkLessonRequest {
+                id: None,
+                target_id: "demo".into(),
+                run_id: Some(run_id.into()),
+                attempt: Some(1),
+                issue_ref: None,
+                pr_url: None,
+                source_kind: "review_finding".into(),
+                explicitness: "observed".into(),
+                scope: "repo".into(),
+                rule_ref: Some(rule_ref.into()),
+                repeat_violation: true,
+                deterministic_check_candidate: true,
+                summary: "Fresh corroborating finding".into(),
+                file_path: Some("src/main.rs".into()),
+                area: Some("rust".into()),
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        }
+        let s6 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s6.queued_runs.len(), 1);
+        assert_eq!(s6.deduped_existing, 1);
+        assert_eq!(s6.exhausted_failed, 0);
+        assert_ne!(s6.queued_runs[0], flaky_1);
+        assert_ne!(s6.queued_runs[0], flaky_2);
+        assert_ne!(s6.queued_runs[0], flaky_3);
+
+        close_writer(h.writer).await;
     }
 }

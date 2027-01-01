@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod promotions;
-pub use promotions::{rule_promotions, RulePromotion};
+pub use promotions::{
+    lint_graduation_clusters, rule_promotions, LintGraduationCluster, RulePromotion,
+    DEFAULT_LINT_GRADUATION_DECAY_DAYS, MIN_LINT_GRADUATION_DISTINCT_RUNS,
+};
 
 /// Task kind identifier for periodic Orderup skill consolidation runs.
 pub const SKILL_CONSOLIDATE_TASK: &str = "skill-consolidate";
@@ -25,6 +28,11 @@ pub const BOOTSTRAP_VERIFICATION_TASK: &str = "bootstrap-verification";
 /// Task kind identifier for nightly low-risk coder friction upkeep runs (OUOSS-38).
 /// Always opens a draft PR strictly outside `protected_paths`.
 pub const FRICTION_UPKEEP_TASK: &str = "friction-upkeep";
+
+/// Task kind identifier for safe declarative AST lint graduation upkeep runs
+/// (`.ast-grep/rules/*.yml`, `.ast-grep/tests/*.yml`, and additive `clippy.toml`
+/// disallowed entries). Always opens a draft PR for human merge.
+pub const LINT_GRADUATION_TASK: &str = "lint-graduation";
 
 /// Task kind identifier for read-only independent pull request review runs
 /// (no coding agent, no branch push, and no commit SHA required).
@@ -554,6 +562,25 @@ pub fn friction_upkeep_fingerprint(task_spec: Option<&str>) -> Option<String> {
     }
     inputs
         .get("fingerprint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Extracts `inputs.rule_ref` from a `lint-graduation` `runs.task_spec` payload.
+pub fn lint_graduation_rule_ref(task_spec: Option<&str>) -> Option<String> {
+    let raw = task_spec?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let inputs = val.get("inputs")?;
+    if inputs.get("kind").and_then(Value::as_str) != Some(LINT_GRADUATION_TASK) {
+        return None;
+    }
+    inputs
+        .get("rule_ref")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
