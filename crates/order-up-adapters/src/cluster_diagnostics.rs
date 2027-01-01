@@ -447,10 +447,11 @@ impl FailureDiagnostics {
     /// Returns `true` when any recorded container failed in an explicit
     /// image-pull or container-creation waiting state before work could start.
     pub fn has_provisioning_waiting_failure(&self) -> bool {
-        self.containers.iter().any(|c| match &c.state {
-            ContainerFailureState::Waiting(w) => w.is_provisioning_failure(),
-            ContainerFailureState::Terminated(_) => false,
-        })
+        self.is_valid()
+            && self.containers.iter().any(|c| match &c.state {
+                ContainerFailureState::Waiting(w) => w.is_provisioning_failure(),
+                ContainerFailureState::Terminated(_) => false,
+            })
     }
 
     /// Serialize validated diagnostics into compact canonical JSON bounded to
@@ -685,8 +686,10 @@ mod tests {
         );
         let sb = &snap.sandboxes[0];
         assert_eq!(sb.pod_phase, None);
-        assert_eq!(sb.effective_pod_phase(), Some("Failed"));
+        assert_eq!(sb.effective_pod_phase("ou-sess-evict"), Some("Failed"));
+        assert_eq!(sb.effective_pod_phase("other-sess"), None);
         assert!(!sb.failed_before_work());
+        assert!(!sb.failed_before_work_for_session("ou-sess-evict"));
         assert_eq!(
             sb.concise_failure_cause_for_session("ou-sess-evict")
                 .as_deref(),
@@ -980,5 +983,90 @@ mod tests {
                 "expected rejection for: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn effective_pod_phase_and_failed_before_work_require_validated_matching_session() {
+        let prov_raw = json!({
+            "version": 1,
+            "generation": "gen-prov",
+            "pod_uid": "pod-prov",
+            "observed_at": "2027-01-01T02:00:00Z",
+            "pod_phase": "Pending",
+            "containers": [{
+                "name": "agent",
+                "state": {
+                    "kind": "waiting",
+                    "reason": "ImagePullBackOff"
+                }
+            }]
+        })
+        .to_string();
+        let snap = build_cluster_snapshot(
+            "buzz-agent-staging",
+            "2027-01-01T02:00:05Z".into(),
+            &[tombstone_sandbox(
+                Some("ou-sess-a"),
+                Some("gen-prov"),
+                Some("pod-prov"),
+                "failed",
+                Some(&prov_raw),
+            )],
+            &[],
+            &[], // Pod already cleaned up; no live pod_phase
+            &[],
+            None,
+        );
+        let sb = &snap.sandboxes[0];
+        assert_eq!(sb.pod_phase, None);
+
+        // Matching session uses validated post-cleanup diagnostics.
+        assert_eq!(sb.effective_pod_phase("ou-sess-a"), Some("Pending"));
+        assert!(sb.failed_before_work_for_session("ou-sess-a"));
+        // Sessionless failed_before_work never trusts failure_diagnostics.
+        assert!(!sb.failed_before_work());
+
+        // Cross-session and invalid session IDs never fall back to diagnostics without live phase.
+        assert_eq!(sb.effective_pod_phase("ou-sess-b"), None);
+        assert!(!sb.failed_before_work_for_session("ou-sess-b"));
+        assert_eq!(sb.effective_pod_phase("bad/session"), None);
+        assert!(!sb.failed_before_work_for_session("bad/session"));
+
+        // Invalid diagnostics on matching session without live phase are rejected.
+        let mut invalid_sb = sb.clone();
+        invalid_sb.failure_diagnostics = Some(FailureDiagnostics {
+            version: 2,
+            generation: "gen-prov".into(),
+            pod_uid: Some("pod-prov".into()),
+            observed_at: "2027-01-01T02:00:00Z".into(),
+            pod_phase: Some(DiagnosticPodPhase::Failed),
+            pod_reason: Some("Evicted".into()),
+            containers: vec![ContainerDiagnostics {
+                name: "agent".into(),
+                state: ContainerFailureState::Waiting(WaitingDiagnostics {
+                    reason: "ImagePullBackOff".into(),
+                    last_terminated: None,
+                }),
+                restart_count: None,
+            }],
+            resources: None,
+        });
+        assert_eq!(invalid_sb.effective_pod_phase("ou-sess-a"), None);
+        assert!(!invalid_sb.failed_before_work_for_session("ou-sess-a"));
+        assert!(!invalid_sb.failed_before_work());
+
+        // Live Pod data is preserved even when diagnostics are cross-session or invalid.
+        let mut live_sb = invalid_sb;
+        live_sb.pod_phase = Some("Running".into());
+        assert_eq!(live_sb.effective_pod_phase("ou-sess-b"), Some("Running"));
+        let mut started_sb = sb.clone();
+        started_sb.agent_started = Some(true);
+        assert!(!started_sb.failed_before_work_for_session("ou-sess-a"));
+
+        // Recoverable loss ("lost") preserves loss retry behavior even with provisioning diagnostics.
+        let mut lost_sb = sb.clone();
+        lost_sb.ended_reason = Some("lost".into());
+        assert!(lost_sb.recoverable_loss());
+        assert!(!lost_sb.failed_before_work_for_session("ou-sess-a"));
     }
 }

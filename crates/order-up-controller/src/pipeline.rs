@@ -6127,7 +6127,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             None
         };
         if let Some(ref sb) = remote_sandbox {
-            if sb.failed_before_work() {
+            if sb.failed_before_work_for_session(&session.session) {
                 self.ingest_coder_attempt_events(run, agent_id, true).await;
                 if let Some(diag_event) =
                     sandbox_diagnostics_attempt_event(run.attempt, sb, &session.session)
@@ -6425,14 +6425,17 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                         stage: "needs_you".to_owned(),
                                         summary: err_msg,
                                         stamp: None,
-                                        notice: Some(
-                                            if sb.failed_before_work() {
-                                                "setup_failed"
-                                            } else {
-                                                "sandbox_failed"
-                                            }
-                                            .to_owned(),
-                                        ),
+                                        notice:
+                                            Some(
+                                                if sb.failed_before_work_for_session(
+                                                    &session.session,
+                                                ) {
+                                                    "setup_failed"
+                                                } else {
+                                                    "sandbox_failed"
+                                                }
+                                                .to_owned(),
+                                            ),
                                         emit_outbox: true,
                                     },
                                 )
@@ -15009,7 +15012,9 @@ fn format_sandbox_failure_summary(
     expected_session: &str,
     ended_reason: &str,
 ) -> String {
-    let pod_phase = sb.effective_pod_phase().unwrap_or("unknown");
+    let pod_phase = sb
+        .effective_pod_phase(expected_session)
+        .unwrap_or("unknown");
     let checkpoint_source = sb.checkpoint_source.as_deref().unwrap_or("none");
     if let Some(cause) = sb.concise_failure_cause_for_session(expected_session) {
         format!(

@@ -209,13 +209,6 @@ impl SandboxSummary {
         if self.agent_started == Some(false) && self.fatal_failure_reason().is_some() {
             return true;
         }
-        if self
-            .failure_diagnostics
-            .as_ref()
-            .is_some_and(FailureDiagnostics::has_provisioning_waiting_failure)
-        {
-            return true;
-        }
         [self.ended_reason.as_deref(), self.waiting_reason.as_deref()]
             .into_iter()
             .flatten()
@@ -294,6 +287,24 @@ impl SandboxSummary {
         None
     }
 
+    /// Only explicit provisioning failures can override a recorded launch.
+    /// Extends [`Self::failed_before_work`] with validated v1 failure diagnostics
+    /// bound to `expected_job_session` after Pod cleanup, while preserving
+    /// live Pod data and recoverable-loss retry behavior.
+    pub fn failed_before_work_for_session(&self, expected_job_session: &str) -> bool {
+        if self.recoverable_loss()
+            || self.agent_started == Some(true)
+            || self.container_state.as_deref() == Some("running")
+        {
+            return false;
+        }
+        if self.failed_before_work() {
+            return true;
+        }
+        self.failure_diagnostics_for_session(expected_job_session)
+            .is_some_and(FailureDiagnostics::has_provisioning_waiting_failure)
+    }
+
     /// Returns validated v1 failure diagnostics only when this Sandbox is bound
     /// to `expected_job_session` and the diagnostics pass all schema invariants.
     pub fn failure_diagnostics_for_session(
@@ -318,12 +329,11 @@ impl SandboxSummary {
     }
 
     /// Observed Pod phase from the live Pod when still present, falling back to
-    /// the preserved `pod_phase` inside validated failure diagnostics after Pod cleanup.
-    pub fn effective_pod_phase(&self) -> Option<&str> {
+    /// the preserved `pod_phase` inside validated failure diagnostics for
+    /// `expected_job_session` after Pod cleanup.
+    pub fn effective_pod_phase(&self, expected_job_session: &str) -> Option<&str> {
         self.pod_phase.as_deref().or_else(|| {
-            self.failure_diagnostics
-                .as_ref()
-                .filter(|d| d.is_valid())
+            self.failure_diagnostics_for_session(expected_job_session)
                 .and_then(|d| d.pod_phase)
                 .map(DiagnosticPodPhase::as_str)
         })
