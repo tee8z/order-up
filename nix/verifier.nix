@@ -17,7 +17,9 @@ let
   inherit (pkgs) lib;
   useMbx = cacheBackend == "mbx" && mbxPackage != null;
   orderUpVerifier = pkgs.callPackage ./order-up-verifier-package.nix { };
+  bombadil = pkgs.callPackage ./bombadil-package.nix { };
   browserDriver = import ./kitchen-browser.nix { inherit pkgs orderUpVerifier; };
+  fuzzDriver = import ./kitchen-fuzz.nix { inherit pkgs orderUpVerifier bombadil; };
   baseRuntimePath = "/run/current-system/sw/bin:${lib.makeBinPath [ pkgs.git pkgs.bash pkgs.coreutils pkgs.python3 pkgs.nix pkgs.gnutar pkgs.zstd pkgs.sccache pkgs.clang pkgs.mold ]}";
   expoPath =
     if useMbx
@@ -88,6 +90,7 @@ WRAP
 #!${pkgs.runtimeShell}
 export PATH=${expoPath}
 export ORDER_UP_BROWSER_DRIVER=${browserDriver}
+export ORDER_UP_FUZZ_DRIVER=${fuzzDriver}
 export ORDER_UP_VERIFIER_SCCACHE=${pkgs.sccache}/bin/sccache
 export ORDER_UP_VERIFIER_LINKER=${pkgs.clang}/bin/clang
 export ORDER_UP_VERIFIER_MOLD=${pkgs.mold}/bin/mold

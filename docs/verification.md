@@ -213,3 +213,28 @@ The [verifier](../crates/order-up-verifier/src/tasks.rs) enforces a strict decla
 To enforce merged `.ast-grep/rules/*.yml` rules on later PRs without weakening them, use the base-frozen [ast-grep type](../kitchen/types/ast-grep.toml) (`type = "ast-grep"`).
 You can also add a `[stages.ast-grep]` stage in `.order-up.toml` that loads rules strictly from `KITCHEN_BASE`.
 Updating `.order-up.toml` requires a separately reviewed CI policy PR.
+
+## Run sandboxed autonomous UI fuzzing
+
+Web targets with an `[app]` block can opt into sandboxed Bombadil UI fuzzing over direct Chrome DevTools Protocol by adding `[app.fuzz]` in `.order-up.toml`:
+
+```toml
+[app.fuzz]
+trigger = ["scheduled", "extended"]
+time_budget_secs = 45
+max_steps = 200
+shrink_budget_secs = 20
+shadow = true
+invariants = [
+  "no_uncaught_exceptions",
+  "no_unhandled_promise_rejections",
+  "no_console_errors",
+  "no_http_5xx",
+  "no_dead_routes",
+]
+```
+
+- **Sandbox isolation:** The [fuzz launcher](../nix/kitchen-fuzz.nix) runs Bombadil, Chromium, and the application under test inside `bwrap --unshare-all --cap-drop ALL` with read-only `/app`, ephemeral `/tmp`, and loopback-only networking.
+- **Base-frozen specs:** Optional `spec` files (for example `.order-up/fuzz/spec.ts`) are loaded strictly from the frozen base commit and mounted read-only at `/spec`.
+- **Reproducible receipts:** Every run uses a deterministic RNG seed (`seed` or a SHA-256 hash of target, base, and head) and persists the seed and shrunk reproducer trace in verification receipts and PR or nightly evidence.
+- **Shadow rollout first:** `shadow = true` and `trigger = ["scheduled", "extended"]` record reproducible findings without blocking PR merges until the target opts into enforcement.

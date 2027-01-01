@@ -95,6 +95,7 @@
           order-up-board = pkgs.callPackage ./nix/order-up-board-package.nix { };
           order-up-server = pkgs.callPackage ./nix/order-up-server-package.nix { };
           order-up-verifier = pkgs.callPackage ./nix/order-up-verifier-package.nix { };
+          bombadil = pkgs.callPackage ./nix/bombadil-package.nix { };
           order-up-autodeploy = pkgs.callPackage ./nix/order-up-autodeploy-package.nix { };
           order-up-gate = pkgs.callPackage ./nix/order-up-gate-package.nix { };
           order-up-fleet = pkgs.callPackage ./nix/order-up-fleet-package.nix { };
@@ -117,8 +118,12 @@
             inherit pkgs;
             orderUpVerifier = order-up-verifier;
           };
+          fuzz-driver = import ./nix/kitchen-fuzz.nix {
+            inherit pkgs bombadil;
+            orderUpVerifier = order-up-verifier;
+          };
           coder-login = import ./nix/order-up-cook-login.nix { inherit pkgs; };
-          inherit order-up-board order-up-server order-up-verifier order-up-autodeploy order-up-gate order-up-fleet lab-gate lific;
+          inherit order-up-board order-up-server order-up-verifier bombadil order-up-autodeploy order-up-gate order-up-fleet lab-gate lific;
           paseo = daemon;
           # Legacy package aliases kept during the Orderup -> order-up host transition.
           # Real wrapper scripts (not symlinks) so existing autodeploy entrypoints validating
@@ -181,6 +186,7 @@
         order-up-server = vmCheck ./tests/order-up-server-vm.nix { };
         order-up-parts = vmCheck ./tests/order-up-parts-vm.nix { };
         order-up-browser = vmCheck ./tests/order-up-browser-vm.nix { };
+        order-up-fuzz = vmCheck ./tests/order-up-fuzz-vm.nix { };
         order-up-coder = vmCheck ./tests/order-up-coder-vm.nix { };
         order-up-coder-adapters = vmCheck ./tests/order-up-coder-adapters-vm.nix (extraProviders // { inherit daemon; });
         order-up-coder-providers = vmCheck ./tests/order-up-coder-providers-vm.nix providers;

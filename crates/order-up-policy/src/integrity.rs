@@ -515,6 +515,7 @@ pub const PROTECTED_PATHS: &[&str] = &[
     "v2/nix/",
     "v2/AGENTS.md",
     ".ast-grep/",
+    ".order-up/",
     "sgconfig.yml",
     "clippy.toml",
     ".clippy.toml",
@@ -567,6 +568,7 @@ const SKILL_CONSOLIDATE_FORBIDDEN_PREFIXES: &[&str] = &[
     "Makefile/",
     ".gitmodules/",
     ".ast-grep/",
+    ".order-up/",
 ];
 
 /// Returns true if `path` is an agent-guidance or skill file that an explicit

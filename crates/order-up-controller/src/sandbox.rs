@@ -391,6 +391,7 @@ async fn run_dag_waves_inner(params: DagWavesParams<'_>) -> Result<DagWavesOutco
     let mut completed_stages: Vec<DagStageRecord> = Vec::new();
     let mut merged_phase_durations: BTreeMap<String, u64> = BTreeMap::new();
     let mut merged_timings: BTreeMap<String, u64> = BTreeMap::new();
+    let mut merged_ui_fuzz: Option<order_up_adapters::verifier::UiFuzzEvidence> = None;
     let mut last_artifact_sha256: Option<String> = None;
 
     let run_id_seg = params
@@ -700,6 +701,9 @@ async fn run_dag_waves_inner(params: DagWavesParams<'_>) -> Result<DagWavesOutco
                         for (k, v) in &e.timings_ms {
                             *merged_timings.entry(k.clone()).or_insert(0) += *v;
                         }
+                        if let Some(ref uf) = e.ui_fuzz {
+                            merged_ui_fuzz = Some(uf.clone());
+                        }
                     }
                     completed_stages.push(DagStageRecord {
                         stage_key,
@@ -759,6 +763,7 @@ async fn run_dag_waves_inner(params: DagWavesParams<'_>) -> Result<DagWavesOutco
         browser_error: None,
         browser: None,
         browser_checkout: None,
+        ui_fuzz: merged_ui_fuzz,
         skipped_stages: Vec::new(),
         phase_durations_ms: merged_phase_durations,
         skipped_phases: Vec::new(),
@@ -935,6 +940,7 @@ mod tests {
                 browser_error: None,
                 browser: None,
                 browser_checkout: None,
+                ui_fuzz: None,
                 skipped_stages: Vec::new(),
                 phase_durations_ms: BTreeMap::new(),
                 skipped_phases: Vec::new(),

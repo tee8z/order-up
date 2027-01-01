@@ -155,11 +155,17 @@ pub fn validate_app(app: &Value) -> Result<()> {
         .as_object()
         .ok_or_else(|| anyhow!("An app needs start, ready_url, and criteria"))?;
     let keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
-    let expected: BTreeSet<&str> = ["start", "ready_url", "criteria"].into_iter().collect();
+    let required: BTreeSet<&str> = ["start", "ready_url", "criteria"].into_iter().collect();
+    let allowed: BTreeSet<&str> = ["start", "ready_url", "criteria", "fuzz"]
+        .into_iter()
+        .collect();
     ensure!(
-        keys == expected,
-        "An app needs start, ready_url, and criteria"
+        required.is_subset(&keys) && keys.is_subset(&allowed),
+        "An app needs start, ready_url, and criteria (and optional fuzz)"
     );
+    if obj.contains_key("fuzz") {
+        let _ = order_up_policy::stages::extract_app_fuzz_config(app)?;
+    }
 
     let argv = obj["start"]
         .as_array()

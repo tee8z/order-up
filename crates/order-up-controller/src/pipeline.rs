@@ -14695,6 +14695,7 @@ mod tests {
             browser_error: None,
             browser: None,
             browser_checkout: None,
+            ui_fuzz: None,
             skipped_stages: Vec::new(),
             phase_durations_ms: BTreeMap::new(),
             skipped_phases: Vec::new(),

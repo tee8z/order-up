@@ -9,6 +9,8 @@ pub mod browser_locator;
 pub mod candidate_paths;
 pub mod check;
 pub mod coder_launch;
+pub mod fuzz;
+pub mod fuzz_driver;
 pub mod linode_monitor;
 pub mod opencode_probe;
 pub mod parts;

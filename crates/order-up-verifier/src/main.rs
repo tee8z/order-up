@@ -26,6 +26,7 @@ use order_up_verifier::browser;
 use order_up_verifier::browser_driver;
 use order_up_verifier::check::{self, DEFAULT_INPUT, DEFAULT_WORKSPACE};
 use order_up_verifier::coder_launch::{self, LauncherConfig};
+use order_up_verifier::fuzz_driver;
 use order_up_verifier::linode_monitor;
 use order_up_verifier::opencode_probe;
 use order_up_verifier::phone_driver;
@@ -39,6 +40,7 @@ const USAGE: &str = "usage:
   order-up-verifier check [--data-dir DIR] [--inputs DIR] [--workspace DIR]
   order-up-verifier browser-target [--data-dir DIR] [--inputs DIR] [--workspace DIR]
   order-up-verifier browser-driver [review <APP_JSON>]
+  order-up-verifier fuzz-driver
   order-up-verifier phone-driver <ORIGIN_URL> <TOKEN_FILE>
   order-up-verifier plan [--data-dir DIR] [--types-dir DIR] [--repo DIR] [--target ID] [--rev REV] [--base REF] [--tier TIER] [--json]
   order-up-verifier dead-deps [--data-dir DIR] [--types-dir DIR] [--repo DIR] [--base REF] [--rev REV] [--mode fail|warn|off] [--full-sweep] [--json]
@@ -144,6 +146,7 @@ async fn async_main(cmd: String, mut args: impl Iterator<Item = String>) -> Exit
             }
         }
         "browser-driver" => ExitCode::from(browser_driver::run_cli(args).await as u8),
+        "fuzz-driver" => ExitCode::from(fuzz_driver::run_cli(args).await as u8),
         "phone-driver" => ExitCode::from(phone_driver::run_cli(args).await as u8),
         "plan" => run_plan_cli(args).await,
         "dead-deps" => run_dead_deps_cli(args).await,

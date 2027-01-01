@@ -4069,3 +4069,556 @@ async fn lint_proof_rejects_dot_clippy_conflict_and_yaml_bypass_markers() {
         "stderr8:\n{stderr8}"
     );
 }
+
+#[tokio::test]
+async fn ui_fuzz_runs_base_frozen_spec_persists_seed_and_reproducer_and_respects_shadow_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let data = seed_data_dir(dir.path());
+    let inputs = dir.path().join("inputs");
+    let checks = dir.path().join("checks");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::create_dir_all(&checks).unwrap();
+
+    // Stub fuzz driver that asserts `/spec/<spec_rel>` comes strictly from the base commit,
+    // echoes deterministic seed, and simulates clean pass or shrunk violation based on `mode.txt`.
+    let driver = dir.path().join("stub-fuzz-driver.sh");
+    std::fs::write(
+        &driver,
+        r##"#!/bin/sh
+set -eu
+work="$1"
+spec_dir="$2"
+payload="$(cat)"
+seed="$(printf '%s' "$payload" | sed -n 's/.*"seed":\([0-9][0-9]*\).*/\1/p')"
+spec_rel="$(printf '%s' "$payload" | sed -n 's/.*"spec_rel":"\([^"]*\)".*/\1/p')"
+shadow="$(printf '%s' "$payload" | sed -n 's/.*"shadow":\(true\|false\).*/\1/p')"
+spec_label="$(printf '%s' "$payload" | sed -n 's/.*"spec_label":"\([^"]*\)".*/\1/p')"
+
+# Base-frozen spec must contain BASE_ONLY_MARKER (never CANDIDATE_TAMPERED).
+if ! grep -q "BASE_ONLY_MARKER" "$spec_dir/$spec_rel"; then
+  echo "base-frozen spec marker missing in $spec_dir/$spec_rel" >&2
+  exit 1
+fi
+if grep -q "CANDIDATE_TAMPERED" "$spec_dir/$spec_rel"; then
+  echo "candidate tampered spec leaked into $spec_dir/$spec_rel" >&2
+  exit 1
+fi
+
+mode="$(cat "$work/mode.txt")"
+if [ "$mode" = "driver_error" ]; then
+  echo "simulated fuzz driver crash" >&2
+  exit 1
+elif [ "$mode" = "clean" ]; then
+  printf '{"passed":true,"shadow":%s,"seed":%s,"spec":"%s","invariants":["no_uncaught_exceptions"],"steps_executed":12,"shrunk":false,"violated_properties":[],"reproducer":[]}\n' "$shadow" "$seed" "$spec_label"
+else
+  printf '{"passed":false,"shadow":%s,"seed":%s,"spec":"%s","invariants":["no_uncaught_exceptions"],"steps_executed":15,"original_steps":15,"shrunk_steps":2,"shrunk":true,"violated_properties":["noUncaughtExceptions"],"reproducer":[{"step":0,"action":"InitialLoad","url":"http://127.0.0.1:9301/"},{"step":1,"action":"Click(<button>)","url":"http://127.0.0.1:9301/","violation":"noUncaughtExceptions"}]}\n' "$shadow" "$seed" "$spec_label"
+fi
+"##,
+    )
+    .unwrap();
+    std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("fuzz")).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join("fuzz/spec.ts"),
+        "// BASE_ONLY_MARKER\nexport * from \"@antithesishq/bombadil/browser/defaults\";\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("mode.txt"), "clean").unwrap();
+    std::fs::write(
+        repo.join(".order-up.toml"),
+        r##"
+version = 2
+[stages.build]
+name = "Build"
+trigger = ["verification", "extended"]
+argv = ["true"]
+
+[app]
+start = ["./server"]
+ready_url = "http://127.0.0.1:9301/ready"
+
+[app.criteria]
+page = [{ open = "/" }, { expect_visible = "#app" }]
+
+[app.fuzz]
+trigger = ["extended"]
+spec = "fuzz/spec.ts"
+seed = 1337
+time_budget_secs = 20
+max_steps = 50
+shrink_budget_secs = 10
+shadow = true
+"##,
+    )
+    .unwrap();
+    let base_shadow = commit(&repo, "base shadow");
+
+    let profile = target("demo", &data.join("projects.toml")).unwrap();
+    let profile_hash = digest(&profile);
+    let runner = TokioCommandRunner;
+    let policy_shadow = plan_from_repo(&runner, &repo, &base_shadow, Some(&data.join("types")))
+        .await
+        .unwrap();
+
+    // Candidate tampers with `fuzz/spec.ts` AND introduces a bug (`mode.txt = "bug"`).
+    // Verifier must still use base-frozen spec, record seed + shrunk reproducer, and pass in shadow mode.
+    std::fs::write(repo.join("fuzz/spec.ts"), "// CANDIDATE_TAMPERED\n").unwrap();
+    std::fs::write(repo.join("mode.txt"), "bug").unwrap();
+    let head_shadow_bug = commit(&repo, "candidate bug with tampered spec");
+
+    let rid1 = Uuid::new_v4().hyphenated().to_string();
+    let bundle1 = inputs.join(format!("{rid1}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle1.to_str().unwrap(), "HEAD"],
+    );
+    let req1 = json!({
+        "run_id": rid1,
+        "attempt": 1,
+        "phase": "extended",
+        "bundle": bundle1.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy_shadow.hash,
+        "manifest": ".order-up.toml",
+        "base": base_shadow,
+        "head": head_shadow_bug,
+        "expected_stages": ["build", "order-up-ui-fuzz"],
+        "result_format": 1,
+    });
+    let out1 = Command::new(bin())
+        .args([
+            "check",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--inputs",
+            inputs.to_str().unwrap(),
+            "--workspace",
+            checks.to_str().unwrap(),
+        ])
+        .env("ORDER_UP_FUZZ_DRIVER", &driver)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child1 = out1;
+    child1
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(serde_json::to_string(&req1).unwrap().as_bytes())
+        .unwrap();
+    let res1 = child1.wait_with_output().unwrap();
+    let stdout1 = String::from_utf8_lossy(&res1.stdout);
+    let stderr1 = String::from_utf8_lossy(&res1.stderr);
+    assert_eq!(
+        res1.status.code(),
+        Some(0),
+        "shadow violation should exit 0 while recording evidence, stderr:\n{stderr1}"
+    );
+    let ctrl1: Value = serde_json::from_str(stdout1.trim()).unwrap();
+    assert_eq!(ctrl1["passed"], json!(true));
+    assert_eq!(ctrl1["ui_fuzz"]["passed"], json!(false));
+    assert_eq!(ctrl1["ui_fuzz"]["shadow"], json!(true));
+    assert_eq!(ctrl1["ui_fuzz"]["seed"], json!(1337));
+    assert_eq!(ctrl1["ui_fuzz"]["shrunk"], json!(true));
+    assert_eq!(ctrl1["ui_fuzz"]["shrunk_steps"], json!(2));
+    assert_eq!(
+        ctrl1["ui_fuzz"]["violated_properties"],
+        json!(["noUncaughtExceptions"])
+    );
+    let adapter_req1 = order_up_adapters::verifier::VerifierRequest {
+        head: head_shadow_bug.clone(),
+        phase: order_up_adapters::verifier::VerifierPhase::Extended,
+        target_id: Some("demo".to_owned()),
+        expected_stages: vec!["build".to_owned(), "order-up-ui-fuzz".to_owned()],
+        part: None,
+        browser: None,
+        attempt: Some(1),
+        round: None,
+        generation: None,
+        result_format: Some(1),
+        payload: serde_json::Map::new(),
+    };
+    let mut log1 = tempfile::tempfile().unwrap();
+    let parsed1 =
+        order_up_adapters::verifier::RawControlRecord::parse_unique_json(stdout1.as_bytes())
+            .unwrap()
+            .into_evidence(&mut log1, 0, 0, &adapter_req1, 0)
+            .expect("shadow violation control record must pass adapter validation");
+    assert_eq!(parsed1.ui_fuzz.as_ref().unwrap().seed, 1337);
+
+    // Enforced mode (`shadow = false`): violation returns STAGE_FAILED (20) with seed + shrunk reproducer.
+    git(&repo, &["checkout", "-q", "--detach", &base_shadow]);
+    let manifest_enforced = std::fs::read_to_string(repo.join(".order-up.toml"))
+        .unwrap()
+        .replace("shadow = true", "shadow = false");
+    std::fs::write(repo.join(".order-up.toml"), manifest_enforced).unwrap();
+    let base_enforced = commit(&repo, "base enforced");
+    let policy_enforced = plan_from_repo(&runner, &repo, &base_enforced, Some(&data.join("types")))
+        .await
+        .unwrap();
+    std::fs::write(repo.join("mode.txt"), "bug").unwrap();
+    let head_enforced_bug = commit(&repo, "enforced bug");
+
+    let rid2 = Uuid::new_v4().hyphenated().to_string();
+    let bundle2 = inputs.join(format!("{rid2}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle2.to_str().unwrap(), "HEAD"],
+    );
+    let req2 = json!({
+        "run_id": rid2,
+        "attempt": 1,
+        "phase": "extended",
+        "bundle": bundle2.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy_enforced.hash,
+        "manifest": ".order-up.toml",
+        "base": base_enforced,
+        "head": head_enforced_bug,
+        "expected_stages": ["build", "order-up-ui-fuzz"],
+        "result_format": 1,
+    });
+    let mut child2 = Command::new(bin())
+        .args([
+            "check",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--inputs",
+            inputs.to_str().unwrap(),
+            "--workspace",
+            checks.to_str().unwrap(),
+        ])
+        .env("ORDER_UP_FUZZ_DRIVER", &driver)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child2
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(serde_json::to_string(&req2).unwrap().as_bytes())
+        .unwrap();
+    let res2 = child2.wait_with_output().unwrap();
+    let stdout2 = String::from_utf8_lossy(&res2.stdout);
+    let stderr2 = String::from_utf8_lossy(&res2.stderr);
+    assert_eq!(
+        res2.status.code(),
+        Some(STAGE_FAILED),
+        "enforced violation must fail stage, stderr:\n{stderr2}"
+    );
+    let ctrl2: Value = serde_json::from_str(stdout2.trim()).unwrap();
+    assert_eq!(ctrl2["passed"], json!(false));
+    assert_eq!(ctrl2["failed_stage"], json!("order-up-ui-fuzz"));
+    assert!(ctrl2.get("browser").is_none() || ctrl2["browser"].is_null());
+    assert!(ctrl2.get("browser_error").is_none() || ctrl2["browser_error"].is_null());
+    assert_eq!(ctrl2["ui_fuzz"]["passed"], json!(false));
+    assert_eq!(ctrl2["ui_fuzz"]["shadow"], json!(false));
+    assert_eq!(ctrl2["ui_fuzz"]["seed"], json!(1337));
+    assert_eq!(ctrl2["ui_fuzz"]["reproducer"].as_array().unwrap().len(), 2);
+    let adapter_req2 = order_up_adapters::verifier::VerifierRequest {
+        head: head_enforced_bug.clone(),
+        phase: order_up_adapters::verifier::VerifierPhase::Extended,
+        target_id: Some("demo".to_owned()),
+        expected_stages: vec!["build".to_owned(), "order-up-ui-fuzz".to_owned()],
+        part: None,
+        browser: None,
+        attempt: Some(1),
+        round: None,
+        generation: None,
+        result_format: Some(1),
+        payload: serde_json::Map::new(),
+    };
+    let mut log2 = tempfile::tempfile().unwrap();
+    let parsed2 =
+        order_up_adapters::verifier::RawControlRecord::parse_unique_json(stdout2.as_bytes())
+            .unwrap()
+            .into_evidence(&mut log2, 0, 0, &adapter_req2, STAGE_FAILED)
+            .expect("enforced violation control record must pass adapter validation");
+    assert_eq!(parsed2.ui_fuzz.as_ref().unwrap().reproducer.len(), 2);
+
+    // 3. Fuzz driver infra failure (`driver_error`): fails stage cleanly without emitting
+    //    `browser` / `browser_error` (so adapter validation accepts the StageFailure).
+    git(&repo, &["checkout", "-q", "--detach", &base_enforced]);
+    std::fs::write(repo.join("mode.txt"), "driver_error").unwrap();
+    let head_driver_err = commit(&repo, "driver error");
+    let rid3 = Uuid::new_v4().hyphenated().to_string();
+    let bundle3 = inputs.join(format!("{rid3}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle3.to_str().unwrap(), "HEAD"],
+    );
+    let req3 = json!({
+        "run_id": rid3,
+        "attempt": 1,
+        "phase": "extended",
+        "bundle": bundle3.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy_enforced.hash,
+        "manifest": ".order-up.toml",
+        "base": base_enforced,
+        "head": head_driver_err,
+        "expected_stages": ["build", "order-up-ui-fuzz"],
+        "result_format": 1,
+    });
+    let mut child3 = Command::new(bin())
+        .args([
+            "check",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--inputs",
+            inputs.to_str().unwrap(),
+            "--workspace",
+            checks.to_str().unwrap(),
+        ])
+        .env("ORDER_UP_FUZZ_DRIVER", &driver)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child3
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(serde_json::to_string(&req3).unwrap().as_bytes())
+        .unwrap();
+    let res3 = child3.wait_with_output().unwrap();
+    let stdout3 = String::from_utf8_lossy(&res3.stdout);
+    let stderr3 = String::from_utf8_lossy(&res3.stderr);
+    assert_eq!(
+        res3.status.code(),
+        Some(STAGE_FAILED),
+        "fuzz driver infra failure must return STAGE_FAILED, stderr:\n{stderr3}"
+    );
+    let ctrl3: Value = serde_json::from_str(stdout3.trim()).unwrap();
+    assert_eq!(ctrl3["failed_stage"], json!("order-up-ui-fuzz"));
+    assert!(ctrl3.get("browser").is_none() || ctrl3["browser"].is_null());
+    assert!(ctrl3.get("browser_error").is_none() || ctrl3["browser_error"].is_null());
+    let adapter_req3 = order_up_adapters::verifier::VerifierRequest {
+        head: head_driver_err,
+        phase: order_up_adapters::verifier::VerifierPhase::Extended,
+        target_id: Some("demo".to_owned()),
+        expected_stages: vec!["build".to_owned(), "order-up-ui-fuzz".to_owned()],
+        part: None,
+        browser: None,
+        attempt: Some(1),
+        round: None,
+        generation: None,
+        result_format: Some(1),
+        payload: serde_json::Map::new(),
+    };
+    let mut log3 = tempfile::tempfile().unwrap();
+    let parsed3 =
+        order_up_adapters::verifier::RawControlRecord::parse_unique_json(stdout3.as_bytes())
+            .unwrap()
+            .into_evidence(&mut log3, 0, 0, &adapter_req3, STAGE_FAILED)
+            .expect("fuzz driver error control record must pass adapter validation");
+    assert!(parsed3.ui_fuzz.is_none());
+
+    // 4. Verification phase with both `order-up-ui-acceptance` (passes) and enforced
+    //    `order-up-ui-fuzz` (fails): StageFailure must omit `browser` so adapter accepts it.
+    let browser_driver = dir.path().join("stub-browser-driver.sh");
+    std::fs::write(
+        &browser_driver,
+        r##"#!/bin/sh
+set -eu
+cat >/dev/null
+printf '{"page":0}\n'
+"##,
+    )
+    .unwrap();
+    std::fs::set_permissions(&browser_driver, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    git(&repo, &["checkout", "-q", "--detach", &base_enforced]);
+    let manifest_verif = std::fs::read_to_string(repo.join(".order-up.toml"))
+        .unwrap()
+        .replace("trigger = [\"extended\"]", "trigger = [\"verification\"]");
+    std::fs::write(repo.join(".order-up.toml"), manifest_verif).unwrap();
+    let base_verif = commit(&repo, "base verification fuzz");
+    let policy_verif = plan_from_repo(&runner, &repo, &base_verif, Some(&data.join("types")))
+        .await
+        .unwrap();
+    std::fs::write(repo.join("mode.txt"), "bug").unwrap();
+    let head_verif_bug = commit(&repo, "verification fuzz bug");
+
+    let rid4 = Uuid::new_v4().hyphenated().to_string();
+    let bundle4 = inputs.join(format!("{rid4}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle4.to_str().unwrap(), "HEAD"],
+    );
+    let mut expected_browser = std::collections::BTreeMap::new();
+    expected_browser.insert("page".to_owned(), 2i64);
+    let req4 = json!({
+        "run_id": rid4,
+        "attempt": 1,
+        "phase": "verification",
+        "bundle": bundle4.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy_verif.hash,
+        "manifest": ".order-up.toml",
+        "base": base_verif,
+        "head": head_verif_bug,
+        "expected_stages": ["build", "order-up-ui-acceptance", "order-up-ui-fuzz"],
+        "browser": {"page": 2},
+        "result_format": 1,
+    });
+    let mut child4 = Command::new(bin())
+        .args([
+            "check",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--inputs",
+            inputs.to_str().unwrap(),
+            "--workspace",
+            checks.to_str().unwrap(),
+        ])
+        .env("ORDER_UP_BROWSER_DRIVER", &browser_driver)
+        .env("ORDER_UP_FUZZ_DRIVER", &driver)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child4
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(serde_json::to_string(&req4).unwrap().as_bytes())
+        .unwrap();
+    let res4 = child4.wait_with_output().unwrap();
+    let stdout4 = String::from_utf8_lossy(&res4.stdout);
+    let stderr4 = String::from_utf8_lossy(&res4.stderr);
+    assert_eq!(
+        res4.status.code(),
+        Some(STAGE_FAILED),
+        "verification-phase enforced fuzz violation must fail stage, stderr:\n{stderr4}"
+    );
+    let ctrl4: Value = serde_json::from_str(stdout4.trim()).unwrap();
+    assert_eq!(ctrl4["failed_stage"], json!("order-up-ui-fuzz"));
+    assert!(ctrl4.get("browser").is_none() || ctrl4["browser"].is_null());
+    assert!(ctrl4.get("browser_error").is_none() || ctrl4["browser_error"].is_null());
+    let adapter_req4 = order_up_adapters::verifier::VerifierRequest {
+        head: head_verif_bug,
+        phase: order_up_adapters::verifier::VerifierPhase::Verification,
+        target_id: Some("demo".to_owned()),
+        expected_stages: vec![
+            "build".to_owned(),
+            "order-up-ui-acceptance".to_owned(),
+            "order-up-ui-fuzz".to_owned(),
+        ],
+        part: None,
+        browser: Some(expected_browser.into()),
+        attempt: Some(1),
+        round: None,
+        generation: None,
+        result_format: Some(1),
+        payload: serde_json::Map::new(),
+    };
+    let mut log4 = tempfile::tempfile().unwrap();
+    let parsed4 = order_up_adapters::verifier::RawControlRecord::parse_unique_json(
+        stdout4.as_bytes(),
+    )
+    .unwrap()
+    .into_evidence(&mut log4, 0, 0, &adapter_req4, STAGE_FAILED)
+    .expect(
+        "verification-phase fuzz failure after browser acceptance must pass adapter validation",
+    );
+    assert_eq!(parsed4.ui_fuzz.as_ref().unwrap().seed, 1337);
+
+    // 5. DAG single-stage dispatch (`phase = "verification"`, `stage = "order-up-ui-fuzz"`,
+    //    `expected_stages = ["order-up-ui-fuzz"]`) resolves the synthetic fuzz stage via
+    //    `policy.verification_stages()`, runs it cleanly, and passes adapter validation.
+    git(&repo, &["checkout", "-q", "--detach", &base_verif]);
+    std::fs::write(repo.join("mode.txt"), "clean").unwrap();
+    std::fs::write(repo.join("app.txt"), "dag clean candidate\n").unwrap();
+    let head_dag_clean = commit(&repo, "dag clean fuzz");
+    let rid5 = Uuid::new_v4().hyphenated().to_string();
+    let bundle5 = inputs.join(format!("{rid5}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle5.to_str().unwrap(), "HEAD"],
+    );
+    let req5 = json!({
+        "run_id": rid5,
+        "attempt": 1,
+        "phase": "verification",
+        "stage": "order-up-ui-fuzz",
+        "bundle": bundle5.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy_verif.hash,
+        "manifest": ".order-up.toml",
+        "base": base_verif,
+        "head": head_dag_clean,
+        "expected_stages": ["order-up-ui-fuzz"],
+        "result_format": 1,
+    });
+    let mut child5 = Command::new(bin())
+        .args([
+            "check",
+            "--data-dir",
+            data.to_str().unwrap(),
+            "--inputs",
+            inputs.to_str().unwrap(),
+            "--workspace",
+            checks.to_str().unwrap(),
+        ])
+        .env("ORDER_UP_FUZZ_DRIVER", &driver)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child5
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(serde_json::to_string(&req5).unwrap().as_bytes())
+        .unwrap();
+    let res5 = child5.wait_with_output().unwrap();
+    let stdout5 = String::from_utf8_lossy(&res5.stdout);
+    let stderr5 = String::from_utf8_lossy(&res5.stderr);
+    assert_eq!(
+        res5.status.code(),
+        Some(0),
+        "DAG single-stage order-up-ui-fuzz dispatch must succeed, stderr:\n{stderr5}"
+    );
+    let mut dag_payload = serde_json::Map::new();
+    dag_payload.insert("stage".into(), json!("order-up-ui-fuzz"));
+    let adapter_req5 = order_up_adapters::verifier::VerifierRequest {
+        head: head_dag_clean,
+        phase: order_up_adapters::verifier::VerifierPhase::Verification,
+        target_id: Some("demo".to_owned()),
+        expected_stages: vec!["order-up-ui-fuzz".to_owned()],
+        part: None,
+        browser: None,
+        attempt: Some(1),
+        round: None,
+        generation: None,
+        result_format: Some(1),
+        payload: dag_payload,
+    };
+    let mut log5 = tempfile::tempfile().unwrap();
+    let parsed5 =
+        order_up_adapters::verifier::RawControlRecord::parse_unique_json(stdout5.as_bytes())
+            .unwrap()
+            .into_evidence(&mut log5, 0, 0, &adapter_req5, 0)
+            .expect("DAG single-stage ui_fuzz control record must pass adapter validation");
+    let uf5 = parsed5.ui_fuzz.expect("DAG ui_fuzz evidence");
+    assert!(uf5.passed);
+    assert_eq!(uf5.seed, 1337);
+}
