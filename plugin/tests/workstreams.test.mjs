@@ -3,10 +3,10 @@ import test from "node:test";
 import { orderUpWorkstream } from "../shared/workstreams.ts";
 
 test("attempt history accepts tracker and direct order references only", () => {
-  for (const issueRef of ["DEMO-1", "B2B-123", "PA-abcdef12", "PA-0f3dcbaa"]) {
+  for (const issueRef of ["DEMO-1", "B2B-123", "PA-abcdef12", "PA-0f3dcbaa", "SKILLS-89c36843"]) {
     assert.equal(orderUpWorkstream.input.safeParse({ issueRef }).success, true, issueRef);
   }
-  for (const issueRef of ["PA-abcd", "PA-abcdef123", "PA-zzzzzzzz", "DEMO-abcdef12", "PA-abcd/123"]) {
+  for (const issueRef of ["PA-abcd", "PA-abcdef123", "PA-zzzzzzzz", "DEMO-abcdef12", "PA-abcd/123", "SKILLS-abcdef1", "SKILLS-abcde123/", "SKILLS-ABCDEF12"]) {
     assert.equal(orderUpWorkstream.input.safeParse({ issueRef }).success, false, issueRef);
   }
 });

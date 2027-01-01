@@ -185,3 +185,33 @@ test("readHostInfo resolves env vars, falls back to /api/v1/summary, and never i
     await srv.close();
   }
 });
+
+test("standalone sidebar rows survive unavailable host listings and late discovery after unload", async () => {
+  const { registerOrderUpRow } = await import("../client/sidebar-registration.ts");
+  const rows = new Map();
+  const install = (identity) => registerOrderUpRow({
+    rpc: () => identity,
+    paseo: { hosts: { list: async () => { throw new Error("offline"); } } },
+    addSidebarHeaderItem({ id, title }) {
+      assert.equal(rows.has(id), false);
+      rows.set(id, title);
+      return () => rows.delete(id);
+    },
+  }, () => null);
+  const first = install(Promise.resolve({ serverId: "a", alias: "First" }));
+  assert.ok(rows.has("order-up"));
+  await new Promise(setImmediate);
+  const second = install(Promise.resolve({ serverId: "b", alias: "Second" }));
+  await new Promise(setImmediate);
+  assert.deepEqual([...rows.values()], ["order up · First", "order up · Second"]);
+  first();
+  second();
+  const late = install(Promise.resolve({ serverId: "late" }));
+  late();
+  await new Promise(setImmediate);
+  assert.equal(rows.size, 0);
+  const fallback = install(Promise.reject(new Error("offline")));
+  await new Promise(setImmediate);
+  assert.ok(rows.has("order-up"));
+  fallback();
+});

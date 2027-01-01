@@ -4,6 +4,7 @@ import type { PluginClientContext, PluginScreenProps, PluginSidebarItemProps } f
 import { useSettings, useAgents, useHosts, useRpc } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { OrderUpScreen } from "./client/board";
+import { registerOrderUpRow } from "./client/sidebar-registration";
 import { OrderUpSidebar } from "./client/order-up-sidebar";
 import { AgentWorkstream, WorkspaceStage } from "./client/agent-panel";
 import {kitchenRpc} from "./shared/contracts";
@@ -14,8 +15,6 @@ import {attentionSources,sidebarRowCounts} from "./client/focus";
 import { orderUpBoard } from "./shared/workstreams";
 import { builderPulse } from "./shared/builder-board";
 import {
-  hostContributionId,
-  hostSidebarTitle,
   resolveHostDisplayAlias,
   shouldShowHostAlias,
 } from "./shared/host";
@@ -95,30 +94,7 @@ export default function contribute(client: PluginClientContext) {
   client.addSidebarView({id:"order-up-work", title:"order up work",
     Component:props => <OrderUpSidebar {...props} client={client} openSaved={openSaved}/>});
 
-  // Register a host-scoped sidebar header contribution ID so each connected order up
-  // host (e.g. cloud work + single-box lab) renders its own live row right at the top
-  // of the sidebar on both mobile and desktop instead of collapsing under mobile's `…` menu.
-  let disposed = false;
-  let registered = false;
-  const disposers: Array<() => void> = [];
-  const registerSidebarRow = (serverId:string | null, titleAlias:string | null) => {
-    if (disposed || registered) return;
-    registered = true;
-    const headerDispose = client.addSidebarHeaderItem({
-      id:hostContributionId("order-up", serverId),
-      title:hostSidebarTitle("order up", titleAlias),
-      Component:OrderUpItem,
-    });
-    if (typeof headerDispose === "function") disposers.push(headerDispose);
-  };
-  void client.paseo.hosts.list()
-    .then(listing => {
-      const self = listing.self;
-      registerSidebarRow(self?.serverId ?? null, self?.label ?? null);
-    })
-    .catch(() => {
-      registerSidebarRow(null, null);
-    });
+  const removeRow = registerOrderUpRow(client, OrderUpItem);
 
   // Beside an agent's chat, and on the sidebar row of the workspace it works in.
   client.addAgentPanel({id:"order-up-workstream", title:"order up", icon:"LayoutDashboard",
@@ -127,9 +103,7 @@ export default function contribute(client: PluginClientContext) {
     Component:WorkspaceStage});
   const stopRunCards = contributeRunCards(client);
   return () => {
-    disposed = true;
     stopRunCards();
-    for (const dispose of disposers) dispose();
-    disposers.length = 0;
+    return removeRow();
   };
 }

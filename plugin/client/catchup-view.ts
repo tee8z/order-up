@@ -52,26 +52,63 @@ export type GitQueueEntry = {
 };
 
 // Use the same queue eligibility and run deduplication for cards and tiles.
-export function visiblePassRows(queue: readonly GitQueueEntry[] | null | undefined,
+function partitionPassRows(queue: readonly GitQueueEntry[] | null | undefined,
   attention: AndonBoardModel["attention"]) {
   const covered = new Set(attention.map(card => card.runId));
   const decisions = new Set(attention.filter(card => card.kind === "run" && card.section === "now")
     .map(card => card.runId));
   const seen = new Set<string>();
-  // A previous queue entry, stopped run or agent update must not mask a
-  // current approval. A run decision already in Now covers that run once.
-  return (queue ?? []).filter(row => row.state !== "merged" && row.state !== "cancelled")
+  // If Now already has the run, attach its approval there instead of losing
+  // the action or counting a second card for the same run.
+  const attached = new Map<string, GitQueueEntry>();
+  const standalone = (queue ?? []).filter(row => row.state !== "merged" && row.state !== "cancelled")
     .sort((a, b) => Number(needsApproval(b)) - Number(needsApproval(a)))
     .filter(row => {
       if (!row.run_id) return true;
-      if (seen.has(row.run_id) || (needsApproval(row) ? decisions : covered).has(row.run_id)) return false;
+      if (seen.has(row.run_id)) return false;
       seen.add(row.run_id);
-      return true;
+      if (!needsApproval(row)) return !covered.has(row.run_id);
+      if (!decisions.has(row.run_id)) return true;
+      attached.set(row.run_id, row);
+      return false;
     });
+  return {attached, standalone};
+}
+
+export function visiblePassRows(queue: readonly GitQueueEntry[] | null | undefined,
+  attention: AndonBoardModel["attention"]) {
+  return partitionPassRows(queue, attention).standalone;
 }
 
 export function needsApproval(row: GitQueueEntry) {
   return Boolean(row.run_id && row.source_head && (row.can_approve || row.can_enqueue));
+}
+
+function approvalBlocks(row: GitQueueEntry, passActivityMs: number) {
+  return sanitizeCatchupBlocks([
+    {
+      id: "pass-summary",
+      revision: 1,
+      updatedAtMs: passActivityMs || null,
+      type: "show",
+      variant: "evidence",
+      title: null,
+      rows: [
+        { label: "Branch", value: `${row.source_ref} → ${row.target_ref}`, tone: "muted" },
+        { label: "Head", value: row.source_head.slice(0, 12), tone: "accent" },
+      ],
+    },
+    {
+      id: "pass-approve",
+      revision: 1,
+      updatedAtMs: passActivityMs || null,
+      type: "ask",
+      prompt: "Verified head is ready for landing approval.",
+      actionLabel: "Approve head",
+      actionKind: "approve_pass",
+      tone: "primary",
+    },
+  ]);
 }
 
 export type CatchupLane = {
@@ -415,6 +452,7 @@ export function buildCatchupBoard(input: {
   // 1. Attention items from Andon:
   //    - Hard blockers stay in `needs_you` (never dismissed by `✓ Checked`).
   //    - `FINISHED` agent completions route into `ready_to_check` (or `done_today` if already checked).
+  const {attached, standalone} = partitionPassRows(gitQueue, andon.attention);
   for (const item of andon.attention) {
     if (projectFilter && item.projectKey !== projectFilter) continue;
     const linkedAgent = item.agentId ? agentById.get(item.agentId) ?? null : null;
@@ -566,6 +604,12 @@ export function buildCatchupBoard(input: {
         tone: "primary",
       });
     }
+    const approval = item.kind === "run" && item.section === "now" && item.runId
+      ? attached.get(item.runId) : undefined;
+    if (approval && item.runId) {
+      rawBlocks.unshift(...approvalBlocks(approval, activityMs));
+      attached.delete(item.runId);
+    }
     const blocks = sanitizeCatchupBlocks(rawBlocks);
     cards.push({
       key: item.key,
@@ -596,7 +640,7 @@ export function buildCatchupBoard(input: {
       prUrl,
       artifactUrl: null,
       action: item.action,
-      passHead: null,
+      passHead: approval?.source_head ?? null,
       hasHistory: item.hasHistory,
       openBuilder: item.kind === "stale_gate" ? true : undefined,
       openHealth: item.kind === "witness" ? true : undefined,
@@ -609,7 +653,7 @@ export function buildCatchupBoard(input: {
   }
 
   // 2. Active Pass / Land Queue items -> `ready_to_check` (actionable approval/merge queue).
-  for (const row of visiblePassRows(gitQueue, andon.attention)) {
+  for (const row of standalone) {
     const projKey = normalizeProjectKey(row.target);
     if (projectFilter && projKey !== projectFilter) continue;
     if (row.run_id) coveredRunIds.add(row.run_id);
@@ -634,32 +678,7 @@ export function buildCatchupBoard(input: {
           url: prUrl,
         })
       : null;
-    const passBlocks = passNeedsAction
-      ? sanitizeCatchupBlocks([
-          {
-            id: "pass-summary",
-            revision: 1,
-            updatedAtMs: passActivityMs || null,
-            type: "show",
-            variant: "evidence",
-            title: null,
-            rows: [
-              { label: "Branch", value: `${row.source_ref} → ${row.target_ref}`, tone: "muted" },
-              { label: "Head", value: row.source_head.slice(0, 12), tone: "accent" },
-            ],
-          },
-          {
-            id: "pass-approve",
-            revision: 1,
-            updatedAtMs: passActivityMs || null,
-            type: "ask",
-            prompt: "Verified head is ready for landing approval.",
-            actionLabel: "Approve head",
-            actionKind: "approve_pass",
-            tone: "primary",
-          },
-        ])
-      : [];
+    const passBlocks = passNeedsAction ? approvalBlocks(row, passActivityMs) : [];
     cards.push({
       key: uniqueKey(`pass:${row.id ?? row.run_id ?? `${row.target}:${row.source_head}`}`),
       bucket: "ready_to_check",

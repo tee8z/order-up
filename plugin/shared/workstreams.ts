@@ -63,8 +63,8 @@ export const workstreamHistory = z.object({
 export type WorkstreamHistory = z.infer<typeof workstreamHistory>;
 export type Attempt = z.infer<typeof attempt>;
 
-// Direct orders use PA- followed by the first eight hex digits of the run ID.
-const historyRef = z.string().regex(/^(?:[A-Z][A-Z0-9]*-[0-9]+|PA-[0-9a-f]{8})$/);
+// Direct orders and skills jobs also use eight-digit hexadecimal references.
+const historyRef = z.string().regex(/^(?:[A-Z][A-Z0-9]*-[0-9]+|(?:PA|SKILLS)-[0-9a-f]{8})$/);
 
 export const orderUpWorkstream = defineRpc({name:"order-up.workstream",
   input:z.object({issueRef:historyRef}),

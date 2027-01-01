@@ -163,10 +163,10 @@ function Slide({
         const saved = drafts.get(current.revision) ?? "";
         setDraft(saved);
         edit(!!saved);
-        if (current.recommendation) {
-          setAdvice({ answer: current.recommendation, reason: current.rationale ?? "", alternatives: [] });
-        } else if (current.mode === "inspect" && current.conversation) {
+        if (current.mode === "inspect") {
           setAdvice(null);
+        } else if (current.recommendation) {
+          setAdvice({ answer: current.recommendation, reason: current.rationale ?? "", alternatives: [] });
         } else {
           const suggestion = await advise({ runId, revision: current.revision }).catch(() => null);
           if (active) setAdvice(suggestion);
@@ -267,7 +267,7 @@ function Slide({
             <Text style={muted}>
               {slide.conversation
                 ? "Decide in the original discussion."
-                : "No linked chat. Review the task history before acting."}
+                : "Read only. No linked chat. Open the task or history to find the worker thread."}
             </Text>
           )}
           {writable && !error && (
@@ -352,7 +352,7 @@ function Slide({
         </Text>
       )}
       <View style={row}>
-        {(slide === null || !!error) && (
+        {(slide === null || !!error || (slide?.mode === "inspect" && !slide.conversation)) && (
           <PassButton
             c={c}
             label="Reload"

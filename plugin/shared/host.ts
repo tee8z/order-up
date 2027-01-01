@@ -87,6 +87,7 @@ const externalUrlSchema = z
   .refine((value) => sanitizeExternalUrl(value) !== null, "Expected an http(s) URL without credentials");
 
 export const hostInfoSchema = z.object({
+  serverId: z.string().optional(),
   alias: z.string().nullable(),
   webUrl: externalUrlSchema.nullable(),
   boardUrl: externalUrlSchema.nullable(),

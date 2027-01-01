@@ -263,6 +263,10 @@ test("legacy stops stay inspectable and cannot mask an actionable approval", asy
   const model = buildCatchupBoard({...input,andon});
   const focused = focusBoard(model,new Map(),"now");
   assert.deepEqual(focused.model.cards.map(c=>c.action).sort(),["approve_pass","decide","publish"]);
+  const publish = focused.model.cards.find(c=>c.runId==="pub");
+  assert.equal(publish.passHead, approval.source_head);
+  assert.equal(publish.blocks.filter(b=>b.actionKind==="approve_pass").length,1);
+  assert.ok(publish.blocks.find(b=>b.id==="pass-summary").rows.some(r=>r.value===approval.source_head));
   assert.equal(focusBoard(model,new Map(),"stopped").model.cards.length,157);
   assert.equal(andon.needsYouCount,3);
   assert.equal(sidebarRowCounts(input,{state:legacy,marks:new Map()}).attention,3);

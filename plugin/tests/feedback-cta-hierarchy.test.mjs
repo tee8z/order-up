@@ -746,7 +746,9 @@ test("Expediter stays on a stale question, keeps hosted answers out of direct RP
   tap("Skip");
   render();
   await tick();
-  assert.match(text(), /No linked chat/);
+  assert.match(text(), /Read only.*No linked chat/);
+  assert.ok(button("Reload"));
+  assert.doesNotMatch(text(), /recommendation/i);
   assert.equal(button("Review answers"), undefined);
   assert.equal(button("Send recommendation"), undefined);
 });
@@ -758,4 +760,36 @@ test("Expediter caps choices, honors supplied options, and never pads a binary o
   assert.deepEqual(answerChoices({options:[]},{...model,alternatives:[]}),["Yes"]);
   assert.deepEqual(answerChoices({options:[]},null),[]);
   assert.deepEqual(answerChoices({options:["A","B","C","D"]},null),["A","B","C"]);
+});
+
+test("phone keeps the exact head approval on a grouped Now card and disables it while pending", async () => {
+  const { buildAndonBoard } = await import("../client/andon-view.ts");
+  const { buildCatchupBoard } = await import("../client/catchup-view.ts");
+  const { focusBoard } = await import("../client/focus.ts");
+  const head = "abc12345".repeat(5);
+  const input = {
+    nowMs: NOW, projects: [], workspaces: [], agents: [], builder: null,
+    board: { pending: false, projects: [], unfiled: [], needsYou: [{
+      key: "ready", runId: "run", action: "publish", stage: "ready", section: "now",
+      title: "Publish candidate", issueRef: null, reason: "Ready", owner: "owner",
+    }] },
+    gitQueue: [{ run_id: "run", source_head: head, source_ref: "topic", target_ref: "main",
+      target: "demo", state: "approval", can_approve: true }],
+  };
+  const board = buildCatchupBoard({ ...input, andon: buildAndonBoard(input) });
+  const { model } = focusBoard(board, new Map(), "now");
+  assert.equal(model.cards.length, 1);
+  const approvals = [];
+  let pending = new Set();
+  const renderer = createRenderer(() => React.createElement(CatchupBoard, {
+    model, compact: true, c: COLORS,
+    callbacks: { section: "now", approvingRunIds: pending, onApprovePass: (...args) => approvals.push(args) },
+  }));
+  const buttons = label => collectNodes(renderer.render(), n => n.type === "Pressable" && nodeText(n).trim() === label);
+  assert.equal(buttons("Approve head").length, 1);
+  buttons("Approve head")[0].props.onPress();
+  assert.deepEqual(approvals, [["run", head]]);
+  pending = new Set(["run", "other"]);
+  assert.equal(buttons("Submitting…")[0].props.disabled, true);
+  renderer.unmount();
 });
