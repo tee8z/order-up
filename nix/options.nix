@@ -842,6 +842,11 @@ in
         default = ../kitchen/monitoring.toml;
         description = "Reviewed, non-secret monitoring configuration copied into the verifier package.";
       };
+      manifestsDir = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = "Optional directory of reviewed, non-secret fallback stage manifests copied into `$out/share/order-up/manifests/` in the verifier package so `projects.toml` targets can set `manifest = \"manifests/<name>.toml\"`.";
+      };
       cacheBackend = lib.mkOption {
         type = lib.types.enum [ "sccache" "mbx" ];
         default = "sccache";

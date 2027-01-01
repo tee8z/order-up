@@ -15,6 +15,7 @@ let
     inherit (cfg.verifier)
       projectsFile
       monitoringFile
+      manifestsDir
       cacheBackend
       mbxPackage
       mbxMaxTotalSize
