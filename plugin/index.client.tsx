@@ -6,6 +6,7 @@ import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { OrderUpScreen } from "./client/board";
 import { registerOrderUpRow } from "./client/sidebar-registration";
 import { OrderUpSidebar } from "./client/order-up-sidebar";
+import { contributeExpediterFooter } from "./client/expediter-status";
 import { AgentWorkstream, WorkspaceStage } from "./client/agent-panel";
 import {kitchenRpc} from "./shared/contracts";
 import {orderUpCatchupState} from "./shared/catchup";
@@ -98,11 +99,13 @@ export default function contribute(client: PluginClientContext) {
 
   // Beside an agent's chat, and on the sidebar row of the workspace it works in.
   client.addAgentPanel({id:"order-up-workstream", title:"order up", icon:"LayoutDashboard",
-    Component:AgentWorkstream});
+    Component:props => <AgentWorkstream {...props} openOrderUp={input => client.openScreen(input)}/>});
   client.addWorkspaceRowBadgeItem({id:"order-up-stage", title:"order up stage", icon:"GitBranch",
     Component:WorkspaceStage});
+  const stopFooter = contributeExpediterFooter(client);
   const stopRunCards = contributeRunCards(client);
   return () => {
+    stopFooter?.();
     stopRunCards();
     return removeRow();
   };

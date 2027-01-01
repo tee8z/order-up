@@ -22,6 +22,7 @@ import {buildAndonBoard, decodeAgents, decodeProjects, decodeWorkspaces, encodeA
 import {BuilderLanes} from "./builder-lanes";
 import {CatchupBoard} from "./catchup-board";
 import {Expediter} from "./expediter";
+import {ExpediterStatusCard} from "./expediter-status";
 import {FocusStrip} from "./focus-strip";
 import {attentionSources,focusBoard,focusProjects,type Section} from "./focus";
 import {applyChoice,applyPendingChoices,pruneChoices,focusSettings,openViewerCard,sourceActions,viewerState,viewerWritable,type Choice,type PendingChoice} from "./focus-settings";
@@ -858,6 +859,8 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
             ? "Confirm reset of Now choices for all hosts on this device"
             : "Reset invalid Now settings"}</Text>
         </Pressable>}
+        {section === "now" && !activeFilter && <ExpediterStatusCard hostId={host.id} c={c}
+          openHealth={webUrl ? () => openUrl(`${webUrl}health`) : undefined}/>}
         {section === "now" && !stale && <Expediter key={host.id}
           items={boardData?.needsYou ?? []} visible={catchupModel.byBucket.needs_you}
           c={c} openAgent={openAgent} openTask={openTask} openHistory={openHistoryByRun}

@@ -2574,6 +2574,99 @@ async fn summary_exposes_aggregate_only_expediter_without_per_run_or_stale_leaka
 }
 
 #[tokio::test]
+async fn summary_suppresses_fresh_expediter_counts_without_verified_hold() {
+    use order_up_core::expediter::{
+        DriveStateCounts, ExpediterConfig, ExpediterMode, ExpediterState, ExpediterSweepPlan,
+        WORKSTREAM_EXPEDITER_SETTING_KEY,
+    };
+
+    async fn get_summary(state: &AppState) -> Value {
+        let (status, _, body) = send(
+            state,
+            Method::GET,
+            "/api/v1/summary",
+            Some("127.0.0.1:8741"),
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    let (tmp, state) = seed_fixture().await;
+    let mut conn = SqliteConnectOptions::new()
+        .filename(tmp.path().join("runs.sqlite3"))
+        .connect()
+        .await
+        .unwrap();
+    let mut exp = ExpediterState {
+        config: ExpediterConfig {
+            mode: ExpediterMode::Active,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    exp.apply_sweep(
+        &ExpediterSweepPlan {
+            drive_counts: DriveStateCounts {
+                driving: 1,
+                ..Default::default()
+            },
+            tracked_runs: Vec::new(),
+            proposals: Vec::new(),
+            active_ci_authorizations: std::collections::BTreeMap::new(),
+        },
+        state.now().unix_timestamp(),
+    );
+    sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)")
+        .bind(WORKSTREAM_EXPEDITER_SETTING_KEY)
+        .bind(serde_json::to_string(&exp).unwrap())
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let fresh = get_summary(&state).await;
+    assert_eq!(fresh["expediterHold"], "clear");
+    assert_eq!(fresh["expediter"]["driveCounts"]["driving"], 1);
+
+    // The permissive flow decoder accepts nested duplicates. The execution
+    // decoder rejects them even if the outer hold appears clearly disabled.
+    for (raw, expected) in [
+        (r#"{"enabled":true}"#, Some("held")),
+        (r#"{"enabled":false,"extra":{"x":1,"x":2}}"#, None),
+        (r#"{"enabled":true,"enabled":false}"#, None),
+        (r#"{"enabled":"false"}"#, None),
+        ("{", None),
+        (r#"{"enabled":false}"#, Some("clear")),
+    ] {
+        sqlx::query("INSERT OR REPLACE INTO settings(key, value) VALUES ('execution_hold', ?)")
+            .bind(raw)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        let payload = get_summary(&state).await;
+        assert_eq!(payload["openOrders"], fresh["openOrders"]);
+        if let Some(label) = expected {
+            assert_eq!(payload["expediterHold"], label);
+            assert_eq!(payload["hold"].is_string(), label == "held");
+            assert_eq!(payload["expediter"], fresh["expediter"]);
+        } else {
+            assert!(payload.get("expediterHold").is_none());
+            assert!(payload.get("expediter").is_none());
+        }
+    }
+
+    // Fail only the flow map while both strict settings remain readable.
+    conn.execute("ALTER TABLE pending_coder_cleanup RENAME TO unavailable_cleanup")
+        .await
+        .unwrap();
+    let unavailable = get_summary(&state).await;
+    assert_eq!(unavailable["openOrders"], fresh["openOrders"]);
+    assert!(unavailable["hold"].is_null());
+    assert!(unavailable.get("expediter").is_none());
+    assert!(unavailable.get("expediterHold").is_none());
+}
+
+#[tokio::test]
 async fn active_expediter_summary_and_health_show_actions_without_shadow_leakage() {
     use order_up_core::expediter::{
         DriveStateCounts, ExpediterActionKind, ExpediterActionOutcome, ExpediterActionRecord,

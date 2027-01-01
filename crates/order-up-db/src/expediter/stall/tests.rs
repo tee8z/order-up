@@ -319,7 +319,7 @@ async fn durable_note_dedups_across_restarts_never_self_rearms_and_preserves_sta
         .unwrap();
     let summary_before = db
         .read_handle()
-        .expediter_summary(sweep_now.unix_timestamp())
+        .expediter_summary_with_hold(sweep_now.unix_timestamp())
         .await
         .unwrap();
 
@@ -421,7 +421,7 @@ async fn durable_note_dedups_across_restarts_never_self_rearms_and_preserves_sta
     assert_eq!(outbox_after, outbox_before);
     let summary_after = db
         .read_handle()
-        .expediter_summary(sweep_now.unix_timestamp())
+        .expediter_summary_with_hold(sweep_now.unix_timestamp())
         .await
         .unwrap();
     assert_eq!(summary_after, summary_before);
@@ -2381,7 +2381,7 @@ async fn distinguishes_duplicate_from_missing_table_and_corrupt_or_conflicting_e
     //    - premature stored `ts` (before stall threshold)
     let summary_before_corrupt = db
         .read_handle()
-        .expediter_summary(unix("2026-12-30T11:45:00Z"))
+        .expediter_summary_with_hold(unix("2026-12-30T11:45:00Z"))
         .await
         .unwrap();
     let oversized = format!(
@@ -2468,7 +2468,7 @@ async fn distinguishes_duplicate_from_missing_table_and_corrupt_or_conflicting_e
     assert_eq!(outbox_cnt, 0);
     assert_eq!(
         db.read_handle()
-            .expediter_summary(unix("2026-12-30T11:45:00Z"))
+            .expediter_summary_with_hold(unix("2026-12-30T11:45:00Z"))
             .await
             .unwrap(),
         summary_before_corrupt
@@ -2752,7 +2752,11 @@ async fn land_queue_active_identity_case_consistency_and_unrelated_controls() {
         .await
         .unwrap();
 
-    let summary_before = db.read_handle().expediter_summary(unix(now)).await.unwrap();
+    let summary_before = db
+        .read_handle()
+        .expediter_summary_with_hold(unix(now))
+        .await
+        .unwrap();
 
     let req_for = |run_id: &'static str, worker: &'static str, sess: &'static str| {
         build_req(StallReqArgs {
@@ -2771,7 +2775,10 @@ async fn land_queue_active_identity_case_consistency_and_unrelated_controls() {
     struct ZeroSideEffectsCtx<'a> {
         db: &'a OrderUpWriteDb,
         valid_ledger: &'a str,
-        summary_before: &'a Option<order_up_core::expediter::ExpediterSummary>,
+        summary_before: &'a (
+            order_up_core::settings::ExecutionHoldState,
+            Option<order_up_core::expediter::ExpediterSummary>,
+        ),
         deadline: f64,
     }
     let zero_ctx = ZeroSideEffectsCtx {
@@ -2826,7 +2833,7 @@ async fn land_queue_active_identity_case_consistency_and_unrelated_controls() {
         assert_eq!(
             &ctx.db
                 .read_handle()
-                .expediter_summary(unix(NOW))
+                .expediter_summary_with_hold(unix(NOW))
                 .await
                 .unwrap(),
             ctx.summary_before
