@@ -769,6 +769,12 @@ async fn expediter_summary_projects_aggregate_only_fresh_stale_future_off_and_co
         MIN_EXPEDITER_SUMMARY_FRESHNESS_SECS, WORKSTREAM_EXPEDITER_SETTING_KEY,
     };
 
+    async fn summary(db: &OrderUpReadDb, now: i64) -> Option<ExpediterSummary> {
+        let (hold, aggregate) = db.expediter_summary_with_hold(now).await.unwrap();
+        assert_eq!(hold, order_up_core::settings::ExecutionHoldState::Clear);
+        aggregate
+    }
+
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("expediter_summary.sqlite3");
     let mut conn = SqliteConnectOptions::new()
@@ -785,7 +791,7 @@ async fn expediter_summary_projects_aggregate_only_fresh_stale_future_off_and_co
     let now = 1_800_000_000;
 
     // 1. Absent setting -> None.
-    assert_eq!(db.expediter_summary(now).await.unwrap(), None);
+    assert_eq!(summary(&db, now).await, None);
 
     // 2. Fresh shadow sweep with earlier proposals and rich per-run fields.
     let mut state = ExpediterState {
@@ -842,7 +848,7 @@ async fn expediter_summary_projects_aggregate_only_fresh_stale_future_off_and_co
         .unwrap();
 
     assert_eq!(
-        db.expediter_summary(now + 10).await.unwrap(),
+        summary(&db, now + 10).await,
         Some(ExpediterSummary {
             mode: ExpediterMode::Shadow,
             corrupt: false,
@@ -880,7 +886,7 @@ async fn expediter_summary_projects_aggregate_only_fresh_stale_future_off_and_co
         .await
         .unwrap();
     assert_eq!(
-        db.expediter_summary(t2 + 10).await.unwrap(),
+        summary(&db, t2 + 10).await,
         Some(ExpediterSummary {
             mode: ExpediterMode::Shadow,
             corrupt: false,
@@ -897,9 +903,7 @@ async fn expediter_summary_projects_aggregate_only_fresh_stale_future_off_and_co
 
     // 4. Stale sweep and future-dated sweep both scrub counts and proposal count.
     assert_eq!(
-        db.expediter_summary(t2 + MIN_EXPEDITER_SUMMARY_FRESHNESS_SECS + 1)
-            .await
-            .unwrap(),
+        summary(&db, t2 + MIN_EXPEDITER_SUMMARY_FRESHNESS_SECS + 1).await,
         Some(ExpediterSummary {
             mode: ExpediterMode::Shadow,
             corrupt: false,
@@ -908,7 +912,7 @@ async fn expediter_summary_projects_aggregate_only_fresh_stale_future_off_and_co
         })
     );
     assert_eq!(
-        db.expediter_summary(t2 - 5).await.unwrap(),
+        summary(&db, t2 - 5).await,
         Some(ExpediterSummary {
             mode: ExpediterMode::Shadow,
             corrupt: false,
@@ -927,7 +931,7 @@ async fn expediter_summary_projects_aggregate_only_fresh_stale_future_off_and_co
         .await
         .unwrap();
     assert_eq!(
-        db.expediter_summary(t2 + 10).await.unwrap(),
+        summary(&db, t2 + 10).await,
         Some(ExpediterSummary {
             mode: ExpediterMode::Off,
             corrupt: false,
@@ -955,7 +959,7 @@ async fn expediter_summary_projects_aggregate_only_fresh_stale_future_off_and_co
         .execute(&mut conn)
         .await
         .unwrap();
-    let corrupt = db.expediter_summary(t2 + 10).await.unwrap().unwrap();
+    let corrupt = summary(&db, t2 + 10).await.unwrap();
     assert_eq!(corrupt, ExpediterSummary::corrupt());
     let serialized = serde_json::to_string(&corrupt).unwrap();
     assert!(!serialized.contains("secret_sentinel_key_xyz"));

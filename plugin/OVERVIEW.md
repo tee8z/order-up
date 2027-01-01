@@ -30,6 +30,20 @@ See [hosted setup](../docs/buzz-paseo.md) for containers and [Fleet](../docs/fle
 Choose different model families for the Line Cook and Sous Chef. The Head Chef coordinates runs. The Expeditor checks each candidate.
 Production releases require separate approval.
 
+## Check the Expediter
+
+Open **Now** with all projects selected to see the latest counts for this host.
+The **order up** panel beside the Expediter chat shows the same card.
+Clients with chat footer support also show it below the conversation.
+**Open Now** takes you to the existing decision controls.
+Use **View activity** on Now when the web dashboard is available to inspect recent actions.
+
+Counts describe runs across all projects on the current host. A single run can have several ways to respond.
+The card hides counts when a sweep is stale, unavailable or on hold.
+It shows **Status unavailable** if the controller cannot confirm the execution hold, including on older controller versions.
+Opening or refreshing it never starts a model turn, posts a message or answers a question.
+Closing the conversation leaves the card available in Now.
+
 ## Review worker questions in Expediter
 
 Open **Now → Expediter → Review questions**. The deck follows the current project filter.

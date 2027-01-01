@@ -1229,14 +1229,22 @@ impl OrderUpReadDb {
         res
     }
 
-    /// Reads `settings["workstream_expediter"]` strictly (rejecting duplicate keys)
-    /// and projects aggregate-only telemetry for `GET /api/v1/summary`.
-    pub async fn expediter_summary(
+    /// Read the strict execution hold and aggregate telemetry from one snapshot
+    /// so a status card cannot pair fresh counts with an earlier all-clear.
+    pub async fn expediter_summary_with_hold(
         &self,
         now_unix: i64,
-    ) -> Result<Option<order_up_core::expediter::ExpediterSummary>> {
+    ) -> Result<(
+        order_up_core::settings::ExecutionHoldState,
+        Option<order_up_core::expediter::ExpediterSummary>,
+    )> {
         let mut snap = self.acquire_snapshot().await?;
-        let res = crate::expediter::read_expediter_summary(snap.conn(), now_unix).await;
+        let res = async {
+            let hold = crate::expediter::read_execution_hold_strict(snap.conn()).await?;
+            let summary = crate::expediter::read_expediter_summary(snap.conn(), now_unix).await?;
+            Ok((hold, summary))
+        }
+        .await;
         snap.rollback().await;
         res
     }

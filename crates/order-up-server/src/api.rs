@@ -9,8 +9,10 @@ use order_up_core::evals::{
     EvalCatalogResponse, EvalKind, EvalRunRecord, EvalRunSummary, ModelPerformanceReport,
     ModelPerformanceRow,
 };
+use order_up_core::expediter::{ExpediterMode, ExpediterSummary};
 use order_up_core::format_utc_seconds;
 use order_up_core::model::{OrderState, OrderSummary};
+use order_up_core::settings::ExecutionHoldState;
 use order_up_core::OrderUpError;
 use order_up_db::OrderLookup;
 use serde::{Deserialize, Serialize};
@@ -81,8 +83,24 @@ pub struct SummaryResponse {
     pub public_url: Option<String>,
     #[serde(rename = "fleetEnabled")]
     pub fleet_enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expediter: Option<order_up_core::expediter::ExpediterSummary>,
+    #[serde(flatten)]
+    expediter: Option<VerifiedExpediter>,
+}
+
+/// Keep the strict aggregate schema unchanged. A sibling field distinguishes
+/// verified status from older responses where a failed flow read also gave null.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifiedExpediter {
+    expediter: ExpediterSummary,
+    expediter_hold: ExpediterHold,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ExpediterHold {
+    Clear,
+    Held,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,7 +202,7 @@ pub async fn summary(_actor: Actor, State(state): State<AppState>) -> Response {
             .flow_map(&registry, &state.limits, now, 7, &state.live_environments),
         state.order_up_board(),
         state.db.nightly_sweep_state(),
-        state.db.expediter_summary(now.unix_timestamp()),
+        state.db.expediter_summary_with_hold(now.unix_timestamp()),
     );
     let overview = match overview_res {
         Ok(o) => o,
@@ -196,6 +214,29 @@ pub async fn summary(_actor: Actor, State(state): State<AppState>) -> Response {
     };
     let stored = stored_res.ok().filter(|(b, _)| !b.pending);
     let stored_needs = stored.as_ref().map_or(0, |(b, _)| b.needs_you_count);
+    // The flow map and the ledger are independent snapshots. Never interpret
+    // missing, malformed or disagreeing hold evidence as permission to show Active.
+    let expediter = expediter_res.ok().and_then(|(strict, summary)| {
+        let flow_hold = flow_res.as_ref().ok()?.shared.hold.as_deref();
+        let expediter_hold = match (strict, flow_hold) {
+            (ExecutionHoldState::Clear, None) => ExpediterHold::Clear,
+            (ExecutionHoldState::Active, Some(_)) => ExpediterHold::Held,
+            _ => return None,
+        };
+        let expediter = if state
+            .controller
+            .as_ref()
+            .is_some_and(|c| c.expediter_mode() == ExpediterMode::Off)
+        {
+            ExpediterSummary::off()
+        } else {
+            summary?
+        };
+        Some(VerifiedExpediter {
+            expediter,
+            expediter_hold,
+        })
+    });
     let (hold, open_offers, observed) = match flow_res {
         Ok(f) => {
             let offers = f
@@ -210,15 +251,6 @@ pub async fn summary(_actor: Actor, State(state): State<AppState>) -> Response {
         Err(_) => (None, 0, order_up_core::format_utc_seconds(now)),
     };
     let nightly_failures = nightly_res.ok().map_or(0, |n| n.failing_targets().len());
-    let expediter = if state
-        .controller
-        .as_ref()
-        .is_some_and(|c| c.expediter_mode() == order_up_core::expediter::ExpediterMode::Off)
-    {
-        Some(order_up_core::expediter::ExpediterSummary::off())
-    } else {
-        expediter_res.ok().flatten()
-    };
     let needs_you_count = (overview.needs_call_count + open_offers).max(stored_needs);
     let signals_count = overview.needs_call_count
         + open_offers
