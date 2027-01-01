@@ -718,10 +718,264 @@ pub fn matching_review_checks(
         .collect()
 }
 
+/// Reserved synthetic stage key for sandboxed browser acceptance (`[app]`).
+pub const UI_ACCEPTANCE_STAGE: &str = "order-up-ui-acceptance";
+
+/// Reserved synthetic stage key for sandboxed autonomous UI fuzzing (`[app.fuzz]`).
+pub const UI_FUZZ_STAGE: &str = "order-up-ui-fuzz";
+
+/// Allow-listed triggers for `[app.fuzz].trigger`.
+pub const ALLOWED_FUZZ_TRIGGERS: &[&str] = &["scheduled", "extended", "verification", "on-demand"];
+
+/// Allow-listed universal invariant names for `[app.fuzz].invariants`.
+pub const ALLOWED_FUZZ_INVARIANTS: &[&str] = &[
+    "no_uncaught_exceptions",
+    "no_unhandled_promise_rejections",
+    "no_console_errors",
+    "no_http_error_codes",
+    "no_http_5xx",
+    "no_dead_routes",
+];
+
+pub const DEFAULT_FUZZ_TIME_BUDGET_SECS: u64 = 45;
+pub const MIN_FUZZ_TIME_BUDGET_SECS: u64 = 5;
+pub const MAX_FUZZ_TIME_BUDGET_SECS: u64 = 120;
+
+pub const DEFAULT_FUZZ_MAX_STEPS: u64 = 200;
+pub const MIN_FUZZ_MAX_STEPS: u64 = 1;
+pub const MAX_FUZZ_MAX_STEPS: u64 = 2_000;
+
+pub const DEFAULT_FUZZ_SHRINK_BUDGET_SECS: u64 = 20;
+pub const MAX_FUZZ_SHRINK_BUDGET_SECS: u64 = 60;
+
+const ALLOWED_APP_FUZZ_KEYS: &[&str] = &[
+    "trigger",
+    "spec",
+    "seed",
+    "time_budget_secs",
+    "max_steps",
+    "shrink_budget_secs",
+    "invariants",
+    "shadow",
+];
+
+/// Base-frozen `[app.fuzz]` configuration for sandboxed Bombadil autonomous UI fuzzing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppFuzzConfig {
+    pub trigger: Vec<String>,
+    pub spec: Option<String>,
+    pub seed: Option<u64>,
+    pub time_budget_secs: u64,
+    pub max_steps: u64,
+    pub shrink_budget_secs: u64,
+    pub invariants: Vec<String>,
+    pub shadow: bool,
+}
+
+fn is_safe_fuzz_spec_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.len() > 240
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+    {
+        return false;
+    }
+    if path
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return false;
+    }
+    path.ends_with(".ts") || path.ends_with(".js")
+}
+
+/// Strictly validates an `[app.fuzz]` JSON table from a base-frozen manifest.
+pub fn parse_app_fuzz_config(raw: &Value) -> Result<AppFuzzConfig> {
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| anyhow!("[app.fuzz] must be a table"))?;
+    for key in obj.keys() {
+        ensure!(
+            ALLOWED_APP_FUZZ_KEYS.contains(&key.as_str()),
+            "Unsupported [app.fuzz] key `{key}`"
+        );
+    }
+
+    let trigger = match obj.get("trigger") {
+        None => vec!["scheduled".to_owned(), "extended".to_owned()],
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .filter(|a| !a.is_empty() && a.len() <= ALLOWED_FUZZ_TRIGGERS.len())
+                .ok_or_else(|| anyhow!("[app.fuzz].trigger must be a non-empty list"))?;
+            let mut out = Vec::with_capacity(arr.len());
+            let mut seen = BTreeSet::new();
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .filter(|t| ALLOWED_FUZZ_TRIGGERS.contains(t))
+                    .ok_or_else(|| anyhow!("[app.fuzz].trigger contains an unsupported trigger"))?;
+                ensure!(
+                    seen.insert(s),
+                    "[app.fuzz].trigger contains duplicate trigger `{s}`"
+                );
+                out.push(s.to_owned());
+            }
+            out
+        }
+    };
+
+    let spec = match obj.get("spec") {
+        None => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .filter(|p| is_safe_fuzz_spec_path(p))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "[app.fuzz].spec must be a safe relative `.ts` or `.js` repository path"
+                    )
+                })?;
+            Some(s.to_owned())
+        }
+    };
+
+    let seed = match obj.get("seed") {
+        None => None,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .filter(|_| !v.is_boolean() && v.is_u64())
+                .ok_or_else(|| anyhow!("[app.fuzz].seed must be a non-negative integer"))?;
+            Some(n)
+        }
+    };
+
+    let time_budget_secs = match obj.get("time_budget_secs") {
+        None => DEFAULT_FUZZ_TIME_BUDGET_SECS,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .filter(|n| (MIN_FUZZ_TIME_BUDGET_SECS..=MAX_FUZZ_TIME_BUDGET_SECS).contains(n))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "[app.fuzz].time_budget_secs must be between {MIN_FUZZ_TIME_BUDGET_SECS} and {MAX_FUZZ_TIME_BUDGET_SECS}"
+                    )
+                })?;
+            n
+        }
+    };
+
+    let max_steps = match obj.get("max_steps") {
+        None => DEFAULT_FUZZ_MAX_STEPS,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .filter(|n| (MIN_FUZZ_MAX_STEPS..=MAX_FUZZ_MAX_STEPS).contains(n))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "[app.fuzz].max_steps must be between {MIN_FUZZ_MAX_STEPS} and {MAX_FUZZ_MAX_STEPS}"
+                    )
+                })?;
+            n
+        }
+    };
+
+    let shrink_budget_secs = match obj.get("shrink_budget_secs") {
+        None => DEFAULT_FUZZ_SHRINK_BUDGET_SECS,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .filter(|n| *n <= MAX_FUZZ_SHRINK_BUDGET_SECS)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "[app.fuzz].shrink_budget_secs must be between 0 and {MAX_FUZZ_SHRINK_BUDGET_SECS}"
+                    )
+                })?;
+            n
+        }
+    };
+
+    let invariants = match obj.get("invariants") {
+        None => vec![
+            "no_uncaught_exceptions".to_owned(),
+            "no_unhandled_promise_rejections".to_owned(),
+            "no_console_errors".to_owned(),
+            "no_http_error_codes".to_owned(),
+        ],
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .filter(|a| !a.is_empty() && a.len() <= ALLOWED_FUZZ_INVARIANTS.len())
+                .ok_or_else(|| anyhow!("[app.fuzz].invariants must be a non-empty list"))?;
+            let mut out = Vec::with_capacity(arr.len());
+            let mut seen = BTreeSet::new();
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .filter(|inv| ALLOWED_FUZZ_INVARIANTS.contains(inv))
+                    .ok_or_else(|| {
+                        anyhow!("[app.fuzz].invariants contains an unsupported invariant")
+                    })?;
+                ensure!(
+                    seen.insert(s),
+                    "[app.fuzz].invariants contains duplicate invariant `{s}`"
+                );
+                out.push(s.to_owned());
+            }
+            out
+        }
+    };
+
+    let shadow = match obj.get("shadow") {
+        None => true,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| anyhow!("[app.fuzz].shadow must be a boolean"))?,
+    };
+
+    Ok(AppFuzzConfig {
+        trigger,
+        spec,
+        seed,
+        time_budget_secs,
+        max_steps,
+        shrink_budget_secs,
+        invariants,
+        shadow,
+    })
+}
+
+/// Extracts and validates optional `[app.fuzz]` from a manifest `[app]` value.
+pub fn extract_app_fuzz_config(app: &Value) -> Result<Option<AppFuzzConfig>> {
+    let Some(fuzz) = app.as_object().and_then(|o| o.get("fuzz")) else {
+        return Ok(None);
+    };
+    parse_app_fuzz_config(fuzz).map(Some)
+}
+
 impl StagePlan {
+    fn app_fuzz_stage(&self, trigger: &str) -> Option<(String, Value)> {
+        let app = self.app.as_ref()?;
+        let fuzz = extract_app_fuzz_config(app).ok()??;
+        if !fuzz.trigger.iter().any(|t| t == trigger) {
+            return None;
+        }
+        Some((
+            UI_FUZZ_STAGE.to_owned(),
+            serde_json::json!({
+                "name": "Autonomous UI fuzzing",
+                "app": app,
+                "hours": 1
+            }),
+        ))
+    }
+
     /// Returns runnable stage IDs carrying `trigger` in declaration order.
     pub fn runnable(&self, trigger: &str) -> Vec<(String, Value)> {
-        self.stage_order
+        let mut selected: Vec<(String, Value)> = self
+            .stage_order
             .iter()
             .filter_map(|key| {
                 let stage = self.stages.get(key)?;
@@ -734,7 +988,13 @@ impl StagePlan {
                     None
                 }
             })
-            .collect()
+            .collect();
+        if trigger != "verification" {
+            if let Some(fuzz_stage) = self.app_fuzz_stage(trigger) {
+                selected.push(fuzz_stage);
+            }
+        }
+        selected
     }
 
     /// Returns `(selected, skipped_keys)` for runnable stages carrying `trigger`,
@@ -759,13 +1019,16 @@ impl StagePlan {
         }
         if let Some(ref app) = self.app {
             selected.push((
-                "order-up-ui-acceptance".to_owned(),
+                UI_ACCEPTANCE_STAGE.to_owned(),
                 serde_json::json!({
                     "name": "Browser acceptance",
                     "app": app,
                     "hours": 1
                 }),
             ));
+            if let Some(fuzz_stage) = self.app_fuzz_stage("verification") {
+                selected.push(fuzz_stage);
+            }
         }
         Ok(selected)
     }
@@ -1526,7 +1789,8 @@ fn validate_stage_env_table(stage_key: &str, field: &str, env_val: &Value) -> Re
 /// Validate a single stage table matching `projects.py::valid_stage`.
 pub fn validate_stage(key: &str, stage: &Value) -> Result<()> {
     ensure!(
-        key != "order-up-ui-acceptance"
+        key != UI_ACCEPTANCE_STAGE
+            && key != UI_FUZZ_STAGE
             && key != order_up_adapters::verifier::ACCEPTANCE_TESTS_STAGE_NAME
             && name_regex().is_match(key),
         "Invalid stage key `{key}`"
@@ -2331,6 +2595,9 @@ pub fn parse_manifest(
             None => (None, Vec::new()),
         },
     };
+    if let Some(ref app_val) = app {
+        let _ = extract_app_fuzz_config(app_val)?;
+    }
 
     let mut review_checks = inherited_review_checks;
     if let Some(rc_toml) = toml_val.get("review_checks") {
@@ -3949,6 +4216,104 @@ slow_ms = 12
             assert!(
                 parse_manifest(Some(&invalid), None, Some(MANIFEST), None, None).is_err(),
                 "expected error for {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn app_fuzz_config_validates_bounds_defaults_and_trigger_synthesis() {
+        let doc = r##"
+version = 2
+[stages.build]
+name = "Build"
+trigger = ["verification", "scheduled", "extended"]
+argv = ["true"]
+
+[app]
+start = ["./server"]
+ready_url = "http://127.0.0.1:9301/ready"
+
+[app.criteria]
+page = [{ open = "/" }, { expect_visible = "#app" }]
+
+[app.fuzz]
+spec = ".order-up/fuzz/spec.ts"
+seed = 1337
+time_budget_secs = 30
+max_steps = 150
+shrink_budget_secs = 15
+invariants = ["no_uncaught_exceptions", "no_http_5xx", "no_dead_routes"]
+shadow = true
+"##;
+        let plan = parse_manifest(Some(doc), None, Some(MANIFEST), None, None).unwrap();
+        let cfg = extract_app_fuzz_config(plan.app.as_ref().unwrap())
+            .unwrap()
+            .expect("fuzz config");
+        assert_eq!(cfg.trigger, vec!["scheduled", "extended"]);
+        assert_eq!(cfg.spec.as_deref(), Some(".order-up/fuzz/spec.ts"));
+        assert_eq!(cfg.seed, Some(1337));
+        assert_eq!(cfg.time_budget_secs, 30);
+        assert_eq!(cfg.max_steps, 150);
+        assert_eq!(cfg.shrink_budget_secs, 15);
+        assert!(cfg.shadow);
+
+        // Default trigger runs on scheduled & extended, NOT routine PR verification.
+        let sched: Vec<String> = plan
+            .runnable("scheduled")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(sched, vec!["build", UI_FUZZ_STAGE]);
+        let ext: Vec<String> = plan
+            .runnable("extended")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(ext, vec!["build", UI_FUZZ_STAGE]);
+        let verif: Vec<String> = plan
+            .verification_stages()
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(verif, vec!["build", UI_ACCEPTANCE_STAGE]);
+
+        // Changing seed changes base-frozen policy hash.
+        let doc_other_seed = doc.replace("seed = 1337", "seed = 9001");
+        let plan_other =
+            parse_manifest(Some(&doc_other_seed), None, Some(MANIFEST), None, None).unwrap();
+        assert_ne!(plan.hash, plan_other.hash);
+
+        // Opting into `trigger = ["verification"]` appends `order-up-ui-fuzz` after acceptance.
+        let doc_verif = doc.replace(
+            "shadow = true",
+            "trigger = [\"verification\"]\nshadow = false",
+        );
+        let plan_verif =
+            parse_manifest(Some(&doc_verif), None, Some(MANIFEST), None, None).unwrap();
+        let verif2: Vec<String> = plan_verif
+            .verification_stages()
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(verif2, vec!["build", UI_ACCEPTANCE_STAGE, UI_FUZZ_STAGE]);
+
+        // Reject invalid paths, unknown keys, out-of-range budgets, unknown invariants, reserved stage key.
+        for bad in [
+            doc.replace(".order-up/fuzz/spec.ts", "../escape.ts"),
+            doc.replace(".order-up/fuzz/spec.ts", "/abs/spec.ts"),
+            doc.replace(".order-up/fuzz/spec.ts", ".order-up/fuzz/spec.sh"),
+            doc.replace("time_budget_secs = 30", "time_budget_secs = 300"),
+            doc.replace("max_steps = 150", "max_steps = 0"),
+            doc.replace("shrink_budget_secs = 15", "shrink_budget_secs = 120"),
+            doc.replace("no_http_5xx", "bogus_invariant"),
+            format!("{doc}\nunknown_key = 1\n"),
+            format!("{doc}\n[stages.order-up-ui-fuzz]\nname = \"spoof\"\ntrigger = [\"extended\"]\nargv = [\"true\"]\n"),
+        ] {
+            assert!(
+                parse_manifest(Some(&bad), None, Some(MANIFEST), None, None).is_err(),
+                "expected invalid manifest to fail:\n{bad}"
             );
         }
     }

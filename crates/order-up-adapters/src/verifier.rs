@@ -838,6 +838,42 @@ pub struct LintProofEvidence {
     pub base_scan_clean: bool,
 }
 
+/// One bounded action/state entry in a shrunk Bombadil UI fuzzing reproducer trace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiFuzzTraceStep {
+    pub step: u64,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub violation: Option<String>,
+}
+
+/// Validated autonomous UI fuzzing evidence (deterministic seed + shrunk reproducer trace).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiFuzzEvidence {
+    pub passed: bool,
+    #[serde(default)]
+    pub shadow: bool,
+    pub seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invariants: Vec<String>,
+    #[serde(default)]
+    pub steps_executed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_steps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shrunk_steps: Option<u64>,
+    #[serde(default)]
+    pub shrunk: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub violated_properties: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reproducer: Vec<UiFuzzTraceStep>,
+}
+
 /// Validated evidence returned by a structured verifier execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerificationEvidence {
@@ -852,6 +888,8 @@ pub struct VerificationEvidence {
     pub browser_error: Option<String>,
     pub browser: Option<BTreeMap<String, i64>>,
     pub browser_checkout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_fuzz: Option<UiFuzzEvidence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_stages: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1337,6 +1375,149 @@ impl RawLintProof {
     }
 }
 
+/// Unvalidated UI fuzzing trace step nested inside [`RawUiFuzzEvidence::reproducer`].
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawUiFuzzTraceStep {
+    pub step: u64,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub violation: Option<String>,
+}
+
+/// Unvalidated autonomous UI fuzzing evidence nested inside [`RawControlRecord::ui_fuzz`].
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawUiFuzzEvidence {
+    pub passed: bool,
+    #[serde(default)]
+    pub shadow: bool,
+    pub seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invariants: Option<Vec<String>>,
+    #[serde(default)]
+    pub steps_executed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_steps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shrunk_steps: Option<u64>,
+    #[serde(default)]
+    pub shrunk: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub violated_properties: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reproducer: Option<Vec<RawUiFuzzTraceStep>>,
+}
+
+impl RawUiFuzzEvidence {
+    fn validate(
+        self,
+        request: &VerifierRequest,
+        exit_code: i32,
+        failed_stage: Option<&str>,
+    ) -> AdapterResult<UiFuzzEvidence> {
+        if !request
+            .expected_stages
+            .iter()
+            .any(|s| s == "order-up-ui-fuzz")
+        {
+            return Err(AdapterError::malformed(
+                "Unexpected ui_fuzz in verifier result",
+            ));
+        }
+        let err = "Invalid ui_fuzz in verifier result";
+        if !self.passed
+            && !self.shadow
+            && (exit_code == 0 || failed_stage != Some("order-up-ui-fuzz"))
+        {
+            return Err(AdapterError::malformed(err));
+        }
+        if exit_code != 0
+            && failed_stage == Some("order-up-ui-fuzz")
+            && (self.passed || self.shadow)
+        {
+            return Err(AdapterError::malformed(err));
+        }
+        let spec = match self.spec {
+            None => None,
+            Some(s) if !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control) => {
+                Some(s)
+            }
+            Some(_) => return Err(AdapterError::malformed(err)),
+        };
+        let invariants = validate_bounded_strings(self.invariants, 16, 128, err)?;
+        if invariants.iter().any(|s| s.chars().any(char::is_control)) {
+            return Err(AdapterError::malformed(err));
+        }
+        let violated_properties = validate_bounded_strings(self.violated_properties, 32, 256, err)?;
+        if violated_properties
+            .iter()
+            .any(|s| s.chars().any(char::is_control))
+        {
+            return Err(AdapterError::malformed(err));
+        }
+        if self.passed
+            && (!violated_properties.is_empty()
+                || self.shrunk
+                || self.original_steps.is_some()
+                || self.shrunk_steps.is_some()
+                || self.reproducer.as_ref().is_some_and(|r| !r.is_empty()))
+        {
+            return Err(AdapterError::malformed(err));
+        }
+        if !self.passed && violated_properties.is_empty() {
+            return Err(AdapterError::malformed(err));
+        }
+        let reproducer = match self.reproducer {
+            None => Vec::new(),
+            Some(steps) if steps.len() <= 64 => {
+                let mut out = Vec::with_capacity(steps.len());
+                for s in steps {
+                    if s.action.is_empty()
+                        || s.action.len() > 256
+                        || s.action.chars().any(char::is_control)
+                    {
+                        return Err(AdapterError::malformed(err));
+                    }
+                    if let Some(ref u) = s.url {
+                        if u.is_empty() || u.len() > 512 || u.chars().any(char::is_control) {
+                            return Err(AdapterError::malformed(err));
+                        }
+                    }
+                    if let Some(ref v) = s.violation {
+                        if v.is_empty() || v.len() > 512 || v.chars().any(char::is_control) {
+                            return Err(AdapterError::malformed(err));
+                        }
+                    }
+                    out.push(UiFuzzTraceStep {
+                        step: s.step,
+                        action: s.action,
+                        url: s.url,
+                        violation: s.violation,
+                    });
+                }
+                out
+            }
+            Some(_) => return Err(AdapterError::malformed(err)),
+        };
+        Ok(UiFuzzEvidence {
+            passed: self.passed,
+            shadow: self.shadow,
+            seed: self.seed,
+            spec,
+            invariants,
+            steps_executed: self.steps_executed,
+            original_steps: self.original_steps,
+            shrunk_steps: self.shrunk_steps,
+            shrunk: self.shrunk,
+            violated_properties,
+            reproducer,
+        })
+    }
+}
+
 struct BrowserInfraFailure {
     kind: BrowserErrorKind,
 }
@@ -1507,6 +1688,12 @@ struct WireControlRecord {
         deserialize_with = "deserialize_non_null_if_present"
     )]
     lint_proof: Option<RawLintProof>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_if_present"
+    )]
+    ui_fuzz: Option<RawUiFuzzEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acceptance_tests: Option<BTreeMap<String, AcceptanceTestOutcome>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1785,6 +1972,21 @@ impl WireControlRecord {
             None => None,
         };
 
+        let ui_fuzz = match self.ui_fuzz {
+            Some(uf) => Some(uf.validate(request, exit_code, self.failed_stage.as_deref())?),
+            None if exit_code == 0
+                && request
+                    .expected_stages
+                    .iter()
+                    .any(|s| s == "order-up-ui-fuzz") =>
+            {
+                return Err(AdapterError::malformed(
+                    "Missing ui_fuzz in verifier result",
+                ));
+            }
+            None => None,
+        };
+
         let acceptance_tests: BTreeMap<String, String> = match self.acceptance_tests {
             None => {
                 if exit_code == 0 && !requested_acceptance_tests.is_empty() {
@@ -1896,6 +2098,7 @@ impl WireControlRecord {
             browser_error,
             browser,
             browser_checkout,
+            ui_fuzz,
             skipped_stages,
             phase_durations_ms,
             skipped_phases,
@@ -3850,6 +4053,7 @@ impl RemoteCiVerifier {
             browser_error: None,
             browser: None,
             browser_checkout: None,
+            ui_fuzz: None,
             skipped_stages: Vec::new(),
             phase_durations_ms: BTreeMap::new(),
             skipped_phases: Vec::new(),
@@ -3879,6 +4083,7 @@ impl RemoteCiVerifier {
             browser_error: None,
             browser: None,
             browser_checkout: None,
+            ui_fuzz: None,
             skipped_stages: Vec::new(),
             phase_durations_ms: BTreeMap::new(),
             skipped_phases: Vec::new(),
@@ -7301,6 +7506,7 @@ esac
             regression_proof: None,
             bootstrap_verify: None,
             lint_proof: None,
+            ui_fuzz: None,
             acceptance_tests: None,
             artifact_sha256: Some(sha.clone()),
             timings_ms: Some(BTreeMap::from([("git_checkout_ms".into(), 19)])),
@@ -9719,6 +9925,265 @@ exit 0
         });
         assert!(
             RawControlRecord::parse_unique_json(&serde_json::to_vec(&empty).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req, 0)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn raw_ui_fuzz_evidence_validates_pass_shadow_and_enforced_violations() {
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let req = VerifierRequest {
+            head: head.to_owned(),
+            phase: VerifierPhase::Extended,
+            target_id: Some("demo".to_owned()),
+            expected_stages: vec!["order-up-ui-fuzz".to_owned()],
+            part: None,
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            result_format: Some(1),
+            payload: serde_json::Map::new(),
+        };
+
+        // 1. Clean pass with deterministic seed.
+        let pass_json = json!({
+            "head": head,
+            "phase": "extended",
+            "passed": true,
+            "ui_fuzz": {
+                "passed": true,
+                "shadow": true,
+                "seed": 1337,
+                "spec": "universal",
+                "invariants": ["no_uncaught_exceptions", "no_http_5xx"],
+                "steps_executed": 42,
+                "shrunk": false
+            }
+        });
+        let ev = RawControlRecord::parse_unique_json(&serde_json::to_vec(&pass_json).unwrap())
+            .unwrap()
+            .into_evidence_without_log(&req, 0)
+            .unwrap();
+        let uf = ev.ui_fuzz.expect("ui_fuzz evidence");
+        assert!(uf.passed);
+        assert_eq!(uf.seed, 1337);
+        assert_eq!(uf.steps_executed, 42);
+
+        // 2. Shadow violation on exit 0 with shrunk reproducer trace is accepted.
+        let shadow_fail = json!({
+            "head": head,
+            "phase": "extended",
+            "passed": true,
+            "ui_fuzz": {
+                "passed": false,
+                "shadow": true,
+                "seed": 1337,
+                "spec": ".order-up/fuzz/spec.ts",
+                "invariants": ["no_uncaught_exceptions"],
+                "steps_executed": 18,
+                "original_steps": 18,
+                "shrunk_steps": 2,
+                "shrunk": true,
+                "violated_properties": ["noUncaughtExceptions"],
+                "reproducer": [
+                    {"step": 0, "action": "InitialLoad", "url": "http://127.0.0.1:9301/"},
+                    {"step": 1, "action": "Click(<button>)", "url": "http://127.0.0.1:9301/", "violation": "noUncaughtExceptions"}
+                ]
+            }
+        });
+        let ev_shadow =
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&shadow_fail).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req, 0)
+                .unwrap();
+        let uf_shadow = ev_shadow.ui_fuzz.expect("shadow ui_fuzz");
+        assert!(!uf_shadow.passed);
+        assert!(uf_shadow.shadow);
+        assert!(uf_shadow.shrunk);
+        assert_eq!(uf_shadow.reproducer.len(), 2);
+
+        // 3. Non-shadow failure on exit 0 fails closed.
+        let bad_non_shadow = json!({
+            "head": head,
+            "phase": "extended",
+            "passed": true,
+            "ui_fuzz": {
+                "passed": false,
+                "shadow": false,
+                "seed": 1337,
+                "violated_properties": ["noHttp5xx"]
+            }
+        });
+        assert!(
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&bad_non_shadow).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req, 0)
+                .is_err()
+        );
+
+        // 4. Enforced failure on exit 20 with failed_stage = order-up-ui-fuzz is accepted.
+        let enforced_fail = json!({
+            "head": head,
+            "phase": "extended",
+            "passed": false,
+            "failed_stage": "order-up-ui-fuzz",
+            "ui_fuzz": {
+                "passed": false,
+                "shadow": false,
+                "seed": 1337,
+                "violated_properties": ["noHttp5xx"],
+                "reproducer": [{"step": 1, "action": "Click(<button>)", "violation": "noHttp5xx"}]
+            }
+        });
+        let ev_enforced =
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&enforced_fail).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req, 20)
+                .unwrap();
+        assert_eq!(
+            ev_enforced.ui_fuzz.unwrap().violated_properties,
+            vec!["noHttp5xx"]
+        );
+
+        // 5. Missing ui_fuzz on passing run where order-up-ui-fuzz was expected fails closed.
+        let missing_fuzz = json!({
+            "head": head,
+            "phase": "extended",
+            "passed": true
+        });
+        assert!(
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&missing_fuzz).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req, 0)
+                .is_err()
+        );
+
+        // 6. Unexpected ui_fuzz when order-up-ui-fuzz was not requested fails closed.
+        let mut req_no_fuzz = req.clone();
+        req_no_fuzz.expected_stages = vec!["build".to_owned()];
+        assert!(
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&pass_json).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req_no_fuzz, 0)
+                .is_err()
+        );
+
+        // 7. Control characters in invariants or violated_properties fail closed.
+        let bad_ctrl = json!({
+            "head": head,
+            "phase": "extended",
+            "passed": true,
+            "ui_fuzz": {
+                "passed": true,
+                "shadow": true,
+                "seed": 1337,
+                "invariants": ["no_uncaught\nexceptions"],
+                "steps_executed": 5,
+                "shrunk": false
+            }
+        });
+        assert!(
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&bad_ctrl).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req, 0)
+                .is_err()
+        );
+
+        // 8. Passing record with failure/shrink artifacts fails closed.
+        let bad_pass_repro = json!({
+            "head": head,
+            "phase": "extended",
+            "passed": true,
+            "ui_fuzz": {
+                "passed": true,
+                "shadow": false,
+                "seed": 1337,
+                "steps_executed": 10,
+                "shrunk": true,
+                "reproducer": [{"step": 0, "action": "InitialLoad"}]
+            }
+        });
+        assert!(
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&bad_pass_repro).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req, 0)
+                .is_err()
+        );
+
+        // 9. Shadow mode cannot fail the order-up-ui-fuzz stage on exit 20.
+        let bad_shadow_fail_stage = json!({
+            "head": head,
+            "phase": "extended",
+            "passed": false,
+            "failed_stage": "order-up-ui-fuzz",
+            "ui_fuzz": {
+                "passed": false,
+                "shadow": true,
+                "seed": 1337,
+                "violated_properties": ["noHttp5xx"]
+            }
+        });
+        assert!(RawControlRecord::parse_unique_json(
+            &serde_json::to_vec(&bad_shadow_fail_stage).unwrap()
+        )
+        .unwrap()
+        .into_evidence_without_log(&req, 20)
+        .is_err());
+
+        // 10. Split-part and DAG single-stage requests expecting order-up-ui-fuzz must fail
+        //     closed when `ui_fuzz` is omitted on exit 0.
+        let mut req_part = req.clone();
+        req_part.part = Some(1);
+        assert!(
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&missing_fuzz).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req_part, 0)
+                .is_err()
+        );
+        let mut req_dag = req.clone();
+        req_dag
+            .payload
+            .insert("stage".into(), json!("order-up-ui-fuzz"));
+        assert!(
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&missing_fuzz).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req_dag, 0)
+                .is_err()
+        );
+
+        // 11. Enforced failure with an unrelated failed_stage fails closed.
+        let bad_unrelated_stage = json!({
+            "head": head,
+            "phase": "extended",
+            "passed": false,
+            "failed_stage": "build",
+            "ui_fuzz": {
+                "passed": false,
+                "shadow": false,
+                "seed": 1337,
+                "violated_properties": ["noHttp5xx"]
+            }
+        });
+        assert!(RawControlRecord::parse_unique_json(
+            &serde_json::to_vec(&bad_unrelated_stage).unwrap()
+        )
+        .unwrap()
+        .into_evidence_without_log(&req, 20)
+        .is_err());
+
+        // 12. Spoofing `skipped_stages: ["order-up-ui-fuzz"]` while `expected_stages`
+        //     requires `order-up-ui-fuzz` still fails closed when `ui_fuzz` is omitted.
+        let spoofed_skip = json!({
+            "head": head,
+            "phase": "extended",
+            "passed": true,
+            "skipped_stages": ["order-up-ui-fuzz"]
+        });
+        assert!(
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&spoofed_skip).unwrap())
                 .unwrap()
                 .into_evidence_without_log(&req, 0)
                 .is_err()

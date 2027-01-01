@@ -74,6 +74,8 @@ pub enum NightlyTargetRunOutcome {
         head: String,
         stages: Vec<String>,
         duration_ms: u64,
+        /// Optional autonomous UI fuzzing evidence (seed + shrunk reproducer, including shadow findings).
+        ui_fuzz: Option<order_up_adapters::verifier::UiFuzzEvidence>,
     },
     Failed {
         target_id: String,
@@ -84,6 +86,8 @@ pub enum NightlyTargetRunOutcome {
         /// Exact failing test names extracted from the verifier log tail (may be empty).
         failed_tests: Vec<String>,
         duration_ms: u64,
+        /// Optional autonomous UI fuzzing evidence (deterministic seed + shrunk reproducer).
+        ui_fuzz: Option<order_up_adapters::verifier::UiFuzzEvidence>,
     },
     Error {
         target_id: String,
@@ -99,6 +103,57 @@ pub enum NightlyTargetRunOutcome {
         reason: String,
         duration_ms: u64,
     },
+}
+
+/// Formats a concise, deterministic nightly summary line for autonomous UI fuzzing
+/// evidence (preserving seed, violated properties, and minimized reproducer trace).
+pub fn format_ui_fuzz_nightly_summary(uf: &order_up_adapters::verifier::UiFuzzEvidence) -> String {
+    let spec = uf.spec.as_deref().unwrap_or("universal");
+    if uf.passed {
+        return format!(
+            "UI fuzz passed (seed={}, steps={}, spec={spec})",
+            uf.seed, uf.steps_executed
+        );
+    }
+    let mode = if uf.shadow {
+        "shadow violation"
+    } else {
+        "violation"
+    };
+    let props = if uf.violated_properties.is_empty() {
+        "property_violation".to_owned()
+    } else {
+        uf.violated_properties.join(", ")
+    };
+    let shrink_note = if uf.shrunk {
+        format!(
+            ", shrunk={}->{} steps",
+            uf.original_steps.unwrap_or(uf.steps_executed),
+            uf.shrunk_steps.unwrap_or(uf.reproducer.len() as u64)
+        )
+    } else {
+        format!(", steps={}", uf.steps_executed)
+    };
+    let trace_note = if uf.reproducer.is_empty() {
+        String::new()
+    } else {
+        let preview: Vec<&str> = uf
+            .reproducer
+            .iter()
+            .take(6)
+            .map(|s| s.action.as_str())
+            .collect();
+        let suffix = if uf.reproducer.len() > 6 {
+            format!(" (+{} more)", uf.reproducer.len() - 6)
+        } else {
+            String::new()
+        };
+        format!(": {}{suffix}", preview.join(" -> "))
+    };
+    format!(
+        "UI fuzz {mode} (seed={}, spec={spec}, properties={props}{shrink_note}){trace_note}",
+        uf.seed
+    )
 }
 
 /// Returns whether `name` is an exact Rust test path (`a::b::c`) that a `regression-fix`
@@ -519,11 +574,13 @@ pub async fn run_target_trigger_stages(
                 None,
             );
             let _ = deps.db.record_phase_telemetry(entries).await;
+            let ui_fuzz = maybe_ev.and_then(|ev| ev.ui_fuzz);
             Ok(NightlyTargetRunOutcome::Passed {
                 target_id: target_id.to_owned(),
                 head,
                 stages: stage_keys,
                 duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                ui_fuzz,
             })
         }
         Ok(VerificationOutcome::StageFailed(ev)) => {
@@ -547,13 +604,17 @@ pub async fn run_target_trigger_stages(
                 Some(&failed_stage),
             );
             let _ = deps.db.record_phase_telemetry(entries).await;
-            let summary = ev
+            let mut summary = ev
                 .tail
                 .lines()
                 .find(|l| !l.trim().is_empty())
                 .map(|l| l.trim().to_owned())
                 .unwrap_or_else(|| format!("scheduled stage `{failed_stage}` failed"));
+            if let Some(ref uf) = ev.ui_fuzz {
+                summary = format_ui_fuzz_nightly_summary(uf);
+            }
             let failed_tests = extract_failing_tests_from_log(&ev.tail);
+            let ui_fuzz = ev.ui_fuzz;
             Ok(NightlyTargetRunOutcome::Failed {
                 target_id: target_id.to_owned(),
                 head,
@@ -562,6 +623,7 @@ pub async fn run_target_trigger_stages(
                 summary,
                 failed_tests,
                 duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                ui_fuzz,
             })
         }
         Err(AdapterError::Cancelled { .. }) => Ok(NightlyTargetRunOutcome::Cancelled {
@@ -638,8 +700,23 @@ pub async fn run_nightly_sweep(
                 head,
                 stages,
                 duration_ms,
+                ui_fuzz,
                 ..
             } => {
+                let ui_fuzz_summary = ui_fuzz.as_ref().map(format_ui_fuzz_nightly_summary);
+                if let Some(ref uf) = ui_fuzz {
+                    if !uf.passed {
+                        tracing::warn!(
+                            target_id = %target_id,
+                            repository = %profile.repository,
+                            head = %head,
+                            seed = uf.seed,
+                            properties = %uf.violated_properties.join(","),
+                            shrunk = uf.shrunk,
+                            "order-up nightly runner: autonomous UI fuzzing shadow violation"
+                        );
+                    }
+                }
                 state = persist_nightly_target_run(
                     &deps.db,
                     NightlyTargetRunUpdate {
@@ -650,7 +727,7 @@ pub async fn run_nightly_sweep(
                         head: Some(head.clone()),
                         stages: stages.clone(),
                         failed_stage: None,
-                        summary: None,
+                        summary: ui_fuzz_summary,
                         duration_ms: Some(*duration_ms),
                         log_path: None,
                         now_unix: finish_unix,
@@ -882,6 +959,7 @@ mod tests {
                     browser: None,
                     browser_error: None,
                     browser_checkout: None,
+                    ui_fuzz: None,
                     skipped_stages: Vec::new(),
                     phase_durations_ms: BTreeMap::from([("nightly".to_owned(), 25)]),
                     skipped_phases: Vec::new(),
@@ -911,6 +989,7 @@ mod tests {
                         browser: None,
                         browser_error: None,
                         browser_checkout: None,
+                        ui_fuzz: None,
                         skipped_stages: Vec::new(),
                         phase_durations_ms: BTreeMap::from([("nightly".to_owned(), 25)]),
                         skipped_phases: Vec::new(),
@@ -1291,5 +1370,43 @@ deployment = "Manual merge and rollout."
 
         writer_cancel.cancel();
         let _ = writer_handle.await;
+    }
+
+    #[test]
+    fn nightly_summary_includes_ui_fuzz_seed_and_shrunk_reproducer() {
+        let shadow_ev = order_up_adapters::verifier::UiFuzzEvidence {
+            passed: false,
+            shadow: true,
+            seed: 4242,
+            spec: Some(".order-up/fuzz/spec.ts".to_owned()),
+            invariants: vec!["no_uncaught_exceptions".to_owned()],
+            steps_executed: 19,
+            original_steps: Some(19),
+            shrunk_steps: Some(2),
+            shrunk: true,
+            violated_properties: vec!["noUncaughtExceptions".to_owned()],
+            reproducer: vec![
+                order_up_adapters::verifier::UiFuzzTraceStep {
+                    step: 0,
+                    action: "InitialLoad".to_owned(),
+                    url: Some("http://127.0.0.1:9301/".to_owned()),
+                    violation: None,
+                },
+                order_up_adapters::verifier::UiFuzzTraceStep {
+                    step: 1,
+                    action: "Click(<button>)".to_owned(),
+                    url: Some("http://127.0.0.1:9301/".to_owned()),
+                    violation: Some("noUncaughtExceptions".to_owned()),
+                },
+            ],
+        };
+        let summary = format_ui_fuzz_nightly_summary(&shadow_ev);
+        assert!(summary.contains("shadow violation"), "summary: {summary}");
+        assert!(summary.contains("seed=4242"), "summary: {summary}");
+        assert!(summary.contains("shrunk=19->2 steps"), "summary: {summary}");
+        assert!(
+            summary.contains("InitialLoad -> Click(<button>)"),
+            "summary: {summary}"
+        );
     }
 }

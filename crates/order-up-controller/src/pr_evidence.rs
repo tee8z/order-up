@@ -442,6 +442,68 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
         }
     }
 
+    // Autonomous UI fuzzing evidence (deterministic seed + shrunk reproducer trace).
+    if let Some(uf_val) = verifier_result.as_ref().and_then(|v| v.get("ui_fuzz")) {
+        if let Ok(uf) =
+            serde_json::from_value::<order_up_adapters::verifier::UiFuzzEvidence>(uf_val.clone())
+        {
+            let status = if uf.passed {
+                "PASS"
+            } else if uf.shadow {
+                "SHADOW_FAIL"
+            } else {
+                "FAIL"
+            };
+            let mut detail_parts = vec![format!("`seed: {}`", uf.seed)];
+            if let Some(ref spec) = uf.spec {
+                detail_parts.push(format!("spec `{}`", sanitize_cell(spec)));
+            }
+            if uf.passed {
+                detail_parts.push(format!("{} step(s) clean", uf.steps_executed));
+            } else {
+                let props = uf
+                    .violated_properties
+                    .iter()
+                    .take(4)
+                    .map(|p| format!("`{}`", sanitize_cell(p)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                detail_parts.push(format!("violated {props}"));
+                if uf.shrunk {
+                    detail_parts.push(format!(
+                        "shrunk {}→{} step(s)",
+                        uf.original_steps.unwrap_or(uf.steps_executed),
+                        uf.shrunk_steps.unwrap_or(uf.reproducer.len() as u64),
+                    ));
+                }
+                if !uf.reproducer.is_empty() {
+                    let trace_preview = uf
+                        .reproducer
+                        .iter()
+                        .take(6)
+                        .map(|s| sanitize_cell(&s.action))
+                        .collect::<Vec<_>>()
+                        .join(" → ");
+                    let suffix = if uf.reproducer.len() > 6 {
+                        format!(" (+{} more)", uf.reproducer.len() - 6)
+                    } else {
+                        String::new()
+                    };
+                    detail_parts.push(format!("trace: `{trace_preview}{suffix}`"));
+                }
+            }
+            checks.insert(
+                "ui-fuzz".to_owned(),
+                if uf.passed || uf.shadow {
+                    "PASS"
+                } else {
+                    "FAIL"
+                },
+            );
+            rows.push(("`ui-fuzz`".to_owned(), status, detail_parts.join(" · ")));
+        }
+    }
+
     // Named exact-libtest acceptance witnesses from verifier_result.
     if let Some(tests_obj) = verifier_result
         .as_ref()
@@ -1870,6 +1932,60 @@ mod tests {
         );
         assert!(
             body.contains("Graduated declarative lint rules are proposed as a draft PR"),
+            "body:\n{body}"
+        );
+    }
+
+    #[test]
+    fn renders_ui_fuzz_pass_and_shadow_shrunk_reproducer() {
+        let records = PrEvidenceRecords {
+            rounds: Vec::new(),
+            verifier_inputs: None,
+            verifier_result: Some(
+                serde_json::json!({
+                    "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "phase": "extended",
+                    "passed": true,
+                    "ui_fuzz": {
+                        "passed": false,
+                        "shadow": true,
+                        "seed": 1337,
+                        "spec": ".order-up/fuzz/spec.ts",
+                        "invariants": ["no_uncaught_exceptions", "no_http_5xx"],
+                        "steps_executed": 24,
+                        "original_steps": 24,
+                        "shrunk_steps": 2,
+                        "shrunk": true,
+                        "violated_properties": ["noUncaughtExceptions"],
+                        "reproducer": [
+                            {"step": 0, "action": "InitialLoad", "url": "http://127.0.0.1:9301/"},
+                            {"step": 1, "action": "Click(<button>)", "url": "http://127.0.0.1:9301/", "violation": "noUncaughtExceptions"}
+                        ]
+                    }
+                })
+                .to_string(),
+            ),
+        };
+        let body = render_pr_body_with_criteria(
+            &PrBodyInput {
+                title: "UI fuzz pilot",
+                identifier: "DEMO-1",
+                head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                tree: "cccccccccccccccccccccccccccccccccccccccc",
+                base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                deployment: "Manual.",
+                consolidation_note: "",
+                records: &records,
+                evidence_unavailable: false,
+                test_integrity: None,
+                changed_files: Some(1),
+                unrun_trigger_stages: BTreeMap::new(),
+                stage_matrix_counts: BTreeMap::new(),
+            },
+            "[AC-fuzz] Run UI fuzzing [check:ui-fuzz]",
+        );
+        assert!(
+            body.contains("| `ui-fuzz` | SHADOW_FAIL | `seed: 1337` · spec `.order-up/fuzz/spec.ts` · violated `noUncaughtExceptions` · shrunk 24→2 step(s) · trace: `InitialLoad → Click(<button>)` |"),
             "body:\n{body}"
         );
     }

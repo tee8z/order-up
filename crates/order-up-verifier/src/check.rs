@@ -39,6 +39,7 @@ use tempfile::Builder as TempBuilder;
 
 use crate::browser::{self, UnavailableKind};
 use crate::candidate_paths::{self, json_strict_int};
+use crate::fuzz;
 use crate::parts;
 use crate::projects::{
     build_env, build_env_matrix, deployment_receipt, digest, target, warm_commands,
@@ -128,6 +129,7 @@ pub struct StageFailure {
     pub message: String,
     pub browser: Option<BTreeMap<String, i64>>,
     pub browser_error: Option<UnavailableKind>,
+    pub ui_fuzz: Option<Box<order_up_adapters::verifier::UiFuzzEvidence>>,
     pub acceptance_tests: Option<BTreeMap<String, String>>,
     pub phase_durations_ms: BTreeMap<String, u64>,
     pub skipped_phases: Vec<String>,
@@ -2640,6 +2642,38 @@ async fn plan_command_execution(
             ..
         } => {
             let Some(stage) = policy.stages.get(stage_key) else {
+                // Synthetic candidate stages (such as `order-up-ui-fuzz` and
+                // `order-up-ui-acceptance`) are appended by `verification_stages()` /
+                // `runnable(phase)` rather than declared in `[stages.*]`.
+                let req_phase = request
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .unwrap_or("verification");
+                let candidates = if req_phase == "verification" {
+                    policy.verification_stages()?
+                } else {
+                    policy.runnable(req_phase)
+                };
+                if candidates.iter().any(|(key, _)| key == stage_key) {
+                    ensure!(
+                        base != actual && part.is_none(),
+                        "This stage runs only for a verified candidate"
+                    );
+                    let (plan, leads) = plan_candidate_stage(
+                        request,
+                        stage_key,
+                        candidates,
+                        policy,
+                        work,
+                        changed_paths,
+                        tier.as_deref().unwrap_or(req_phase),
+                    )?;
+                    return Ok(if leads {
+                        CommandPlan::LeadVerification(plan)
+                    } else {
+                        CommandPlan::RunStages(plan)
+                    });
+                }
                 let m = policy.manifest.as_deref().unwrap_or("stage manifest");
                 bail!("This stage is not declared in the repository’s {m}");
             };
@@ -2793,6 +2827,7 @@ async fn plan_command_execution(
                             message: msg,
                             browser: None,
                             browser_error: None,
+                            ui_fuzz: None,
                             acceptance_tests: None,
                             phase_durations_ms: BTreeMap::new(),
                             skipped_phases: Vec::new(),
@@ -2849,6 +2884,7 @@ async fn plan_command_execution(
                             message: msg,
                             browser: None,
                             browser_error: None,
+                            ui_fuzz: None,
                             acceptance_tests: None,
                             phase_durations_ms: BTreeMap::new(),
                             skipped_phases: Vec::new(),
@@ -2910,6 +2946,7 @@ async fn plan_command_execution(
                             message: msg,
                             browser: None,
                             browser_error: None,
+                            ui_fuzz: None,
                             acceptance_tests: None,
                             phase_durations_ms: BTreeMap::new(),
                             skipped_phases: Vec::new(),
@@ -3345,6 +3382,7 @@ async fn verify_request_inner(
         .unwrap_or_default();
     let mut phase_durations_ms: BTreeMap<String, u64> = BTreeMap::new();
     let mut observations: Option<BTreeMap<String, i64>> = None;
+    let mut ui_fuzz_evidence: Option<order_up_adapters::verifier::UiFuzzEvidence> = None;
     let mut dead_dep_warnings: Vec<DeadDependencyItem> = Vec::new();
 
     // Native static dead-dependency-item check (`LAB-172`).
@@ -3408,6 +3446,7 @@ async fn verify_request_inner(
                                 message: summary,
                                 browser: None,
                                 browser_error: None,
+                                ui_fuzz: None,
                                 acceptance_tests: None,
                                 phase_durations_ms,
                                 skipped_phases,
@@ -3437,6 +3476,7 @@ async fn verify_request_inner(
                             message: msg,
                             browser: None,
                             browser_error: None,
+                            ui_fuzz: None,
                             acceptance_tests: None,
                             phase_durations_ms,
                             skipped_phases,
@@ -3453,9 +3493,23 @@ async fn verify_request_inner(
     // drop the temporary bare repo BEFORE any untrusted stage runs so same-UID
     // candidate commands cannot tamper with loose objects on disk.
     let work_canon = std::fs::canonicalize(&work)?;
+    let mut preloaded_fuzz_spec: Option<fuzz::FrozenFuzzSpec> = None;
     let mut stage_diffs: BTreeMap<Option<String>, Vec<u8>> = BTreeMap::new();
     if let Some(trusted_repo) = trusted.take() {
-        for (_, stage) in &selected {
+        for (key, stage) in &selected {
+            if key == fuzz::STAGE {
+                let app = stage
+                    .get("app")
+                    .ok_or_else(|| anyhow!("Missing browser app specification for UI fuzzing"))?;
+                browser::validate_app(app)?;
+                let fuzz_cfg = order_up_policy::stages::extract_app_fuzz_config(app)?
+                    .ok_or_else(|| anyhow!("Missing [app.fuzz] configuration"))?;
+                preloaded_fuzz_spec = Some(fuzz::load_base_frozen_spec(
+                    trusted_repo.bare_dir(),
+                    base,
+                    &fuzz_cfg,
+                )?);
+            }
             let cwd_rel = stage.get("cwd").and_then(Value::as_str).unwrap_or(".");
             let cwd = contained(&work, &work.join(cwd_rel))?;
             let rel_prefix = cwd
@@ -3543,6 +3597,7 @@ async fn verify_request_inner(
                             message: msg,
                             browser: observations,
                             browser_error: None,
+                            ui_fuzz: None,
                             acceptance_tests: None,
                             phase_durations_ms,
                             skipped_phases,
@@ -3567,6 +3622,102 @@ async fn verify_request_inner(
                         message: msg,
                         browser: None,
                         browser_error: Some(unavail.kind),
+                        ui_fuzz: None,
+                        acceptance_tests: None,
+                        phase_durations_ms,
+                        skipped_phases,
+                    }));
+                }
+            }
+        }
+
+        if key == fuzz::STAGE {
+            let app = stage
+                .get("app")
+                .ok_or_else(|| anyhow!("Missing browser app specification for UI fuzzing"))?;
+            browser::validate_app(app)?;
+            let fuzz_cfg = order_up_policy::stages::extract_app_fuzz_config(app)?
+                .ok_or_else(|| anyhow!("Missing [app.fuzz] configuration"))?;
+            snapshot.verify_worktree(
+                &work,
+                "Gate changed tracked source before autonomous UI fuzzing",
+            )?;
+            let frozen_spec = preloaded_fuzz_spec
+                .as_ref()
+                .ok_or_else(|| anyhow!("Missing preloaded base-frozen UI fuzz spec"))?;
+            let (spec_guard, spec_rel) =
+                frozen_spec.materialize_in(Some(work.parent().unwrap_or(workspace)))?;
+            let spec_dir = spec_guard
+                .dir
+                .as_ref()
+                .ok_or_else(|| anyhow!("Missing materialized UI fuzz spec directory"))?
+                .path();
+            let seed = fuzz_cfg
+                .seed
+                .unwrap_or_else(|| fuzz::derive_deterministic_seed(target_id, base, &actual));
+            let spec_sha256 = frozen_spec.sha256_manifest();
+            match fuzz::evaluate(
+                &work,
+                spec_dir,
+                &spec_rel,
+                &spec_sha256,
+                app,
+                &fuzz_cfg,
+                seed,
+            ) {
+                Ok(ev) => {
+                    frozen_spec.verify_materialized(spec_dir)?;
+                    snapshot.verify_worktree(
+                        &work,
+                        "Gate changed tracked source during autonomous UI fuzzing",
+                    )?;
+                    let enforce_fail = !ev.passed && !ev.shadow;
+                    ui_fuzz_evidence = Some(ev);
+                    drop(spec_guard);
+                    let elapsed_ms =
+                        stage_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    phase_durations_ms.insert(timing_key, elapsed_ms);
+                    if enforce_fail {
+                        let msg = format!(
+                            "Autonomous UI fuzzing failed (seed={seed}; properties={})",
+                            ui_fuzz_evidence
+                                .as_ref()
+                                .map(|u| u.violated_properties.join(", "))
+                                .unwrap_or_default()
+                        );
+                        println!("{msg}");
+                        let _ = std::io::stdout().flush();
+                        return Ok(VerifyOutcome::StageFailed(StageFailure {
+                            stage: key.clone(),
+                            start: offset,
+                            end: position(),
+                            message: msg,
+                            browser: None,
+                            browser_error: None,
+                            ui_fuzz: ui_fuzz_evidence.map(Box::new),
+                            acceptance_tests: None,
+                            phase_durations_ms,
+                            skipped_phases,
+                        }));
+                    }
+                    continue;
+                }
+                Err(unavail) => {
+                    drop(spec_guard);
+                    let elapsed_ms =
+                        stage_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                    phase_durations_ms.insert(timing_key, elapsed_ms);
+                    let msg = unavail.to_string();
+                    println!("{msg}");
+                    let _ = std::io::stdout().flush();
+                    return Ok(VerifyOutcome::StageFailed(StageFailure {
+                        stage: key.clone(),
+                        start: offset,
+                        end: position(),
+                        message: msg,
+                        browser: None,
+                        browser_error: None,
+                        ui_fuzz: None,
                         acceptance_tests: None,
                         phase_durations_ms,
                         skipped_phases,
@@ -3603,6 +3754,7 @@ async fn verify_request_inner(
                         message: msg,
                         browser: observations,
                         browser_error: None,
+                        ui_fuzz: ui_fuzz_evidence.map(Box::new),
                         acceptance_tests: None,
                         phase_durations_ms,
                         skipped_phases,
@@ -3663,6 +3815,7 @@ async fn verify_request_inner(
                     message: msg,
                     browser: None,
                     browser_error: None,
+                    ui_fuzz: None,
                     acceptance_tests: (!outcomes.is_empty()).then_some(outcomes),
                     phase_durations_ms,
                     skipped_phases,
@@ -3724,6 +3877,9 @@ async fn verify_request_inner(
             extra.insert("browser".into(), serde_json::to_value(obs)?);
             extra.insert("browser_checkout".into(), Value::String(checkout_name));
         }
+        if let Some(uf) = ui_fuzz_evidence {
+            extra.insert("ui_fuzz".into(), serde_json::to_value(uf)?);
+        }
         return Ok(VerifyOutcome::Passed(extra));
     }
     if let Some(obs) = observed {
@@ -3733,6 +3889,9 @@ async fn verify_request_inner(
     if let Some(obs) = observations {
         extra.insert("browser".into(), serde_json::to_value(obs)?);
         extra.insert("browser_checkout".into(), Value::String(checkout_name));
+    }
+    if let Some(uf) = ui_fuzz_evidence {
+        extra.insert("ui_fuzz".into(), serde_json::to_value(uf)?);
     }
     if !acceptance_test_outcomes.is_empty() {
         extra.insert(
@@ -3914,6 +4073,11 @@ pub async fn run_check_cli(inputs: &Path, workspace: &Path, data_dir: &Path) -> 
                     Value::String(kind.as_str().to_owned()),
                 );
             }
+            if let Some(uf) = failure.ui_fuzz {
+                if let Ok(val) = serde_json::to_value(uf) {
+                    outcome.insert("ui_fuzz".into(), val);
+                }
+            }
             if let Some(tests) = failure.acceptance_tests {
                 if let Ok(val) = serde_json::to_value(tests) {
                     outcome.insert("acceptance_tests".into(), val);
@@ -4014,6 +4178,70 @@ fn trim_optional_telemetry_to_control_limit(outcome: &mut Map<String, Value>) {
         .and_then(Value::as_object_mut)
     {
         rp.remove("trace_diff");
+    }
+    // Trim `ui_fuzz.reproducer` from leading intermediate steps first so the
+    // violating tail step (and initial step while space remains) are preserved.
+    while !fits(outcome) {
+        let trimmed = outcome
+            .get_mut("ui_fuzz")
+            .and_then(Value::as_object_mut)
+            .and_then(|uf| uf.get_mut("reproducer"))
+            .and_then(Value::as_array_mut)
+            .is_some_and(|arr| {
+                if arr.len() > 2 {
+                    arr.remove(1);
+                    true
+                } else if !arr.is_empty() {
+                    arr.remove(0);
+                    true
+                } else {
+                    false
+                }
+            });
+        if !trimmed {
+            break;
+        }
+    }
+    if !fits(outcome) {
+        if let Some(uf) = outcome.get_mut("ui_fuzz").and_then(Value::as_object_mut) {
+            uf.remove("invariants");
+        }
+    }
+    while !fits(outcome) {
+        let popped = outcome
+            .get_mut("ui_fuzz")
+            .and_then(Value::as_object_mut)
+            .and_then(|uf| uf.get_mut("violated_properties"))
+            .and_then(Value::as_array_mut)
+            .is_some_and(|arr| {
+                if arr.len() > 1 {
+                    arr.pop();
+                    true
+                } else {
+                    false
+                }
+            });
+        if !popped {
+            break;
+        }
+    }
+    if !fits(outcome) {
+        if let Some(uf) = outcome.get_mut("ui_fuzz").and_then(Value::as_object_mut) {
+            if let Some(Value::String(prop)) = uf
+                .get_mut("violated_properties")
+                .and_then(Value::as_array_mut)
+                .and_then(|arr| arr.first_mut())
+            {
+                if prop.len() > 64 {
+                    let mut end = 64;
+                    while !prop.is_char_boundary(end) && end > 0 {
+                        end -= 1;
+                    }
+                    prop.truncate(end);
+                }
+            }
+            uf.remove("spec");
+        }
     }
 }
 
@@ -4997,6 +5225,112 @@ mod tests {
             rp_big["regression_proof"]["trace_diff"]["truncated"],
             json!(true)
         );
+
+        // 6. Moderately oversized `ui_fuzz.reproducer` trims leading intermediate steps
+        //    so step 0 and the violating final step are preserved within MAX_CONTROL_RECORD_BYTES.
+        let mut uf_mid = base_record();
+        uf_mid.insert("passed".into(), json!(false));
+        uf_mid.insert("failed_stage".into(), json!("order-up-ui-fuzz"));
+        let mid_steps: Vec<Value> = (0..40)
+            .map(|i| {
+                if i == 39 {
+                    json!({"step": i, "action": "Click(<button#crash>)", "url": "http://127.0.0.1:9301/boom", "violation": "noUncaughtExceptions"})
+                } else {
+                    json!({"step": i, "action": format!("Click(<button#{i}>)"), "url": format!("http://127.0.0.1:9301/step/{i}/{}", "x".repeat(40))})
+                }
+            })
+            .collect();
+        uf_mid.insert(
+            "ui_fuzz".into(),
+            json!({
+                "passed": false,
+                "shadow": false,
+                "seed": 1337,
+                "spec": ".order-up/fuzz/spec.ts",
+                "invariants": ["no_uncaught_exceptions"],
+                "steps_executed": 40,
+                "original_steps": 40,
+                "shrunk_steps": 40,
+                "shrunk": false,
+                "violated_properties": ["noUncaughtExceptions"],
+                "reproducer": mid_steps
+            }),
+        );
+        assert!(
+            serde_json::to_vec(&Value::Object(uf_mid.clone()))
+                .unwrap()
+                .len()
+                >= max_bytes
+        );
+        trim_optional_telemetry_to_control_limit(&mut uf_mid);
+        let mid_bytes = serde_json::to_vec(&Value::Object(uf_mid.clone())).unwrap();
+        assert!(mid_bytes.len() < max_bytes);
+        let kept_steps = uf_mid["ui_fuzz"]["reproducer"].as_array().unwrap();
+        assert!(!kept_steps.is_empty());
+        assert_eq!(kept_steps[0]["step"], json!(0));
+        let last_step = kept_steps.last().unwrap();
+        assert_eq!(last_step["step"], json!(39));
+        assert_eq!(last_step["violation"], json!("noUncaughtExceptions"));
+
+        // 7. Worst-case `ui_fuzz` (64 steps + 32 x 200-byte violated_properties + invariants + spec)
+        //    still fits under MAX_CONTROL_RECORD_BYTES and passes RawControlRecord adapter validation.
+        let mut uf_worst = base_record();
+        uf_worst.insert("phase".into(), json!("extended"));
+        uf_worst.insert("passed".into(), json!(false));
+        uf_worst.insert("failed_stage".into(), json!("order-up-ui-fuzz"));
+        let worst_steps: Vec<Value> = (0..64)
+            .map(|i| {
+                json!({"step": i, "action": format!("Click({})", "a".repeat(80)), "url": format!("http://127.0.0.1:9301/{}", "u".repeat(80))})
+            })
+            .collect();
+        let worst_props: Vec<String> = (0..32)
+            .map(|i| format!("prop_{i:02}_{}", "v".repeat(190)))
+            .collect();
+        let worst_invs: Vec<String> = (0..16).map(|i| format!("invariant_{i:02}")).collect();
+        uf_worst.insert(
+            "ui_fuzz".into(),
+            json!({
+                "passed": false,
+                "shadow": false,
+                "seed": 4242,
+                "spec": ".order-up/fuzz/spec.ts",
+                "invariants": worst_invs,
+                "steps_executed": 100,
+                "original_steps": 100,
+                "shrunk_steps": 64,
+                "shrunk": true,
+                "violated_properties": worst_props,
+                "reproducer": worst_steps
+            }),
+        );
+        trim_optional_telemetry_to_control_limit(&mut uf_worst);
+        let worst_bytes = serde_json::to_vec(&Value::Object(uf_worst.clone())).unwrap();
+        assert!(
+            worst_bytes.len() < max_bytes,
+            "worst-case ui_fuzz record must fit under {max_bytes} bytes, got {}",
+            worst_bytes.len()
+        );
+        let adapter_req = order_up_adapters::verifier::VerifierRequest {
+            head: "a".repeat(40),
+            phase: order_up_adapters::verifier::VerifierPhase::Extended,
+            target_id: Some("demo".to_owned()),
+            expected_stages: vec!["order-up-ui-fuzz".to_owned()],
+            part: None,
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            result_format: Some(1),
+            payload: serde_json::Map::new(),
+        };
+        let mut log = tempfile::tempfile().unwrap();
+        let parsed = order_up_adapters::verifier::RawControlRecord::parse_unique_json(&worst_bytes)
+            .unwrap()
+            .into_evidence(&mut log, 0, 0, &adapter_req, STAGE_FAILED)
+            .expect("trimmed worst-case ui_fuzz record must pass adapter validation");
+        let uf = parsed.ui_fuzz.expect("ui_fuzz preserved");
+        assert_eq!(uf.seed, 4242);
+        assert!(!uf.violated_properties.is_empty());
     }
 
     #[test]
