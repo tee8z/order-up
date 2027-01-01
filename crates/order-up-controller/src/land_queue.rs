@@ -8665,7 +8665,9 @@ async fn try_queue_land_conflict_recovery(
     // recovery would force-push over commits they did not author.
     if matches!(
         task_kind.as_deref(),
-        Some(BOOTSTRAP_VERIFICATION_TASK) | Some(order_up_core::lessons::PR_REVISE_TASK)
+        Some(BOOTSTRAP_VERIFICATION_TASK)
+            | Some(order_up_core::lessons::PR_REVISE_TASK)
+            | Some(order_up_core::workflow_proposals::WORKFLOW_PROPOSAL_TASK)
     ) {
         return None;
     }
@@ -11375,6 +11377,7 @@ deployment = "None"
                     nightly: Default::default(),
                     pr_advance: Default::default(),
                     scorers: Default::default(),
+                    workflow_proposals: Default::default(),
                 }
             };
 

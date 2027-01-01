@@ -903,6 +903,7 @@ mod tests {
                 nightly: Default::default(),
                 pr_advance: Default::default(),
                 scorers: Default::default(),
+                workflow_proposals: Default::default(),
             },
         );
         registry.targets.insert(
@@ -928,6 +929,7 @@ mod tests {
                 nightly: Default::default(),
                 pr_advance: Default::default(),
                 scorers: Default::default(),
+                workflow_proposals: Default::default(),
             },
         );
 

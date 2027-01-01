@@ -1,0 +1,1026 @@
+//! Isolated offline end-to-end tests for controller-side owner-authorized
+//! workflow draft proposals.
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use order_up_adapters::command::TokioCommandRunner;
+use order_up_core::config::{MergePolicy, TargetProfile, TargetWorkflowProposalsConfig};
+use order_up_core::workflow_proposals::{
+    bip340, expected_branch_for_run, sha256_hex, sign_v2_event_with_secret, verify_v2_event,
+    ExpectedWorkflowDraftV2, NostrWorkflowDraftEvent, ScopeIds, SignedWorkflowDraftPayloadV2,
+    WorkflowProposalFailureKind, WorkflowProposalState, MERGE_MODE, PURPOSE_V2, VERSION_V2,
+};
+use order_up_db::OrderUpWriteDb;
+use order_up_policy::integrity::is_protected_path;
+use order_up_policy::workflow_proposals::WorkflowPolicyViolation;
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use order_up_controller::workflow_proposals::{
+    PublishedWorkflowDraft, PublisherFailure, SignedDraftPublishPermit, SignedDraftPublisher,
+    WorkerProposalSubmission, WorkflowProposalControllerConfig, WorkflowProposalCoordinator,
+    WorkflowProposalCoordinatorError,
+};
+
+const OWNER_SECRET: [u8; 32] = [0x11; 32];
+const AGENT_SECRET: [u8; 32] = [0x22; 32];
+
+const SAFE_WORKFLOW_YAML: &str = r#"name: CI
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Test
+        run: cargo test --locked --workspace
+"#;
+
+const UPDATED_SAFE_WORKFLOW_YAML: &str = r#"name: CI
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Test
+        run: cargo test --locked --workspace
+"#;
+
+struct MockPublisher {
+    outcome: Mutex<Option<Result<PublishedWorkflowDraft, PublisherFailure>>>,
+    seen_permits: Mutex<Vec<(String, String, bool, String)>>,
+}
+
+impl MockPublisher {
+    fn succeeding(head: &str, pr_url: &str) -> Self {
+        Self {
+            outcome: Mutex::new(Some(Ok(PublishedWorkflowDraft {
+                head_commit: head.to_owned(),
+                pr_url: pr_url.to_owned(),
+                draft_only: true,
+                merge_mode: MERGE_MODE.to_owned(),
+            }))),
+            seen_permits: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn failing(failure: PublisherFailure) -> Self {
+        Self {
+            outcome: Mutex::new(Some(Err(failure))),
+            seen_permits: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl SignedDraftPublisher for MockPublisher {
+    async fn publish_signed_draft(
+        &self,
+        permit: SignedDraftPublishPermit,
+    ) -> Result<PublishedWorkflowDraft, PublisherFailure> {
+        self.seen_permits.lock().unwrap().push((
+            permit.branch().to_owned(),
+            permit.candidate_tree().to_owned(),
+            permit.draft_only(),
+            permit.merge_mode().to_owned(),
+        ));
+        self.outcome
+            .lock()
+            .unwrap()
+            .take()
+            .expect("mock publisher outcome configured")
+    }
+}
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_test_repo(initial_files: &[(&str, &str)]) -> (TempDir, String) {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-b", "main"]);
+    git(repo, &["config", "commit.gpgsign", "false"]);
+    for (rel, content) in initial_files {
+        let full = repo.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&full, content).unwrap();
+    }
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-m", "initial"]);
+    let base = git(repo, &["rev-parse", "HEAD"]);
+    (dir, base)
+}
+
+fn stage_candidate(
+    repo: &Path,
+    changes: &[(&str, &str)],
+    executable_paths: &[&str],
+) -> (String, Vec<u8>) {
+    for (rel, content) in changes {
+        let full = repo.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&full, content).unwrap();
+        #[cfg(unix)]
+        if executable_paths.contains(rel) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&full, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    git(repo, &["add", "-A"]);
+    let tree = git(repo, &["write-tree"]);
+    let patch_out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "diff",
+            "--binary",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "HEAD",
+        ])
+        .output()
+        .expect("git diff --cached");
+    assert!(patch_out.status.success());
+    // Reset worktree so verification proves the retained patch rebuilds the tree from base alone.
+    git(repo, &["reset", "--hard", "HEAD"]);
+    git(repo, &["clean", "-fd"]);
+    (tree, patch_out.stdout)
+}
+
+async fn open_test_db() -> (
+    TempDir,
+    OrderUpWriteDb,
+    CancellationToken,
+    tokio::task::JoinHandle<()>,
+) {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("runs.sqlite3");
+    let shutdown = CancellationToken::new();
+    let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None)
+        .await
+        .expect("open test db");
+    let writer_shutdown = shutdown.clone();
+    let handle = tokio::spawn(async move {
+        let _ = writer.run(writer_shutdown).await;
+    });
+    (dir, db, shutdown, handle)
+}
+
+fn target_profile(enabled: bool, allowed_ci_test_paths: Vec<String>) -> TargetProfile {
+    TargetProfile {
+        name: "order-up".into(),
+        project: "OU".into(),
+        repository: "tee8z/order-up".into(),
+        branch: "main".into(),
+        status_context: None,
+        deployment: "local".into(),
+        manifest: None,
+        signoff: false,
+        merge_method: None,
+        merge: MergePolicy::default(),
+        allow_root_agents_md_edits: false,
+        post_review_comment: false,
+        auto_open_pr: false,
+        policy_review: None,
+        required_actions_checks: None,
+        areas: Default::default(),
+        dreams: Default::default(),
+        nightly: Default::default(),
+        pr_advance: Default::default(),
+        scorers: Default::default(),
+        workflow_proposals: TargetWorkflowProposalsConfig {
+            enabled,
+            max_approval_lifetime_secs: 3600,
+            allowed_ci_test_paths,
+        },
+    }
+}
+
+fn owner_pubkey_hex() -> String {
+    hex::encode(bip340::xonly_pubkey_from_secret(&OWNER_SECRET).unwrap())
+}
+
+fn agent_pubkey_hex() -> String {
+    hex::encode(bip340::xonly_pubkey_from_secret(&AGENT_SECRET).unwrap())
+}
+
+fn sample_scope() -> (String, ScopeIds) {
+    let run = "6dc176ae-7aa3-43b0-bcbf-bcd382b55819".to_owned();
+    let scope = ScopeIds {
+        kitchen: "kitchen-1".into(),
+        run: run.clone(),
+        session: "session-1".into(),
+        attempt: "1".into(),
+        project: "order-up".into(),
+    };
+    (run, scope)
+}
+
+fn enabled_config() -> WorkflowProposalControllerConfig {
+    WorkflowProposalControllerConfig {
+        enabled: true,
+        developer: Some("tee8z".into()),
+        enrolled_owner_pubkey: Some(owner_pubkey_hex()),
+    }
+}
+
+fn build_v2_event(
+    signer_sk: &[u8; 32],
+    proposal: &order_up_core::workflow_proposals::WorkflowProposalRecord,
+    created_at: u64,
+    expires: u64,
+    aux: [u8; 32],
+) -> NostrWorkflowDraftEvent {
+    let payload = SignedWorkflowDraftPayloadV2 {
+        version: VERSION_V2,
+        purpose: PURPOSE_V2.into(),
+        developer: proposal.developer.clone(),
+        owner: proposal.owner_pubkey.clone(),
+        agent: proposal.agent_pubkey.clone(),
+        channel_id: proposal.channel_id,
+        thread_root: proposal.thread_root.clone(),
+        scope: proposal.scope.clone(),
+        repository: proposal.repository.clone(),
+        base_ref: proposal.base_ref.clone(),
+        base: proposal.base.clone(),
+        paths: proposal.paths.clone(),
+        candidate_tree: proposal.candidate.candidate_tree.clone(),
+        patch_sha256: proposal.candidate.patch_sha256.clone(),
+        branch: proposal.branch.clone(),
+        expires,
+        draft_only: true,
+        merge_mode: MERGE_MODE.into(),
+    };
+    sign_v2_event_with_secret(signer_sk, &payload, created_at, &aux).unwrap()
+}
+
+#[tokio::test]
+async fn positive_mocked_end_to_end_flow_and_existing_workflow_edit() {
+    let (_db_dir, db, shutdown, handle) = open_test_db().await;
+    let (repo_dir, base) = init_test_repo(&[
+        ("README.md", "hello\n"),
+        (".github/workflows/existing.yml", SAFE_WORKFLOW_YAML),
+    ]);
+    let runner = TokioCommandRunner;
+    let target = target_profile(true, vec!["tests/ci_smoke.rs".into()]);
+    let coordinator = WorkflowProposalCoordinator::new(enabled_config(), db.clone());
+    let (run, scope) = sample_scope();
+    let now = 1_800_000_000;
+
+    // 1. Add new workflow + allowed CI test path + edit existing workflow (`M` 100644 -> 100644).
+    let (candidate_tree, retained_patch) = stage_candidate(
+        repo_dir.path(),
+        &[
+            (".github/workflows/existing.yml", UPDATED_SAFE_WORKFLOW_YAML),
+            (".github/workflows/new-ci.yml", SAFE_WORKFLOW_YAML),
+            ("tests/ci_smoke.rs", "#[test]\nfn ok() {}\n"),
+        ],
+        &[],
+    );
+    let paths = vec![
+        ".github/workflows/existing.yml".to_owned(),
+        ".github/workflows/new-ci.yml".to_owned(),
+        "tests/ci_smoke.rs".to_owned(),
+    ];
+    let submission = WorkerProposalSubmission {
+        target_id: "order-up".into(),
+        agent_pubkey: agent_pubkey_hex(),
+        channel_id: Uuid::from_bytes([0x33; 16]),
+        thread_root: "44".repeat(32),
+        scope: scope.clone(),
+        repository: "tee8z/order-up".into(),
+        base_ref: "main".into(),
+        base: base.clone(),
+        branch: expected_branch_for_run(&run),
+        paths: paths.clone(),
+        candidate_tree: candidate_tree.clone(),
+        retained_patch: retained_patch.clone(),
+        expires_at: now + 1800,
+    };
+
+    let proposal = coordinator
+        .propose_candidate(&target, submission, now)
+        .await
+        .expect("propose candidate");
+    assert_eq!(proposal.state, WorkflowProposalState::Proposed);
+    assert_eq!(proposal.candidate.candidate_tree, candidate_tree);
+    assert_eq!(proposal.candidate.patch_sha256, sha256_hex(&retained_patch));
+
+    let verified = coordinator
+        .verify_proposal(
+            &runner,
+            repo_dir.path(),
+            &target,
+            &proposal.proposal_id,
+            now + 5,
+        )
+        .await
+        .expect("verify proposal");
+    assert_eq!(verified.workflow_paths().len(), 2);
+
+    let approval_event = build_v2_event(&OWNER_SECRET, &proposal, now + 10, now + 1800, [0x09; 32]);
+    let consumed = coordinator
+        .verify_and_consume_owner_approval(
+            &target,
+            &proposal.proposal_id,
+            Some(&approval_event),
+            now + 15,
+        )
+        .await
+        .expect("consume owner approval");
+    assert_eq!(consumed.event_id(), approval_event.id);
+
+    let published_head = "f".repeat(40);
+    let pr_url = "https://github.com/tee8z/order-up/pull/999";
+    let publisher = MockPublisher::succeeding(&published_head, pr_url);
+    let published = coordinator
+        .publish_signed_draft(
+            &publisher,
+            &target,
+            &proposal.proposal_id,
+            verified,
+            consumed,
+            "ci: update workflow".into(),
+            "ci: update workflow".into(),
+            "Draft only".into(),
+            now + 20,
+        )
+        .await
+        .expect("publish signed draft");
+    assert_eq!(published.head_commit, published_head);
+    assert!(published.draft_only);
+    assert_eq!(published.merge_mode, MERGE_MODE);
+
+    // Observer verifies final state, audit trail, and draft-only/manual-merge guard.
+    let observer = coordinator.observer();
+    let (stored, stored_patch) = observer
+        .get_proposal(&proposal.proposal_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state, WorkflowProposalState::Published);
+    assert_eq!(stored.published_pr_url.as_deref(), Some(pr_url));
+    assert_eq!(stored_patch, retained_patch);
+    assert!(observer
+        .is_workflow_proposal_pr_or_run(Some(&run), None)
+        .await
+        .unwrap());
+    assert!(observer
+        .is_workflow_proposal_pr_or_run(None, Some(pr_url))
+        .await
+        .unwrap());
+
+    let audit = observer.list_audit(&proposal.proposal_id).await.unwrap();
+    let kinds: Vec<&str> = audit.iter().map(|e| e.event_kind.as_str()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            "proposal_created",
+            "candidate_verified",
+            "approval_consumed",
+            "draft_published"
+        ]
+    );
+
+    shutdown.cancel();
+    let _ = handle.await;
+}
+
+#[test]
+fn golden_v2_json_fixture_verifies_cryptographically_and_rejects_mutations() {
+    let raw = include_str!("../../../docs/fixtures/workflow-draft-v2.golden.json");
+    let event = NostrWorkflowDraftEvent::from_json_strict(raw)
+        .expect("golden v2 fixture must parse strictly");
+    let scope = ScopeIds {
+        kitchen: "kitchen-1".into(),
+        run: "6dc176ae-7aa3-43b0-bcbf-bcd382b55819".into(),
+        session: "session-1".into(),
+        attempt: "1".into(),
+        project: "order-up".into(),
+    };
+    let paths = vec![
+        ".github/workflows/ci.yml".to_owned(),
+        "tests/ci_smoke.rs".to_owned(),
+    ];
+    let expected = ExpectedWorkflowDraftV2 {
+        developer: "tee8z",
+        owner_pubkey: &owner_pubkey_hex(),
+        agent_pubkey: &agent_pubkey_hex(),
+        channel_id: Uuid::parse_str("33333333-3333-3333-3333-333333333333").unwrap(),
+        thread_root: &"44".repeat(32),
+        scope: &scope,
+        repository: "tee8z/order-up",
+        base_ref: "main",
+        base: &"a".repeat(40),
+        branch: "order-up/pa-6dc176ae-6dc176ae",
+        paths: &paths,
+        candidate_tree: &"b".repeat(40),
+        patch_sha256: &"c".repeat(64),
+        proposal_created_at: 1_800_000_000,
+        max_expires: Some(1_800_001_800),
+        now: 1_800_000_020,
+    };
+    let verified = verify_v2_event(&event, &expected).expect("golden v2 fixture must verify");
+    assert_eq!(verified.event_id(), event.id);
+
+    // Duplicate key rejected by strict parser.
+    let dup = raw.replacen("\"kind\": 24212,", "\"kind\": 24212, \"kind\": 24212,", 1);
+    assert!(NostrWorkflowDraftEvent::from_json_strict(&dup).is_err());
+}
+
+#[tokio::test]
+async fn rejects_stale_expired_pre_proposal_absent_worker_signed_and_replayed_approval() {
+    let (_db_dir, db, shutdown, handle) = open_test_db().await;
+    let (repo_dir, base) = init_test_repo(&[("README.md", "hi\n")]);
+    let target = target_profile(true, vec![]);
+    let coordinator = WorkflowProposalCoordinator::new(enabled_config(), db.clone());
+    let (run, scope) = sample_scope();
+    let now = 1_800_000_000;
+
+    let (candidate_tree, retained_patch) = stage_candidate(
+        repo_dir.path(),
+        &[(".github/workflows/ci.yml", SAFE_WORKFLOW_YAML)],
+        &[],
+    );
+    let proposal = coordinator
+        .propose_candidate(
+            &target,
+            WorkerProposalSubmission {
+                target_id: "order-up".into(),
+                agent_pubkey: agent_pubkey_hex(),
+                channel_id: Uuid::from_bytes([0x33; 16]),
+                thread_root: "44".repeat(32),
+                scope,
+                repository: "tee8z/order-up".into(),
+                base_ref: "main".into(),
+                base,
+                branch: expected_branch_for_run(&run),
+                paths: vec![".github/workflows/ci.yml".into()],
+                candidate_tree,
+                retained_patch,
+                expires_at: now + 1800,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    // Absent approval
+    let err = coordinator
+        .verify_and_consume_owner_approval(&target, &proposal.proposal_id, None, now + 10)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.failure_kind(),
+        Some(WorkflowProposalFailureKind::Permission)
+    );
+
+    // Pre-proposal approval
+    let early = build_v2_event(&OWNER_SECRET, &proposal, now - 1, now + 1800, [0x10; 32]);
+    let err = coordinator
+        .verify_and_consume_owner_approval(&target, &proposal.proposal_id, Some(&early), now + 10)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.failure_kind(),
+        Some(WorkflowProposalFailureKind::Permission)
+    );
+
+    // Stale (future-skewed > 60s)
+    let stale = build_v2_event(&OWNER_SECRET, &proposal, now + 100, now + 1800, [0x11; 32]);
+    let err = coordinator
+        .verify_and_consume_owner_approval(&target, &proposal.proposal_id, Some(&stale), now + 10)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.failure_kind(),
+        Some(WorkflowProposalFailureKind::Permission)
+    );
+
+    // Expired
+    let expired = build_v2_event(&OWNER_SECRET, &proposal, now + 5, now + 10, [0x12; 32]);
+    let err = coordinator
+        .verify_and_consume_owner_approval(&target, &proposal.proposal_id, Some(&expired), now + 10)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.failure_kind(),
+        Some(WorkflowProposalFailureKind::Permission)
+    );
+
+    // Worker self-approval
+    let worker_ev = build_v2_event(&AGENT_SECRET, &proposal, now + 5, now + 1800, [0x13; 32]);
+    let err = coordinator
+        .verify_and_consume_owner_approval(
+            &target,
+            &proposal.proposal_id,
+            Some(&worker_ev),
+            now + 10,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.failure_kind(),
+        Some(WorkflowProposalFailureKind::Permission)
+    );
+
+    // First valid approval consumes durably; second attempt is rejected as replay.
+    let valid = build_v2_event(&OWNER_SECRET, &proposal, now + 5, now + 1800, [0x14; 32]);
+    let _consumed = coordinator
+        .verify_and_consume_owner_approval(&target, &proposal.proposal_id, Some(&valid), now + 10)
+        .await
+        .expect("first consumption succeeds");
+    let replay_err = coordinator
+        .verify_and_consume_owner_approval(&target, &proposal.proposal_id, Some(&valid), now + 12)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        replay_err.failure_kind(),
+        Some(WorkflowProposalFailureKind::Permission)
+    );
+    assert!(replay_err.to_string().contains("already consumed"));
+
+    shutdown.cancel();
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn rejects_changed_content_base_destination_mixed_paths_and_privileged_workflows() {
+    let (_db_dir, db, shutdown, handle) = open_test_db().await;
+    let (repo_dir, base) = init_test_repo(&[("README.md", "hi\n")]);
+    let runner = TokioCommandRunner;
+    let target = target_profile(true, vec![]);
+    let coordinator = WorkflowProposalCoordinator::new(enabled_config(), db.clone());
+    let (run, scope) = sample_scope();
+    let now = 1_800_000_000;
+
+    // Mixed paths: workflow + unauthorized src/lib.rs
+    let (mixed_tree, mixed_patch) = stage_candidate(
+        repo_dir.path(),
+        &[
+            (".github/workflows/ci.yml", SAFE_WORKFLOW_YAML),
+            ("src/lib.rs", "pub fn nope() {}\n"),
+        ],
+        &[],
+    );
+    let mixed_prop = coordinator
+        .propose_candidate(
+            &target,
+            WorkerProposalSubmission {
+                target_id: "order-up".into(),
+                agent_pubkey: agent_pubkey_hex(),
+                channel_id: Uuid::from_bytes([0x33; 16]),
+                thread_root: "44".repeat(32),
+                scope: scope.clone(),
+                repository: "tee8z/order-up".into(),
+                base_ref: "main".into(),
+                base: base.clone(),
+                branch: expected_branch_for_run(&run),
+                paths: vec![".github/workflows/ci.yml".into()],
+                candidate_tree: mixed_tree,
+                retained_patch: mixed_patch,
+                expires_at: now + 1800,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let err = coordinator
+        .verify_proposal(
+            &runner,
+            repo_dir.path(),
+            &target,
+            &mixed_prop.proposal_id,
+            now + 5,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.failure_kind(),
+        Some(WorkflowProposalFailureKind::Policy)
+    );
+
+    // Executable workflow (100755) rejected
+    let (exec_tree, exec_patch) = stage_candidate(
+        repo_dir.path(),
+        &[(".github/workflows/exec.yml", SAFE_WORKFLOW_YAML)],
+        &[".github/workflows/exec.yml"],
+    );
+    let exec_prop = coordinator
+        .propose_candidate(
+            &target,
+            WorkerProposalSubmission {
+                target_id: "order-up".into(),
+                agent_pubkey: agent_pubkey_hex(),
+                channel_id: Uuid::from_bytes([0x33; 16]),
+                thread_root: "44".repeat(32),
+                scope: scope.clone(),
+                repository: "tee8z/order-up".into(),
+                base_ref: "main".into(),
+                base: base.clone(),
+                branch: expected_branch_for_run(&run),
+                paths: vec![".github/workflows/exec.yml".into()],
+                candidate_tree: exec_tree,
+                retained_patch: exec_patch,
+                expires_at: now + 1800,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let err = coordinator
+        .verify_proposal(
+            &runner,
+            repo_dir.path(),
+            &target,
+            &exec_prop.proposal_id,
+            now + 5,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.failure_kind(),
+        Some(WorkflowProposalFailureKind::Policy)
+    );
+
+    // Privileged workflow (pull_request_target + id-token: write + self-hosted + unpinned)
+    let bad_wf = r#"name: Bad
+on:
+  pull_request_target:
+permissions:
+  contents: write
+  id-token: write
+jobs:
+  pwn:
+    runs-on: self-hosted
+    environment: prod
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo ${{ secrets.TOKEN }}
+"#;
+    let (bad_tree, bad_patch) = stage_candidate(
+        repo_dir.path(),
+        &[(".github/workflows/bad.yml", bad_wf)],
+        &[],
+    );
+    let bad_prop = coordinator
+        .propose_candidate(
+            &target,
+            WorkerProposalSubmission {
+                target_id: "order-up".into(),
+                agent_pubkey: agent_pubkey_hex(),
+                channel_id: Uuid::from_bytes([0x33; 16]),
+                thread_root: "44".repeat(32),
+                scope: scope.clone(),
+                repository: "tee8z/order-up".into(),
+                base_ref: "main".into(),
+                base: base.clone(),
+                branch: expected_branch_for_run(&run),
+                paths: vec![".github/workflows/bad.yml".into()],
+                candidate_tree: bad_tree,
+                retained_patch: bad_patch.clone(),
+                expires_at: now + 1800,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let err = coordinator
+        .verify_proposal(
+            &runner,
+            repo_dir.path(),
+            &target,
+            &bad_prop.proposal_id,
+            now + 5,
+        )
+        .await
+        .unwrap_err();
+    match err {
+        WorkflowProposalCoordinatorError::Policy { violations, .. } => {
+            assert!(violations
+                .iter()
+                .any(|v| matches!(v, WorkflowPolicyViolation::UnsafeTrigger { .. })));
+            assert!(violations
+                .iter()
+                .any(|v| matches!(v, WorkflowPolicyViolation::CloudIdentity { .. })));
+            assert!(violations
+                .iter()
+                .any(|v| matches!(v, WorkflowPolicyViolation::UnsafeRunner { .. })));
+            assert!(violations
+                .iter()
+                .any(|v| matches!(v, WorkflowPolicyViolation::DeploymentEnvironment { .. })));
+            assert!(violations.iter().any(|v| matches!(
+                v,
+                WorkflowPolicyViolation::UnpinnedOrPrivilegedAction { .. }
+            )));
+        }
+        other => panic!("expected Policy error, got {other:?}"),
+    }
+    // Candidate remains recoverable after policy failure.
+    let (stored, stored_patch) = coordinator
+        .observer()
+        .get_proposal(&bad_prop.proposal_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.last_failure_kind,
+        Some(WorkflowProposalFailureKind::Policy)
+    );
+    assert_eq!(stored_patch, bad_patch);
+
+    // Changed base / destination / content drift rejected at approval gate.
+    let mut drifted = bad_prop.clone();
+    drifted.base = "9".repeat(40);
+    let base_drift_ev = build_v2_event(&OWNER_SECRET, &drifted, now + 10, now + 1800, [0x21; 32]);
+    assert_eq!(
+        coordinator
+            .verify_and_consume_owner_approval(
+                &target,
+                &bad_prop.proposal_id,
+                Some(&base_drift_ev),
+                now + 12,
+            )
+            .await
+            .unwrap_err()
+            .failure_kind(),
+        Some(WorkflowProposalFailureKind::Permission)
+    );
+
+    let mut repo_drift = bad_prop.clone();
+    repo_drift.repository = "evil/other".into();
+    let dest_drift_ev =
+        build_v2_event(&OWNER_SECRET, &repo_drift, now + 10, now + 1800, [0x22; 32]);
+    assert_eq!(
+        coordinator
+            .verify_and_consume_owner_approval(
+                &target,
+                &bad_prop.proposal_id,
+                Some(&dest_drift_ev),
+                now + 12,
+            )
+            .await
+            .unwrap_err()
+            .failure_kind(),
+        Some(WorkflowProposalFailureKind::Permission)
+    );
+
+    let mut content_drift = bad_prop.clone();
+    content_drift.candidate.patch_sha256 = "e".repeat(64);
+    let content_drift_ev = build_v2_event(
+        &OWNER_SECRET,
+        &content_drift,
+        now + 10,
+        now + 1800,
+        [0x23; 32],
+    );
+    assert_eq!(
+        coordinator
+            .verify_and_consume_owner_approval(
+                &target,
+                &bad_prop.proposal_id,
+                Some(&content_drift_ev),
+                now + 12,
+            )
+            .await
+            .unwrap_err()
+            .failure_kind(),
+        Some(WorkflowProposalFailureKind::Permission)
+    );
+
+    shutdown.cancel();
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn enforces_default_off_ordinary_restrictions_and_typed_publisher_failure_recoverability() {
+    // Ordinary protected-path restriction remains intact.
+    assert!(is_protected_path(".github/workflows/ci.yml"));
+    assert!(is_protected_path(".github/CODEOWNERS"));
+
+    let (_db_dir, db, shutdown, handle) = open_test_db().await;
+    let (repo_dir, base) = init_test_repo(&[("README.md", "hi\n")]);
+    let runner = TokioCommandRunner;
+    let (run, scope) = sample_scope();
+    let now = 1_800_000_000;
+    let (tree, patch) = stage_candidate(
+        repo_dir.path(),
+        &[(".github/workflows/ci.yml", SAFE_WORKFLOW_YAML)],
+        &[],
+    );
+
+    // Default-off controller refuses.
+    let disabled_coord =
+        WorkflowProposalCoordinator::new(WorkflowProposalControllerConfig::default(), db.clone());
+    let enabled_target = target_profile(true, vec![]);
+    let err = disabled_coord
+        .propose_candidate(
+            &enabled_target,
+            WorkerProposalSubmission {
+                target_id: "order-up".into(),
+                agent_pubkey: agent_pubkey_hex(),
+                channel_id: Uuid::from_bytes([0x33; 16]),
+                thread_root: "44".repeat(32),
+                scope: scope.clone(),
+                repository: "tee8z/order-up".into(),
+                base_ref: "main".into(),
+                base: base.clone(),
+                branch: expected_branch_for_run(&run),
+                paths: vec![".github/workflows/ci.yml".into()],
+                candidate_tree: tree.clone(),
+                retained_patch: patch.clone(),
+                expires_at: now + 1800,
+            },
+            now,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.failure_kind(),
+        Some(WorkflowProposalFailureKind::Permission)
+    );
+
+    // Default-off target refuses even when controller is enabled.
+    let coord = WorkflowProposalCoordinator::new(enabled_config(), db.clone());
+    let disabled_target = target_profile(false, vec![]);
+    let err = coord
+        .propose_candidate(
+            &disabled_target,
+            WorkerProposalSubmission {
+                target_id: "order-up".into(),
+                agent_pubkey: agent_pubkey_hex(),
+                channel_id: Uuid::from_bytes([0x33; 16]),
+                thread_root: "44".repeat(32),
+                scope: scope.clone(),
+                repository: "tee8z/order-up".into(),
+                base_ref: "main".into(),
+                base: base.clone(),
+                branch: expected_branch_for_run(&run),
+                paths: vec![".github/workflows/ci.yml".into()],
+                candidate_tree: tree.clone(),
+                retained_patch: patch.clone(),
+                expires_at: now + 1800,
+            },
+            now,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.failure_kind(),
+        Some(WorkflowProposalFailureKind::Permission)
+    );
+
+    // Typed Sign, Push, and PullRequest (with pushed_head) failures retain candidate recoverability.
+    let pushed_sha = "d".repeat(40);
+    for (idx, failure, expected_kind, expected_head) in [
+        (
+            1u8,
+            PublisherFailure::Sign {
+                detail: "ssh signing key unavailable".into(),
+            },
+            WorkflowProposalFailureKind::Sign,
+            None,
+        ),
+        (
+            2u8,
+            PublisherFailure::Push {
+                detail: "remote branch already exists".into(),
+            },
+            WorkflowProposalFailureKind::Push,
+            None,
+        ),
+        (
+            3u8,
+            PublisherFailure::PullRequest {
+                detail: "GitHub draft PR API returned 502".into(),
+                pushed_head: Some(pushed_sha.clone()),
+            },
+            WorkflowProposalFailureKind::PullRequest,
+            Some(pushed_sha.as_str()),
+        ),
+    ] {
+        let prop = coord
+            .propose_candidate(
+                &enabled_target,
+                WorkerProposalSubmission {
+                    target_id: "order-up".into(),
+                    agent_pubkey: agent_pubkey_hex(),
+                    channel_id: Uuid::from_bytes([0x33; 16]),
+                    thread_root: "44".repeat(32),
+                    scope: scope.clone(),
+                    repository: "tee8z/order-up".into(),
+                    base_ref: "main".into(),
+                    base: base.clone(),
+                    branch: expected_branch_for_run(&run),
+                    paths: vec![".github/workflows/ci.yml".into()],
+                    candidate_tree: tree.clone(),
+                    retained_patch: patch.clone(),
+                    expires_at: now + 1800,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        let verified = coord
+            .verify_proposal(
+                &runner,
+                repo_dir.path(),
+                &enabled_target,
+                &prop.proposal_id,
+                now + 2,
+            )
+            .await
+            .unwrap();
+        let ev = build_v2_event(
+            &OWNER_SECRET,
+            &prop,
+            now + 5 + u64::from(idx),
+            now + 1800,
+            [0x40 + idx; 32],
+        );
+        let consumed = coord
+            .verify_and_consume_owner_approval(
+                &enabled_target,
+                &prop.proposal_id,
+                Some(&ev),
+                now + 6 + u64::from(idx),
+            )
+            .await
+            .unwrap();
+        let publisher = MockPublisher::failing(failure);
+        let pub_err = coord
+            .publish_signed_draft(
+                &publisher,
+                &enabled_target,
+                &prop.proposal_id,
+                verified,
+                consumed,
+                "ci: test".into(),
+                "ci: test".into(),
+                "body".into(),
+                now + 7,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(pub_err.failure_kind(), Some(expected_kind));
+
+        let (stored, retained) = coord
+            .observer()
+            .get_proposal(&prop.proposal_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, WorkflowProposalState::Failed);
+        assert_eq!(stored.last_failure_kind, Some(expected_kind));
+        assert_eq!(stored.published_head.as_deref(), expected_head);
+        assert_eq!(stored.candidate.candidate_tree, tree);
+        assert_eq!(retained, patch);
+    }
+
+    shutdown.cancel();
+    let _ = handle.await;
+}

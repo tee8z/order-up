@@ -2117,6 +2117,48 @@ impl OrderUpReadDb {
         snap.rollback().await;
         res
     }
+
+    /// Reads one workflow proposal and its retained patch bytes (observer role).
+    pub async fn get_workflow_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> Result<
+        Option<(
+            order_up_core::workflow_proposals::WorkflowProposalRecord,
+            Vec<u8>,
+        )>,
+    > {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::workflow_proposals::get_workflow_proposal(snap.conn(), proposal_id).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Lists chronological audit entries for one workflow proposal (observer role).
+    pub async fn list_workflow_proposal_audit(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Vec<order_up_core::workflow_proposals::WorkflowProposalAuditEntry>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::workflow_proposals::list_workflow_proposal_audit(snap.conn(), proposal_id).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Returns true if a run ID or PR URL belongs to a workflow proposal.
+    pub async fn is_workflow_proposal_pr_or_run(
+        &self,
+        run_id: Option<&str>,
+        pr_url: Option<&str>,
+    ) -> Result<bool> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::workflow_proposals::is_workflow_proposal_pr_or_run(snap.conn(), run_id, pr_url)
+                .await;
+        snap.rollback().await;
+        res
+    }
 }
 
 struct SnapshotGuard<'a> {

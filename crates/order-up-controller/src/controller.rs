@@ -8933,6 +8933,19 @@ impl Controller {
         if info.is_draft {
             bail!("PR #{pr_number} is a draft; mark it ready for review before queueing");
         }
+        let canonical_pr_url =
+            format!("https://github.com/{}/pull/{pr_number}", profile.repository);
+        if self
+            .deps
+            .db
+            .read_handle()
+            .is_workflow_proposal_pr_or_run(None, Some(&canonical_pr_url))
+            .await?
+        {
+            bail!(
+                "PR #{pr_number} is an owner-authorized workflow proposal (merge_mode=human_manual) and cannot enter the automated land queue"
+            );
+        }
         let explicit_after = match request.after_pr.as_ref() {
             None | Some(Value::Null) => None,
             Some(v) => Some(

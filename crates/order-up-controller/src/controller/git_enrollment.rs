@@ -22,6 +22,7 @@ use order_up_core::{
     land_queue::LandQueueEntry,
     lessons::{run_task_kind, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, PR_REVIEW_TASK},
     model::RunRow,
+    workflow_proposals::WORKFLOW_PROPOSAL_TASK,
 };
 use order_up_db::{EnqueueLandOutcome, EnqueueLandRequest, OrderUpWriteDb};
 use serde::{Deserialize, Serialize};
@@ -230,13 +231,21 @@ fn pr_for_repository(url: &str, repository: &str) -> Result<PrRef> {
 fn is_approval_paseo_excluded_task(run: &RunRow) -> bool {
     matches!(
         run_task_kind(run.task_spec.as_deref()).as_deref(),
-        Some(BOOTSTRAP_VERIFICATION_TASK | FRICTION_UPKEEP_TASK | PR_REVIEW_TASK)
+        Some(
+            BOOTSTRAP_VERIFICATION_TASK
+                | FRICTION_UPKEEP_TASK
+                | PR_REVIEW_TASK
+                | WORKFLOW_PROPOSAL_TASK
+        )
     )
 }
 
 fn eligible(run: &RunRow, profile: &TargetProfile) -> bool {
     !run.is_cancelled()
-        && run_task_kind(run.task_spec.as_deref()).as_deref() != Some(BOOTSTRAP_VERIFICATION_TASK)
+        && !matches!(
+            run_task_kind(run.task_spec.as_deref()).as_deref(),
+            Some(BOOTSTRAP_VERIFICATION_TASK | WORKFLOW_PROPOSAL_TASK)
+        )
         && if profile.uses_git_queue() {
             run.stage == "ready"
         } else {

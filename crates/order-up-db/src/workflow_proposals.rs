@@ -1,0 +1,522 @@
+//! Pure SQLite persistence for owner-authorized workflow draft proposals,
+//! durable single-use approval event consumption, and append-only audit logs
+//! (`0048_compatible_workflow_proposals`).
+
+use order_up_core::workflow_proposals::{
+    ScopeIds, WorkflowCandidateRef, WorkflowProposalActorRole, WorkflowProposalAuditEntry,
+    WorkflowProposalFailureKind, WorkflowProposalRecord, WorkflowProposalState,
+};
+use order_up_core::{OrderUpError, Result};
+use sqlx::{Row, SqliteConnection};
+use uuid::Uuid;
+
+/// Input to durably record a new workflow proposal with its retained private
+/// candidate reference and patch bytes.
+#[derive(Debug, Clone)]
+pub struct CreateWorkflowProposalRequest {
+    pub proposal_id: String,
+    pub target_id: String,
+    pub developer: String,
+    pub owner_pubkey: String,
+    pub agent_pubkey: String,
+    pub channel_id: Uuid,
+    pub thread_root: String,
+    pub scope: ScopeIds,
+    pub repository: String,
+    pub base_ref: String,
+    pub base: String,
+    pub branch: String,
+    pub paths: Vec<String>,
+    pub candidate: WorkflowCandidateRef,
+    pub retained_patch: Vec<u8>,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
+/// Outcome of attempting to durably consume a verified approval event ID once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsumeApprovalEventOutcome {
+    Consumed,
+    AlreadyConsumed,
+    ProposalNotFound,
+}
+
+/// Persists a new workflow proposal and appends its initial audit entry inside
+/// the caller's sole-writer transaction.
+pub async fn create_workflow_proposal(
+    conn: &mut SqliteConnection,
+    req: &CreateWorkflowProposalRequest,
+) -> Result<()> {
+    let paths_json = serde_json::to_string(&req.paths)
+        .map_err(|e| OrderUpError::InvalidData(format!("encode workflow proposal paths: {e}")))?;
+    sqlx::query(
+        "INSERT INTO workflow_proposals (
+            proposal_id, target_id, developer, owner_pubkey, agent_pubkey,
+            channel_id, thread_root, kitchen, run_id, session, attempt, project,
+            repository, base_ref, base, branch, paths_json,
+            candidate_ref, candidate_tree, patch_sha256, retained_patch,
+            state, created_at, expires_at
+         ) VALUES (
+            ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?
+         )",
+    )
+    .bind(&req.proposal_id)
+    .bind(&req.target_id)
+    .bind(&req.developer)
+    .bind(&req.owner_pubkey)
+    .bind(&req.agent_pubkey)
+    .bind(req.channel_id.to_string())
+    .bind(&req.thread_root)
+    .bind(&req.scope.kitchen)
+    .bind(&req.scope.run)
+    .bind(&req.scope.session)
+    .bind(&req.scope.attempt)
+    .bind(&req.scope.project)
+    .bind(&req.repository)
+    .bind(&req.base_ref)
+    .bind(&req.base)
+    .bind(&req.branch)
+    .bind(&paths_json)
+    .bind(&req.candidate.candidate_ref)
+    .bind(&req.candidate.candidate_tree)
+    .bind(&req.candidate.patch_sha256)
+    .bind(&req.retained_patch)
+    .bind(WorkflowProposalState::Proposed.as_str())
+    .bind(req.created_at as i64)
+    .bind(req.expires_at as i64)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+
+    append_audit_entry(
+        conn,
+        &req.proposal_id,
+        "proposal_created",
+        WorkflowProposalActorRole::Controller,
+        None,
+        &format!(
+            "Created isolated workflow proposal on `{}` branch `{}` ({} path(s), tree `{}`)",
+            req.repository,
+            req.branch,
+            req.paths.len(),
+            &req.candidate.candidate_tree[..req.candidate.candidate_tree.len().min(12)]
+        ),
+        req.created_at,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Marks a proposal as independently verified and appends an audit entry.
+pub async fn mark_workflow_proposal_verified(
+    conn: &mut SqliteConnection,
+    proposal_id: &str,
+    verified_at: u64,
+    summary: &str,
+) -> Result<bool> {
+    let updated = sqlx::query(
+        "UPDATE workflow_proposals
+         SET state = ?, verified_at = ?, last_failure_kind = NULL, last_failure_summary = NULL
+         WHERE proposal_id = ? AND state IN ('proposed', 'failed')",
+    )
+    .bind(WorkflowProposalState::Verified.as_str())
+    .bind(verified_at as i64)
+    .bind(proposal_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?
+    .rows_affected();
+
+    if updated == 0 {
+        return Ok(false);
+    }
+
+    append_audit_entry(
+        conn,
+        proposal_id,
+        "candidate_verified",
+        WorkflowProposalActorRole::Verifier,
+        None,
+        summary,
+        verified_at,
+    )
+    .await?;
+    Ok(true)
+}
+
+/// Atomically consumes a unique owner-signed event ID once and transitions the
+/// proposal to `approved`. Refuses replay via `PRIMARY KEY (event_id)`.
+pub async fn consume_workflow_approval_event(
+    conn: &mut SqliteConnection,
+    proposal_id: &str,
+    event_id: &str,
+    owner_pubkey: &str,
+    expires_at: u64,
+    consumed_at: u64,
+) -> Result<ConsumeApprovalEventOutcome> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_proposals WHERE proposal_id = ?)")
+            .bind(proposal_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    if !exists {
+        return Ok(ConsumeApprovalEventOutcome::ProposalNotFound);
+    }
+
+    let inserted = sqlx::query(
+        "INSERT OR IGNORE INTO workflow_proposal_consumed_events (
+            event_id, proposal_id, owner_pubkey, expires_at, consumed_at
+         ) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(event_id)
+    .bind(proposal_id)
+    .bind(owner_pubkey)
+    .bind(expires_at as i64)
+    .bind(consumed_at as i64)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?
+    .rows_affected();
+
+    if inserted == 0 {
+        append_audit_entry(
+            conn,
+            proposal_id,
+            "approval_replayed",
+            WorkflowProposalActorRole::Owner,
+            Some(WorkflowProposalFailureKind::Permission),
+            &format!(
+                "Rejected replayed owner approval event `{}`",
+                &event_id[..event_id.len().min(16)]
+            ),
+            consumed_at,
+        )
+        .await?;
+        return Ok(ConsumeApprovalEventOutcome::AlreadyConsumed);
+    }
+
+    sqlx::query(
+        "UPDATE workflow_proposals
+         SET state = ?, approved_event_id = ?, approved_at = ?
+         WHERE proposal_id = ?",
+    )
+    .bind(WorkflowProposalState::Approved.as_str())
+    .bind(event_id)
+    .bind(consumed_at as i64)
+    .bind(proposal_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+
+    append_audit_entry(
+        conn,
+        proposal_id,
+        "approval_consumed",
+        WorkflowProposalActorRole::Owner,
+        None,
+        &format!(
+            "Durably consumed single-use owner approval event `{}`",
+            &event_id[..event_id.len().min(16)]
+        ),
+        consumed_at,
+    )
+    .await?;
+
+    Ok(ConsumeApprovalEventOutcome::Consumed)
+}
+
+/// Records successful signed draft publication while preserving the candidate ref.
+pub async fn mark_workflow_proposal_published(
+    conn: &mut SqliteConnection,
+    proposal_id: &str,
+    published_head: &str,
+    published_pr_url: &str,
+    published_at: u64,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE workflow_proposals
+         SET state = ?, published_head = ?, published_pr_url = ?,
+             last_failure_kind = NULL, last_failure_summary = NULL
+         WHERE proposal_id = ?",
+    )
+    .bind(WorkflowProposalState::Published.as_str())
+    .bind(published_head)
+    .bind(published_pr_url)
+    .bind(proposal_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+
+    append_audit_entry(
+        conn,
+        proposal_id,
+        "draft_published",
+        WorkflowProposalActorRole::Publisher,
+        None,
+        &format!(
+            "Published signed draft PR {published_pr_url} at `{}` (draft_only=true, merge_mode=human_manual)",
+            &published_head[..published_head.len().min(12)]
+        ),
+        published_at,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Records a typed failure (`policy`, `permission`, `sign`, `push`, `pull_request`)
+/// while retaining `candidate_ref`, `candidate_tree`, `patch_sha256`, `retained_patch`,
+/// and any already-pushed `published_head` for recoverability.
+pub async fn record_workflow_proposal_failure(
+    conn: &mut SqliteConnection,
+    proposal_id: &str,
+    actor_role: WorkflowProposalActorRole,
+    failure_kind: WorkflowProposalFailureKind,
+    summary: &str,
+    partial_published_head: Option<&str>,
+    failed_at: u64,
+) -> Result<()> {
+    let clipped = clip_summary(summary);
+    sqlx::query(
+        "UPDATE workflow_proposals
+         SET state = ?,
+             published_head = COALESCE(?, published_head),
+             last_failure_kind = ?,
+             last_failure_summary = ?
+         WHERE proposal_id = ?",
+    )
+    .bind(WorkflowProposalState::Failed.as_str())
+    .bind(partial_published_head)
+    .bind(failure_kind.as_str())
+    .bind(&clipped)
+    .bind(proposal_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+
+    append_audit_entry(
+        conn,
+        proposal_id,
+        "proposal_failed",
+        actor_role,
+        Some(failure_kind),
+        &clipped,
+        failed_at,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Appends one entry to `workflow_proposal_audit`.
+pub async fn append_audit_entry(
+    conn: &mut SqliteConnection,
+    proposal_id: &str,
+    event_kind: &str,
+    actor_role: WorkflowProposalActorRole,
+    failure_kind: Option<WorkflowProposalFailureKind>,
+    summary: &str,
+    created_at: u64,
+) -> Result<()> {
+    let clipped = clip_summary(summary);
+    sqlx::query(
+        "INSERT INTO workflow_proposal_audit (
+            proposal_id, event_kind, actor_role, failure_kind, summary, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(proposal_id)
+    .bind(event_kind)
+    .bind(actor_role.as_str())
+    .bind(failure_kind.map(WorkflowProposalFailureKind::as_str))
+    .bind(&clipped)
+    .bind(created_at as i64)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    Ok(())
+}
+
+/// Reads a workflow proposal record and its exact retained patch bytes.
+pub async fn get_workflow_proposal(
+    conn: &mut SqliteConnection,
+    proposal_id: &str,
+) -> Result<Option<(WorkflowProposalRecord, Vec<u8>)>> {
+    let row = sqlx::query(
+        "SELECT
+            proposal_id, target_id, developer, owner_pubkey, agent_pubkey,
+            channel_id, thread_root, kitchen, run_id, session, attempt, project,
+            repository, base_ref, base, branch, paths_json,
+            candidate_ref, candidate_tree, patch_sha256, retained_patch,
+            state, created_at, expires_at, verified_at, approved_event_id, approved_at,
+            published_head, published_pr_url, last_failure_kind, last_failure_summary
+         FROM workflow_proposals
+         WHERE proposal_id = ?",
+    )
+    .bind(proposal_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let channel_raw: String = row.get("channel_id");
+    let channel_id = Uuid::parse_str(&channel_raw)
+        .map_err(|e| OrderUpError::InvalidData(format!("invalid proposal channel_id: {e}")))?;
+    let paths_json: String = row.get("paths_json");
+    let paths: Vec<String> = serde_json::from_str(&paths_json)
+        .map_err(|e| OrderUpError::InvalidData(format!("invalid proposal paths_json: {e}")))?;
+    let state_raw: String = row.get("state");
+    let state = WorkflowProposalState::from_column(&state_raw).ok_or_else(|| {
+        OrderUpError::InvalidData(format!("invalid proposal state `{state_raw}`"))
+    })?;
+    let failure_kind_raw: Option<String> = row.get("last_failure_kind");
+    let last_failure_kind = match failure_kind_raw {
+        Some(raw) => Some(
+            WorkflowProposalFailureKind::from_column(&raw).ok_or_else(|| {
+                OrderUpError::InvalidData(format!("invalid failure kind `{raw}`"))
+            })?,
+        ),
+        None => None,
+    };
+    let retained_patch: Vec<u8> = row.get("retained_patch");
+
+    let record = WorkflowProposalRecord {
+        proposal_id: row.get("proposal_id"),
+        target_id: row.get("target_id"),
+        developer: row.get("developer"),
+        owner_pubkey: row.get("owner_pubkey"),
+        agent_pubkey: row.get("agent_pubkey"),
+        channel_id,
+        thread_root: row.get("thread_root"),
+        scope: ScopeIds {
+            kitchen: row.get("kitchen"),
+            run: row.get("run_id"),
+            session: row.get("session"),
+            attempt: row.get("attempt"),
+            project: row.get("project"),
+        },
+        repository: row.get("repository"),
+        base_ref: row.get("base_ref"),
+        base: row.get("base"),
+        branch: row.get("branch"),
+        paths,
+        candidate: WorkflowCandidateRef {
+            candidate_ref: row.get("candidate_ref"),
+            candidate_tree: row.get("candidate_tree"),
+            patch_sha256: row.get("patch_sha256"),
+        },
+        state,
+        created_at: row.get::<i64, _>("created_at").max(0) as u64,
+        expires_at: row.get::<i64, _>("expires_at").max(0) as u64,
+        verified_at: row
+            .get::<Option<i64>, _>("verified_at")
+            .map(|v| v.max(0) as u64),
+        approved_event_id: row.get("approved_event_id"),
+        approved_at: row
+            .get::<Option<i64>, _>("approved_at")
+            .map(|v| v.max(0) as u64),
+        published_head: row.get("published_head"),
+        published_pr_url: row.get("published_pr_url"),
+        last_failure_kind,
+        last_failure_summary: row.get("last_failure_summary"),
+    };
+    Ok(Some((record, retained_patch)))
+}
+
+/// Lists all audit entries for one workflow proposal in chronological order.
+pub async fn list_workflow_proposal_audit(
+    conn: &mut SqliteConnection,
+    proposal_id: &str,
+) -> Result<Vec<WorkflowProposalAuditEntry>> {
+    let rows = sqlx::query(
+        "SELECT id, proposal_id, event_kind, actor_role, failure_kind, summary, created_at
+         FROM workflow_proposal_audit
+         WHERE proposal_id = ?
+         ORDER BY id ASC",
+    )
+    .bind(proposal_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+
+    let mut entries = Vec::with_capacity(rows.len());
+    for row in rows {
+        let role_raw: String = row.get("actor_role");
+        let actor_role = WorkflowProposalActorRole::from_column(&role_raw).ok_or_else(|| {
+            OrderUpError::InvalidData(format!("invalid audit actor_role `{role_raw}`"))
+        })?;
+        let fk_raw: Option<String> = row.get("failure_kind");
+        let failure_kind =
+            match fk_raw {
+                Some(raw) => Some(WorkflowProposalFailureKind::from_column(&raw).ok_or_else(
+                    || OrderUpError::InvalidData(format!("invalid audit failure_kind `{raw}`")),
+                )?),
+                None => None,
+            };
+        entries.push(WorkflowProposalAuditEntry {
+            id: row.get("id"),
+            proposal_id: row.get("proposal_id"),
+            event_kind: row.get("event_kind"),
+            actor_role,
+            failure_kind,
+            summary: row.get("summary"),
+            created_at: row.get::<i64, _>("created_at").max(0) as u64,
+        });
+    }
+    Ok(entries)
+}
+
+/// Returns true if a run ID or PR URL belongs to a published or recorded
+/// workflow proposal (used fail-closed to block ready promotion and auto-merge).
+pub async fn is_workflow_proposal_pr_or_run(
+    conn: &mut SqliteConnection,
+    run_id: Option<&str>,
+    pr_url: Option<&str>,
+) -> Result<bool> {
+    let table_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'workflow_proposals')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    if !table_exists {
+        return Ok(false);
+    }
+    if let Some(rid) = run_id {
+        let matched: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_proposals WHERE run_id = ?)")
+                .bind(rid)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        if matched {
+            return Ok(true);
+        }
+    }
+    if let Some(url) = pr_url {
+        let matched: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM workflow_proposals WHERE published_pr_url = ?)",
+        )
+        .bind(url)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| OrderUpError::Database(e.to_string()))?;
+        if matched {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn clip_summary(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(512)
+        .collect();
+    cleaned.trim().to_owned()
+}

@@ -3773,6 +3773,125 @@ impl OrderUpWriteDb {
         crate::expediter::record_expediter_actions(&self.controller, conn, &req).await
     }
 
+    /// Durably creates a new workflow proposal with retained private candidate
+    /// reference and patch bytes.
+    #[sole_writer::write(conn, _now)]
+    pub async fn create_workflow_proposal(
+        &self,
+        req: crate::workflow_proposals::CreateWorkflowProposalRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::create_workflow_proposal(conn, &req).await?;
+        Ok(())
+    }
+
+    /// Marks a workflow proposal as independently verified by the verifier role.
+    #[sole_writer::write(conn, _now)]
+    pub async fn mark_workflow_proposal_verified(
+        &self,
+        proposal_id: String,
+        verified_at: u64,
+        summary: String,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        Ok(crate::workflow_proposals::mark_workflow_proposal_verified(
+            conn,
+            &proposal_id,
+            verified_at,
+            &summary,
+        )
+        .await?)
+    }
+
+    /// Atomically consumes a unique owner-signed event ID once for replay protection.
+    #[sole_writer::write(conn, _now)]
+    pub async fn consume_workflow_approval_event(
+        &self,
+        proposal_id: String,
+        event_id: String,
+        owner_pubkey: String,
+        expires_at: u64,
+        consumed_at: u64,
+    ) -> std::result::Result<crate::workflow_proposals::ConsumeApprovalEventOutcome, OrderWriteError>
+    {
+        Ok(crate::workflow_proposals::consume_workflow_approval_event(
+            conn,
+            &proposal_id,
+            &event_id,
+            &owner_pubkey,
+            expires_at,
+            consumed_at,
+        )
+        .await?)
+    }
+
+    /// Marks a workflow proposal as published to a signed draft PR.
+    #[sole_writer::write(conn, _now)]
+    pub async fn mark_workflow_proposal_published(
+        &self,
+        proposal_id: String,
+        published_head: String,
+        published_pr_url: String,
+        published_at: u64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::mark_workflow_proposal_published(
+            conn,
+            &proposal_id,
+            &published_head,
+            &published_pr_url,
+            published_at,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Records a typed failure on a workflow proposal while retaining its
+    /// recoverable private candidate reference, tree, patch, and any pushed head.
+    #[sole_writer::write(conn, _now)]
+    pub async fn record_workflow_proposal_failure(
+        &self,
+        proposal_id: String,
+        actor_role: order_up_core::workflow_proposals::WorkflowProposalActorRole,
+        failure_kind: order_up_core::workflow_proposals::WorkflowProposalFailureKind,
+        summary: String,
+        partial_published_head: Option<String>,
+        failed_at: u64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::record_workflow_proposal_failure(
+            conn,
+            &proposal_id,
+            actor_role,
+            failure_kind,
+            &summary,
+            partial_published_head.as_deref(),
+            failed_at,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Appends one audit entry for a workflow proposal.
+    #[sole_writer::write(conn, _now)]
+    pub async fn append_workflow_proposal_audit(
+        &self,
+        proposal_id: String,
+        event_kind: String,
+        actor_role: order_up_core::workflow_proposals::WorkflowProposalActorRole,
+        failure_kind: Option<order_up_core::workflow_proposals::WorkflowProposalFailureKind>,
+        summary: String,
+        created_at: u64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::append_audit_entry(
+            conn,
+            &proposal_id,
+            &event_kind,
+            actor_role,
+            failure_kind,
+            &summary,
+            created_at,
+        )
+        .await?;
+        Ok(())
+    }
+
     #[cfg(test)]
     /// Atomically revalidates live SQLite run, session, hold, ledger, question,
     /// queue/revision, and worker-progress evidence and records at most one
@@ -4047,6 +4166,7 @@ mod tests {
                 nightly: Default::default(),
                 pr_advance: Default::default(),
                 scorers: Default::default(),
+                workflow_proposals: Default::default(),
             },
         );
         let meta = FleetInstanceMeta::from_registry(

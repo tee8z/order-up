@@ -14,6 +14,7 @@ pub use crate::git_queue::{
 pub use crate::nightly::TargetNightlyConfig;
 pub use crate::pr_advance::TargetPrAdvanceConfig;
 pub use crate::scorers::TargetScorersConfig;
+pub use crate::workflow_proposals::TargetWorkflowProposalsConfig;
 use crate::{OrderUpError, Result};
 
 /// Runtime execution substrate for `order-up-server` and `order-up-controller`.
@@ -485,6 +486,9 @@ pub struct TargetProfile {
     /// Disabled by default so targets opt in explicitly for shadow scoring.
     #[serde(default)]
     pub scorers: TargetScorersConfig,
+    /// Opt-in owner-authorized workflow proposal policy (strictly disabled by default).
+    #[serde(default)]
+    pub workflow_proposals: TargetWorkflowProposalsConfig,
 }
 
 impl TargetProfile {
@@ -581,6 +585,12 @@ impl TargetProfile {
         if let Some(checks) = &self.required_actions_checks {
             map.insert("required_actions_checks", serde_json::json!(checks));
         }
+        if self.workflow_proposals != TargetWorkflowProposalsConfig::default() {
+            map.insert(
+                "workflow_proposals",
+                serde_json::json!(&self.workflow_proposals),
+            );
+        }
         let mut canonical = String::new();
         write_canonical_json_object(&mut canonical, &map);
         hex::encode(Sha256::digest(canonical.as_bytes()))
@@ -604,6 +614,9 @@ impl TargetProfile {
         self.nightly.validate()?;
         self.pr_advance.validate()?;
         self.scorers.validate()?;
+        self.workflow_proposals
+            .validate()
+            .map_err(|err| OrderUpError::Config(err.to_string()))?;
         if !is_valid_target_id(key) {
             return Err(OrderUpError::Config(format!(
                 "Invalid project target ID: {key}"

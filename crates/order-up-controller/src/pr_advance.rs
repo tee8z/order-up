@@ -642,6 +642,7 @@ mod tests {
             nightly: Default::default(),
             pr_advance: TargetPrAdvanceConfig::default(),
             scorers: Default::default(),
+            workflow_proposals: Default::default(),
         }
     }
 
