@@ -378,6 +378,56 @@ pub async fn order_detail_by_run(
     }
 }
 
+/// `GET /api/v1/runs/{id}/pr-status` — authoritative PR metadata, repository policy,
+/// permitted actions, and actionable policy denial reasons for a run.
+pub async fn run_pr_status(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(controller) = state.controller.as_ref() {
+        let req = order_up_controller::rpc::ControllerRpcRequest::PrStatus(
+            order_up_controller::rpc::RunIdRpcRequest { run_id: id.clone() },
+        );
+        match controller
+            .handle_rpc_with_origin(req, order_up_controller::rpc::TrustedRpcOrigin::default())
+            .await
+        {
+            Ok(result) => return json_ok(result),
+            Err(err) => {
+                let msg = err.to_string();
+                let status = if msg.contains("Run not found") {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                return (
+                    status,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(serde_json::json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+        }
+    }
+    match state.db.run_by_id(&id).await {
+        Ok(Some(run)) => json_ok(serde_json::json!({
+            "id": run.id,
+            "identifier": run.identifier,
+            "attempt": run.attempt,
+            "stage": run.stage,
+            "head": run.head,
+            "pr_url": run.pr_url,
+            "target_id": run.target_id,
+            "published_branch": run.published_branch,
+            "source": "db_only",
+            "github_status": "unavailable",
+        })),
+        Ok(None) => api_error(&state, OrderUpError::NotFound(format!("run {id}"))),
+        Err(e) => api_error(&state, e),
+    }
+}
+
 /// `GET /api/v1/runs/{id}` — complete run detail (logbook, events, verdict, linked order).
 pub async fn run_detail(
     _actor: Actor,
@@ -916,6 +966,7 @@ enum BoundRunIntakeAction {
     EnqueueRun,
     AttachSession,
     ResumePr,
+    VerifyPr,
     UpdateBranch,
     ClosePr,
     ReconcilePrClose,
@@ -929,6 +980,7 @@ impl BoundRunIntakeAction {
         match action {
             "post_run_share" => Some(Self::PostRunShare),
             "resume_pr" => Some(Self::ResumePr),
+            "verify_pr" => Some(Self::VerifyPr),
             "update_branch" => Some(Self::UpdateBranch),
             "close_pr" => Some(Self::ClosePr),
             "reconcile_pr_close" => Some(Self::ReconcilePrClose),
@@ -960,6 +1012,7 @@ impl BoundRunIntakeAction {
                 .map_err(|err| format!("Invalid attach_session request: {err}")),
             Self::PostRunShare
             | Self::ResumePr
+            | Self::VerifyPr
             | Self::UpdateBranch
             | Self::ClosePr
             | Self::ReconcilePrClose

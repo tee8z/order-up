@@ -2361,6 +2361,66 @@ async fn watcher_reuses_only_its_background_workspace_across_runs() {
 }
 
 #[tokio::test]
+async fn hosted_review_keeps_the_binding_first_in_the_serialized_cli_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema_path = dir.path().join("review.json");
+    std::fs::write(
+        &schema_path,
+        verdict_schema_with_decisions(&[], false).to_string(),
+    )
+    .unwrap();
+    let mut req = LaunchReviewRequest {
+        run_id: Uuid::new_v4(),
+        session: Uuid::new_v4(),
+        role: "review".into(),
+        head: "a".repeat(40),
+        provider: "helper".into(),
+        model: "buzz".into(),
+        mode: String::new(),
+        cwd: dir.path().into(),
+        prompt: "Review diff".into(),
+        title: "review".into(),
+        schema_path,
+        wait_timeout: "5m".into(),
+        extra_env: vec![],
+        workspace_id: Some("wks_review".into()),
+    };
+    let marker = order_up_adapters::buzz::format_job_bind_marker("single-use");
+    for role in [
+        "review",
+        "second-review",
+        "review_specialist:migrations",
+        "tie-breaker",
+        "review-eval",
+    ] {
+        req.role = role.into();
+        for bound in [true, false] {
+            let prefix = if bound {
+                format!("{marker}\n")
+            } else {
+                String::new()
+            };
+            req.prompt = format!("{prefix}Review diff");
+            // Stop at the actual CLI boundary. No downstream verdict is needed.
+            let runner =
+                MockCommandRunner::new(vec![Err(AdapterError::unavailable("end of capture"))]);
+            let client = PaseoCliClient::new(runner.clone(), PaseoConfig::hosted("/tmp/home"));
+            assert!(client.launch_structured_review(&req).await.is_err());
+            let calls = runner.calls();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].args[0], "run");
+            let prompt = &calls[0].args[1];
+            assert!(prompt.starts_with(&format!(
+                "{prefix}[order-up-worker run={} role={role}]\nReview diff\n",
+                req.run_id
+            )));
+            assert_eq!(prompt.matches(&marker).count(), usize::from(bound));
+            assert!(prompt.ends_with(&std::fs::read_to_string(&req.schema_path).unwrap()));
+        }
+    }
+}
+
+#[tokio::test]
 async fn hosted_review_distinguishes_paseo_errors_from_verdicts() {
     let dir = tempfile::tempdir().unwrap();
     let schema_path = dir.path().join("review.json");

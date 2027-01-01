@@ -24,7 +24,8 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 use order_up_adapters::buzz::{
     bind_job_events, sign_direct_job, BuzzJobEventsConfig, DirectJobStartRequest,
-    DirectJobStopRequest, DirectSandboxManagerClient, HttpDirectSandboxManagerClient, JobBindInput,
+    DirectJobStopRequest, DirectReviewPrPin, DirectSandboxManagerClient,
+    HttpDirectSandboxManagerClient, JobBindInput,
 };
 use order_up_adapters::command::CommandRunner;
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,8 @@ pub struct PendingJobBind {
     pub session: String,
     pub repository: String,
     pub project: String,
+    pub read_only: bool,
+    pub review_pr: Option<DirectReviewPrPin>,
     direct: Option<DirectStart>,
     registered_at: Instant,
 }
@@ -94,9 +97,19 @@ impl PendingJobBind {
             session,
             repository,
             project,
+            read_only: false,
+            review_pr: None,
             direct: None,
             registered_at: Instant::now(),
         }
+    }
+
+    /// Mark this reservation as an isolated read-only review job (no write grants),
+    /// optionally pinned to an exact PR number and 40-hex lowercase commit SHA.
+    pub fn with_read_only(mut self, review_pr: Option<DirectReviewPrPin>) -> Self {
+        self.read_only = true;
+        self.review_pr = review_pr;
+        self
     }
 
     /// Start this launch through the direct sandbox manager once the bridge binds
@@ -193,7 +206,7 @@ impl PendingJobBindStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Withdraw a reservation after a failed coder launch. Returns the stop
+    /// Withdraw a reservation after a failed or cancelled launch. Returns the stop
     /// target of a direct sandbox that a bind callback already started for it.
     /// A start still in flight is stopped by its bind callback when it completes.
     pub fn cancel(&self, nonce: &str) -> Option<DirectJobStopRequest> {
@@ -205,6 +218,14 @@ impl PendingJobBindStore {
             return None;
         }
         guard.direct.remove(nonce).and_then(|slot| slot.stop)
+    }
+
+    /// Release tracking state for a healthy launch that has already completed.
+    /// Never stops a running sandbox or marks an in-flight start as cancelled.
+    pub fn release_completed(&self, nonce: &str) {
+        let mut guard = self.lock();
+        guard.pending.remove(nonce);
+        guard.direct.remove(nonce);
     }
 
     fn take_verified(
@@ -284,6 +305,8 @@ impl PendingJobBindStore {
                 session: &pending.session,
                 attempt: &attempt_str,
                 project: &pending.project,
+                read_only: pending.read_only,
+                review_pr: pending.review_pr.as_ref(),
             },
         )
         .await
@@ -734,6 +757,8 @@ mod tests {
                 ingest_token: Some("scoped-token".to_owned()),
                 allow_open_revision: false,
                 revision: None,
+                read_only: false,
+                review_pr: None,
                 isolated: true,
             },
             env: BTreeMap::new(),

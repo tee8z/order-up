@@ -25280,6 +25280,50 @@ async fn paseo_pr_actions_on_approval_target_reject_changed_head_after_main_upda
 }
 
 #[tokio::test]
+async fn paseo_pr_actions_recheck_a_pending_close_before_marking_ready() {
+    let h =
+        auto_open_landing_harness("merge='approval'\napprovers=['person:operator']", false).await;
+    let (id, head, _) = auto_open_reviewed_pr(&h).await;
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&42)
+        .unwrap()
+        .is_draft = true;
+    // The preflight saw no reservation. The final live read still sees an open
+    // draft, even though a different request now has an unresolved close.
+    let db = h.db.clone();
+    *h.github.inspect_pr_async_hook.lock().unwrap() = Some(Arc::new(move |_, info| {
+        let db = db.clone();
+        Box::pin(async move {
+            db.exec_raw_sql_for_test(
+                "INSERT OR IGNORE INTO pending_pr_closes(repository,pr_number,run_id,target_id,branch)
+                 SELECT 'Example/Demo',42,id,target_id,published_branch FROM runs WHERE stage='pr_open'".to_owned()
+            ).await.unwrap();
+            info
+        })
+    }));
+    let err = h
+        .controller
+        .handle_rpc(json!({"action":"publish_pr","run_id":id,"head":head}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("close is pending"), "{err:#}");
+    assert!(h.github.ready_prs.lock().unwrap().is_empty());
+    let status = h
+        .controller
+        .handle_rpc(json!({"action":"pr_status","run_id":id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        status["denied_actions"]["publish_pr"]["code"],
+        "pending_pr_close"
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
 async fn paseo_pr_actions_on_approval_target_recheck_target_policy_drift_after_review_comment() {
     let h = auto_open_landing_harness(
         "merge='approval'\napprovers=['person:operator']\npost_review_comment = true",
@@ -25648,6 +25692,1189 @@ async fn person_only_approval_requires_explicit_resume_after_uncertain_pickup() 
     .await;
 }
 
+#[tokio::test]
+async fn person_only_approval_infra_escalate_aligns_pr_status_and_allows_bounded_fresh_resume() {
+    exercise_infra_recovery(
+        "resume_pr",
+        "merge='approval'\napprovers=['person:operator']",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn verify_pr_preserves_the_retained_draft_across_restart_with_auto_publication() {
+    exercise_infra_recovery("verify_pr", "merge='review'").await;
+}
+
+async fn exercise_infra_recovery(action: &str, policy: &str) {
+    let h = auto_open_landing_harness(policy, false).await;
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let branch = "order-up/gk-306-repro";
+    let head = push_file_commit(
+        &h.bare_repo,
+        branch,
+        Some(&base),
+        "tests/gk306.rs",
+        "#[test] fn gk306_ok() {}",
+        "test: repro gk 306 retained draft",
+    );
+    let mut draft = register_open_pr(&h.github, 306, branch, &head);
+    draft.is_draft = true;
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .insert(306, draft.clone());
+    *h.paseo.remote_candidate.lock().unwrap() =
+        Some(order_up_adapters::paseo::RemoteCandidateRef {
+            head: head.clone(),
+            branch: branch.into(),
+            pr_url: Some(draft.url.clone()),
+        });
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "enqueue_run",
+            "target_id": "demo",
+            "title": "GK #306 repro",
+            "instructions": "Verify retained draft recovery."
+        }))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap().to_owned();
+    let (stage, summary) = run_until_stage(&h, &id, "verification_queued", 10).await;
+    assert_eq!(stage, "verification_queued", "{summary}");
+
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(run.head.as_deref(), Some(head.as_str()));
+
+    // Seed passing quick check + pre-resume full verification + valid `escalate` review
+    // caused strictly by `missing_socket` (no reviewer checkout), landing in `needs_you`.
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: id.clone(),
+        attempt: run.attempt,
+        round: 1,
+        kind: "quick".into(),
+        head: Some(head.clone()),
+        started: run.updated.clone(),
+        finished: Some(run.updated.clone()),
+        outcome: Some("pass".into()),
+        detail: None,
+        reviewer_provider: None,
+    })
+    .await
+    .unwrap();
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: id.clone(),
+        attempt: run.attempt,
+        round: 1,
+        kind: "full".into(),
+        head: Some(head.clone()),
+        started: run.updated.clone(),
+        finished: Some(run.updated.clone()),
+        outcome: Some("pass".into()),
+        detail: Some("stale proof".into()),
+        reviewer_provider: None,
+    })
+    .await
+    .unwrap();
+    let mut infra_detail = json!({
+        "assignment_version": 1,
+        "role": "review",
+        "verdict": {
+            "verdict": "escalate",
+            "findings": [
+                {
+                    "severity": "blocker",
+                    "file": "",
+                    "line": 0,
+                    "summary": "Cannot check out PR #306 for independent review: buzz-job-git failed with missing_socket (/run/buzz-tools-observations/job-git.sock unavailable)."
+                }
+            ],
+            "test_integrity": {
+                "weakened": false,
+                "hardcoded_or_special_cased": false,
+                "notes": "Reviewer checkout failed with missing_socket."
+            },
+            "within_task_scope": true,
+            "decisions_honored": true
+        }
+    });
+    infra_detail["primary"] = json!({
+        "decision": "escalate",
+        "findings": infra_detail["verdict"]["findings"]
+    });
+    h.db.record_round(order_up_db::RecordRoundRequest {
+        run_id: id.clone(),
+        attempt: run.attempt,
+        round: 1,
+        kind: "review".into(),
+        head: Some(head.clone()),
+        started: run.updated.clone(),
+        finished: Some(run.updated.clone()),
+        outcome: Some("escalate".into()),
+        detail: Some(infra_detail.to_string()),
+        reviewer_provider: Some("codex".into()),
+    })
+    .await
+    .unwrap();
+    h.db.record_run_event(RecordRunEventRequest {
+        run_id: id.clone(),
+        stage: "needs_you".into(),
+        summary: "The independent review needs attention.\nblocker :0 — buzz-job-git failed with missing_socket".into(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+
+    // 1. `pr_status` (`run_pr`) must advertise `resume_pr` and refuse `publish_pr` + `merge_pr`.
+    let status = h
+        .controller
+        .handle_rpc(json!({"action": "pr_status", "run_id": id}))
+        .await
+        .unwrap();
+    let permitted: Vec<&str> = status["permitted_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        permitted.contains(&"resume_pr") && permitted.contains(&"verify_pr"),
+        "expected resume_pr and verify_pr permitted, got: {status}"
+    );
+    assert!(
+        !permitted.contains(&"publish_pr") && !permitted.contains(&"merge_pr"),
+        "publish_pr/merge_pr must not be advertised from needs_you without review proof: {status}"
+    );
+    if action == "resume_pr" {
+        assert_eq!(
+            status["denied_actions"]["publish_pr"]["code"],
+            "stage_not_pr_open"
+        );
+        assert_eq!(
+            status["denied_actions"]["publish_pr"]["next_action"],
+            "resume_pr"
+        );
+        assert_eq!(
+            status["denied_actions"]["merge_pr"]["code"],
+            "stage_not_pr_open"
+        );
+        assert_eq!(status["denied_actions"]["merge_pr"]["bound"], "run.stage");
+        assert_eq!(
+            status["denied_actions"]["merge_pr"]["next_action"],
+            "resume_pr"
+        );
+    }
+
+    // Actual `publish_pr` and `merge_pr` RPCs must refuse (aligned with `pr_status`).
+    assert!(h
+        .controller
+        .handle_rpc(json!({"action": "publish_pr", "run_id": id, "head": head}))
+        .await
+        .is_err());
+    assert!(h
+        .controller
+        .handle_rpc(json!({"action": "merge_pr", "run_id": id, "head": head}))
+        .await
+        .is_err());
+
+    let revision = || order_up_db::InsertRunRequest {
+        run_id: None,
+        issue_id: -96306,
+        identifier: "REV-306".into(),
+        title: "Revise the draft".into(),
+        instructions: "Continue this PR".into(),
+        fingerprint: "revision".into(),
+        target_id: "demo".into(),
+        profile_hash: run.profile_hash.clone(),
+        stage_id: String::new(),
+        stage_hash: None,
+        stage_spec: None,
+        task_spec: Some(
+            json!({"inputs": {
+                "kind":"pr-revise", "pr_url": draft.url, "pr_number":306,
+                "head_branch":branch, "queued_head":head,
+            }})
+            .to_string(),
+        ),
+        feedback_parent: None,
+        attach_kind: None,
+        initial_stage: "queued".into(),
+        initial_summary: "Revision queued".into(),
+    };
+    // Revision wins first. It has only a task spec and no published branch.
+    let sibling = h.db.insert_run(revision()).await.unwrap().run_id;
+    let owned = h
+        .controller
+        .handle_rpc(json!({"action":"pr_status","run_id":id}))
+        .await
+        .unwrap();
+    assert_eq!(owned["active_revision_owner"]["run_id"], sibling);
+    for op in ["resume_pr", "verify_pr"] {
+        assert!(!owned["permitted_actions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(op)));
+        let err = h
+            .controller
+            .handle_rpc(json!({"action":op,"run_id":id,"head":head}))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Another active run owns"),
+            "{err:#}"
+        );
+    }
+    assert!(h
+        .db
+        .rounds_for_run_kind(&id, "pr_resume")
+        .await
+        .unwrap()
+        .is_empty());
+    h.db.record_run_event(RecordRunEventRequest {
+        run_id: sibling,
+        stage: "cancelled".into(),
+        summary: "Released".into(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+
+    // Seed a pre-resume verifier stage receipt to prove `resume_pr` invalidates it
+    // and forces fresh post-resume verification rather than replaying stale receipts.
+    h.db.record_verifier_stage_receipt(order_up_db::RecordVerifierStageReceiptRequest {
+        run_id: id.clone(),
+        attempt: run.attempt,
+        head: head.clone(),
+        tree: run.tree.clone().unwrap_or_else(|| head.clone()),
+        stage_hash: run
+            .stage_hash
+            .clone()
+            .unwrap_or_else(|| "pre-resume-hash".into()),
+        phase: "verification".into(),
+        stage_name: "default".into(),
+        inputs_digest: "pre-resume-digest".into(),
+        outcome: "pass".into(),
+        duration_ms: Some(10),
+        execution_id: None,
+        recorded_at: None,
+    })
+    .await
+    .unwrap();
+
+    let before_resume =
+        h.db.list_verifier_stage_receipts(
+            &id,
+            &head,
+            run.tree.as_deref().unwrap_or(head.as_str()),
+            run.stage_hash.as_deref().unwrap_or("pre-resume-hash"),
+            "verification",
+        )
+        .await
+        .unwrap();
+    assert!(before_resume
+        .iter()
+        .any(|receipt| receipt.inputs_digest == "pre-resume-digest"));
+
+    // 2. The explicit action succeeds once and preserves the original review.
+    let resumed = h
+        .controller
+        .handle_rpc(json!({"action": action, "run_id": id, "head": head}))
+        .await
+        .unwrap();
+    assert_eq!(resumed["status"], "verification_queued");
+    assert_eq!(resumed["head"], head);
+    assert!(
+        h.db.list_verifier_stage_receipts(
+            &id,
+            &head,
+            run.tree.as_deref().unwrap_or(head.as_str()),
+            run.stage_hash.as_deref().unwrap_or("pre-resume-hash"),
+            "verification",
+        )
+        .await
+        .unwrap()
+        .is_empty(),
+        "resume_pr must clear pre-resume verifier_stage_receipts"
+    );
+
+    // Resume wins first. Bypass the controller preflight to exercise the
+    // writer transaction used by an already in-flight revision admission.
+    let err = h.db.insert_run(revision()).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("Another active run owns"),
+        "{err:#}"
+    );
+
+    let after_resume = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(after_resume.stage, "verification_queued");
+    assert_eq!(after_resume.attempt, run.attempt);
+    assert_eq!(after_resume.head, run.head);
+
+    let resume_rounds = h.db.rounds_for_run_kind(&id, "pr_resume").await.unwrap();
+    assert_eq!(resume_rounds.len(), 1);
+    assert!(
+        resume_rounds[0]
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("missing_reviewer_checkout_socket"),
+        "expected audit detail on pr_resume round, got: {:?}",
+        resume_rounds[0].detail
+    );
+
+    let h = restart(h).await;
+    assert!(h
+        .db
+        .full_verification_pass_detail(&id, run.attempt, &head)
+        .await
+        .unwrap()
+        .is_none());
+    let intent = h.db.pr_resume_action(&after_resume).await.unwrap().unwrap();
+    assert_eq!(json!(intent), action);
+    // While resumed, the active worker owns the draft, including for its own status query.
+    let mid_status = h
+        .controller
+        .handle_rpc(json!({"action": "pr_status", "run_id": id}))
+        .await
+        .unwrap();
+    let mid_permitted: Vec<&str> = mid_status["permitted_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(!mid_permitted.contains(&"resume_pr"));
+    assert!(!mid_permitted.contains(&"revise_draft"));
+    assert_eq!(
+        mid_status["denied_actions"]["revise_draft"]["code"],
+        "active_writer_conflict"
+    );
+    assert_eq!(mid_status["active_revision_owner"]["run_id"], id);
+    assert!(!mid_permitted.contains(&"publish_pr"));
+    assert!(!mid_permitted.contains(&"merge_pr"));
+    assert!(h
+        .controller
+        .handle_rpc(json!({"action": "resume_pr", "run_id": id, "head": head}))
+        .await
+        .is_err());
+
+    // 3. Drive fresh verification + fresh independent review pass -> `pr_open`.
+    let previous_calls = h.verifier.calls.lock().unwrap().len();
+    let (final_stage, final_summary) = run_until_stage(&h, &id, "pr_open", 20).await;
+    assert_eq!(final_stage, "pr_open", "{final_summary}");
+
+    assert!(h.verifier.calls.lock().unwrap().len() > previous_calls);
+
+    // History preserved: both the original `escalate` and the new `pass` review rounds remain.
+    let review_rounds = h.db.rounds_for_run_kind(&id, "review").await.unwrap();
+    assert_eq!(review_rounds.len(), 2, "review history must be preserved");
+    assert_eq!(review_rounds[0].outcome.as_deref(), Some("escalate"));
+    assert_eq!(review_rounds[1].outcome.as_deref(), Some("pass"));
+
+    let full_rounds = h.db.rounds_for_run_kind(&id, "full").await.unwrap();
+    assert!(full_rounds
+        .iter()
+        .any(|r| r.id < resume_rounds[0].id && r.detail.as_deref() == Some("stale proof")));
+    assert!(full_rounds.iter().any(|r| r.id > resume_rounds[0].id
+        && r.outcome.as_deref() == Some("pass")
+        && r.head.as_ref() == Some(&head)));
+    assert!(review_rounds[1].id > resume_rounds[0].id);
+    // 4. Now in `pr_open` with fresh exact proof on an open draft: `pr_status` advertises `publish_pr` only.
+    let pr_open_row = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    let pr_num = order_up_core::PrRef::parse_github_pr(pr_open_row.pr_url.as_deref().unwrap())
+        .unwrap()
+        .number();
+    assert_eq!(pr_num, 306);
+    assert!(h.github.ready_prs.lock().unwrap().is_empty());
+    assert!(h.github.landing_prs.lock().unwrap()[&pr_num].is_draft);
+    assert!(h.db.active_land_queue().await.unwrap().is_empty());
+    if action == "verify_pr" {
+        close_writer(h.writer).await;
+        return;
+    }
+
+    let open_status = h
+        .controller
+        .handle_rpc(json!({"action": "pr_status", "run_id": id}))
+        .await
+        .unwrap();
+    let open_permitted: Vec<&str> = open_status["permitted_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        open_permitted.contains(&"publish_pr"),
+        "expected publish_pr permitted in pr_open with fresh proof: {open_status}"
+    );
+    assert!(!open_permitted.contains(&"resume_pr"));
+    assert!(!open_permitted.contains(&"merge_pr"));
+    assert_eq!(
+        open_status["denied_actions"]["merge_pr"]["code"],
+        "pr_is_draft"
+    );
+    assert_eq!(
+        open_status["denied_actions"]["merge_pr"]["next_action"],
+        "publish_pr"
+    );
+
+    // Promote draft via `publish_pr` -> now `pr_status` advertises `merge_pr` and denies `publish_pr`.
+    let promoted = h
+        .controller
+        .handle_rpc(json!({"action": "publish_pr", "run_id": id, "head": head}))
+        .await
+        .unwrap();
+    assert_eq!(promoted["status"], "ready_for_review");
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&pr_num)
+        .unwrap()
+        .is_draft = false;
+
+    let ready_status = h
+        .controller
+        .handle_rpc(json!({"action": "pr_status", "run_id": id}))
+        .await
+        .unwrap();
+    let ready_permitted: Vec<&str> = ready_status["permitted_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        ready_permitted.contains(&"merge_pr"),
+        "expected merge_pr permitted after promotion: {ready_status}"
+    );
+    assert!(!ready_permitted.contains(&"publish_pr"));
+    assert_eq!(
+        ready_status["denied_actions"]["publish_pr"]["code"],
+        "pr_already_ready"
+    );
+
+    let merged = h
+        .controller
+        .handle_rpc(json!({"action": "merge_pr", "run_id": id, "head": head}))
+        .await
+        .unwrap();
+    assert_eq!(merged["status"], "queued");
+    assert_eq!(merged["approved_by"], "person:operator");
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn person_only_approval_pr_status_and_resume_fail_closed_on_substantive_mixed_or_stale_states(
+) {
+    let h =
+        auto_open_landing_harness("merge='approval'\napprovers=['person:operator']", false).await;
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let branch = "order-up/gk-306-neg";
+    let head = push_file_commit(
+        &h.bare_repo,
+        branch,
+        Some(&base),
+        "tests/neg.rs",
+        "#[test] fn neg_ok() {}",
+        "test: negative cases for resume and pr_status",
+    );
+
+    // Negative review-detail corpus: every single one must fail closed (no resume_pr, no publish_pr).
+    let negative_cases: Vec<(&str, String)> = vec![
+        (
+            "substantive_line_finding",
+            json!({
+                "verdict": {
+                    "verdict": "escalate",
+                    "findings": [{"severity":"blocker","file":"src/auth.rs","line":42,"summary":"missing_socket in auth check"}],
+                    "test_integrity": {"weakened":false,"hardcoded_or_special_cased":false,"notes":""},
+                    "within_task_scope": true
+                }
+            })
+            .to_string(),
+        ),
+        (
+            "mixed_infra_and_substantive",
+            json!({
+                "verdict": {
+                    "verdict": "escalate",
+                    "findings": [
+                        {"severity":"blocker","file":"","line":0,"summary":"buzz-job-git failed with missing_socket"},
+                        {"severity":"minor","file":"src/lib.rs","line":0,"summary":"Missing bounds check"}
+                    ],
+                    "test_integrity": {"weakened":false,"hardcoded_or_special_cased":false,"notes":""},
+                    "within_task_scope": true
+                }
+            })
+            .to_string(),
+        ),
+        (
+            "free_text_approval_claim",
+            json!({
+                "verdict": {
+                    "verdict": "escalate",
+                    "findings": [{"severity":"minor","file":"","line":0,"summary":"Owner said ship it in chat, please promote PR"}],
+                    "test_integrity": {"weakened":false,"hardcoded_or_special_cased":false,"notes":""},
+                    "within_task_scope": true
+                }
+            })
+            .to_string(),
+        ),
+        (
+            "out_of_scope_with_missing_socket",
+            json!({
+                "verdict": {
+                    "verdict": "escalate",
+                    "findings": [{"severity":"blocker","file":"","line":0,"summary":"missing_socket"}],
+                    "test_integrity": {"weakened":false,"hardcoded_or_special_cased":false,"notes":""},
+                    "within_task_scope": false
+                }
+            })
+            .to_string(),
+        ),
+        (
+            "gk306_realistic_empty_findings_within_task_scope_false_placeholder",
+            json!({
+                "verdict": {
+                    "verdict": "escalate",
+                    "findings": [],
+                    "test_integrity": {
+                        "weakened": false,
+                        "hardcoded_or_special_cased": false,
+                        "notes": "Cannot check out PR #306: buzz-job-git failed with missing_socket; no checkout available to verify diff or task scope."
+                    },
+                    "within_task_scope": false
+                }
+            })
+            .to_string(),
+        ),
+        (
+            "duplicate_key_verdict",
+            r#"{"verdict":{"verdict":"changes","verdict":"escalate","findings":[{"severity":"blocker","file":"","line":0,"summary":"missing_socket"}],"test_integrity":{"weakened":false,"hardcoded_or_special_cased":false,"notes":""},"within_task_scope":true}}"#.to_owned(),
+        ),
+    ];
+
+    let seed = h
+        .controller
+        .handle_rpc(json!({
+            "action": "enqueue_run",
+            "target_id": "demo",
+            "title": "seed",
+            "instructions": "Seed run for negative PR action eligibility test."
+        }))
+        .await
+        .unwrap();
+    let seed_id = seed["run_id"].as_str().unwrap().to_owned();
+    let profile_hash =
+        h.db.read_handle()
+            .run_by_id(&seed_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .profile_hash;
+    h.db.request_cancel(seed_id).await.unwrap();
+
+    for (idx, (label, detail_json)) in negative_cases.into_iter().enumerate() {
+        let pr_num = 400 + idx as u64;
+        let pr_branch = format!("{branch}-{pr_num}");
+        let mut draft = register_open_pr(&h.github, pr_num, &pr_branch, &head);
+        draft.is_draft = true;
+        h.github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .insert(pr_num, draft.clone());
+
+        let inserted =
+            h.db.insert_run(order_up_db::InsertRunRequest {
+                run_id: None,
+                issue_id: 96_000 + idx as i64,
+                identifier: format!("NEG-{pr_num}"),
+                title: format!("Negative case {label}"),
+                instructions: "Negative case".into(),
+                fingerprint: format!("fp-neg-{pr_num}"),
+                target_id: "demo".into(),
+                profile_hash: profile_hash.clone(),
+                stage_id: String::new(),
+                stage_hash: Some("stage-hash".into()),
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "needs_you".into(),
+                initial_summary: "The independent review needs attention.".into(),
+            })
+            .await
+            .unwrap();
+        let rid = inserted.run_id;
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: rid.clone(),
+            base: Some(base.clone()),
+            head: Some(head.clone()),
+            tree: Some(head.clone()),
+            pr_url: Some(draft.url.clone()),
+            published_branch: Some(pr_branch),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let run = h.db.read_handle().run_by_id(&rid).await.unwrap().unwrap();
+        h.db.record_round(order_up_db::RecordRoundRequest {
+            run_id: rid.clone(),
+            attempt: run.attempt,
+            round: 1,
+            kind: "quick".into(),
+            head: Some(head.clone()),
+            started: run.updated.clone(),
+            finished: Some(run.updated.clone()),
+            outcome: Some("pass".into()),
+            detail: None,
+            reviewer_provider: None,
+        })
+        .await
+        .unwrap();
+        h.db.record_round(order_up_db::RecordRoundRequest {
+            run_id: rid.clone(),
+            attempt: run.attempt,
+            round: 1,
+            kind: "review".into(),
+            head: Some(head.clone()),
+            started: run.updated.clone(),
+            finished: Some(run.updated.clone()),
+            outcome: Some("escalate".into()),
+            detail: Some(detail_json),
+            reviewer_provider: Some("codex".into()),
+        })
+        .await
+        .unwrap();
+
+        let status = h
+            .controller
+            .handle_rpc(json!({"action": "pr_status", "run_id": rid}))
+            .await
+            .unwrap();
+        let permitted: Vec<&str> = status["permitted_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            !permitted.contains(&"resume_pr")
+                && !permitted.contains(&"verify_pr")
+                && !permitted.contains(&"publish_pr"),
+            "{label}: must deny resume_pr, verify_pr, and publish_pr, got: {status}"
+        );
+        assert!(
+            h.controller
+                .handle_rpc(json!({"action": "resume_pr", "run_id": rid, "head": head}))
+                .await
+                .is_err(),
+            "{label}: resume_pr RPC must refuse"
+        );
+        assert!(
+            h.controller
+                .handle_rpc(json!({"action": "verify_pr", "run_id": rid, "head": head}))
+                .await
+                .is_err(),
+            "{label}: verify_pr RPC must refuse"
+        );
+        assert!(
+            h.controller
+                .handle_rpc(json!({"action": "publish_pr", "run_id": rid, "head": head}))
+                .await
+                .is_err(),
+            "{label}: publish_pr RPC must refuse"
+        );
+    }
+
+    // `pr_open` draft without exact review proof must deny `publish_pr` in BOTH `pr_status` and RPC.
+    let mut unreviewed_draft = register_open_pr(&h.github, 499, "order-up/unreviewed", &head);
+    unreviewed_draft.is_draft = true;
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .insert(499, unreviewed_draft.clone());
+    let unrev =
+        h.db.insert_run(order_up_db::InsertRunRequest {
+            run_id: None,
+            issue_id: 96_499,
+            identifier: "NEG-499".into(),
+            title: "Unreviewed pr_open draft".into(),
+            instructions: "No review proof".into(),
+            fingerprint: "fp-neg-499".into(),
+            target_id: "demo".into(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: Some("stage-hash".into()),
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "pr_open".into(),
+            initial_summary: "Draft PR open".into(),
+        })
+        .await
+        .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: unrev.run_id.clone(),
+        base: Some(base.clone()),
+        head: Some(head.clone()),
+        tree: Some(head.clone()),
+        pr_url: Some(unreviewed_draft.url.clone()),
+        published_branch: Some("order-up/unreviewed".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let unrev_status = h
+        .controller
+        .handle_rpc(json!({"action": "pr_status", "run_id": unrev.run_id}))
+        .await
+        .unwrap();
+    let unrev_permitted: Vec<&str> = unrev_status["permitted_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(!unrev_permitted.contains(&"publish_pr"));
+    assert_eq!(
+        unrev_status["denied_actions"]["publish_pr"]["code"],
+        "missing_review_proof"
+    );
+    assert!(h
+        .controller
+        .handle_rpc(json!({"action": "publish_pr", "run_id": unrev.run_id, "head": head}))
+        .await
+        .is_err());
+
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn person_only_approval_pr_status_denies_non_pr_open_merge_named_buzz_review_and_preserves_dequeued_recovery(
+) {
+    let h =
+        auto_open_landing_harness("merge='approval'\napprovers=['person:operator']", false).await;
+    let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+    let branch = "order-up/pr-status-eligibility";
+    let head = push_file_commit(
+        &h.bare_repo,
+        branch,
+        Some(&base),
+        "tests/eligibility.rs",
+        "#[test] fn eligibility_ok() {}",
+        "test: person-only approval eligibility guards",
+    );
+    let mut pr = register_open_pr(&h.github, 512, branch, &head);
+    pr.is_draft = true;
+    h.github.landing_prs.lock().unwrap().insert(512, pr.clone());
+    *h.paseo.remote_candidate.lock().unwrap() =
+        Some(order_up_adapters::paseo::RemoteCandidateRef {
+            head: head.clone(),
+            branch: branch.into(),
+            pr_url: Some(pr.url.clone()),
+        });
+
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "enqueue_run",
+            "target_id": "demo",
+            "title": "Eligibility guards",
+            "instructions": "Verify pr-status eligibility alignment."
+        }))
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap().to_owned();
+    let (stage, summary) = run_until_stage(&h, &id, "pr_open", 20).await;
+    assert_eq!(stage, "pr_open", "{summary}");
+
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    let pr_num = order_up_core::PrRef::parse_github_pr(run.pr_url.as_deref().unwrap())
+        .unwrap()
+        .number();
+    let mut ready_pr = register_open_pr(&h.github, pr_num, branch, &head);
+    ready_pr.is_draft = false;
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .insert(pr_num, ready_pr.clone());
+
+    // Valid baseline: in `pr_open` with exact proof and ready PR -> `merge_pr` permitted.
+    let baseline = h
+        .controller
+        .handle_rpc(json!({"action": "pr_status", "run_id": id}))
+        .await
+        .unwrap();
+    let baseline_permitted: Vec<&str> = baseline["permitted_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        baseline_permitted.contains(&"merge_pr"),
+        "expected merge_pr permitted in valid pr_open state: {baseline}"
+    );
+
+    // 1. Outside `pr_open` even when exact verification + review proof exist in DB:
+    // `pr_status` must deny `merge_pr` with `stage_not_pr_open` and RPC must refuse.
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: id.clone(),
+        stage: Some("ready".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let non_open_status = h
+        .controller
+        .handle_rpc(json!({"action": "pr_status", "run_id": id}))
+        .await
+        .unwrap();
+    let non_open_permitted: Vec<&str> = non_open_status["permitted_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(!non_open_permitted.contains(&"merge_pr"));
+    assert!(!non_open_permitted.contains(&"publish_pr"));
+    assert_eq!(
+        non_open_status["denied_actions"]["merge_pr"]["code"],
+        "stage_not_pr_open"
+    );
+    assert_eq!(
+        non_open_status["denied_actions"]["merge_pr"]["bound"],
+        "run.stage"
+    );
+    assert!(h
+        .controller
+        .handle_rpc(json!({"action": "merge_pr", "run_id": id, "head": head}))
+        .await
+        .is_err());
+
+    // Restore `pr_open` for subsequent checks.
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: id.clone(),
+        stage: Some("pr_open".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // 2. Legitimate dequeued recovery when live PR head matches controller's `rebased_head`
+    // (different from `queued_head`) must remain permitted in `pr_status`, while a
+    // non-recoverable dequeue reason must be denied with `dequeued_not_recoverable`.
+    let new_main = push_file_commit(
+        &h.bare_repo,
+        "main",
+        None,
+        "README-main.md",
+        "main advanced\n",
+        "docs: advance main for rebase",
+    );
+    let rebased_head = push_file_commit(
+        &h.bare_repo,
+        branch,
+        Some(&new_main),
+        "tests/eligibility.rs",
+        "#[test] fn eligibility_ok() {}",
+        "test: person-only approval eligibility guards",
+    );
+    assert_ne!(rebased_head, head);
+    let enqueued =
+        h.db.enqueue_land_pr(order_up_db::EnqueueLandRequest {
+            repository: "example/demo".into(),
+            target_id: "demo".into(),
+            pr_number: pr_num,
+            pr_url: ready_pr.url.clone(),
+            branch: branch.into(),
+            base_branch: "main".into(),
+            queued_head: head.clone(),
+            patch_id: Some("f".repeat(40)),
+            run_id: Some(id.clone()),
+            queued_by: "person:operator".into(),
+            depends_on_pr: None,
+        })
+        .await
+        .unwrap();
+    let entry_id = match enqueued {
+        order_up_db::EnqueueLandOutcome::Queued(e)
+        | order_up_db::EnqueueLandOutcome::AlreadyQueued(e) => e.id,
+    };
+    assert!(h
+        .db
+        .update_land_queue_state(order_up_db::UpdateLandQueueStateRequest {
+            id: entry_id,
+            state: LandQueueState::Dequeued,
+            rebased_head: Some(rebased_head.clone()),
+            patch_id: Some("f".repeat(40)),
+            reason: Some("MERGE_FAILED: temporary GitHub merge refusal".into()),
+            failing_checks: None,
+            batch_id: None,
+            failure_card: None,
+        })
+        .await
+        .unwrap());
+    {
+        let mut prs = h.github.landing_prs.lock().unwrap();
+        let entry_pr = prs.get_mut(&pr_num).unwrap();
+        entry_pr.is_draft = false;
+        entry_pr.head_ref_oid = rebased_head.clone();
+    }
+
+    let recoverable_status = h
+        .controller
+        .handle_rpc(json!({"action": "pr_status", "run_id": id}))
+        .await
+        .unwrap();
+    let recoverable_permitted: Vec<&str> = recoverable_status["permitted_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        recoverable_permitted.contains(&"merge_pr"),
+        "expected recoverable dequeued landing to permit merge_pr: {recoverable_status}"
+    );
+
+    let second_enqueued =
+        h.db.enqueue_land_pr(order_up_db::EnqueueLandRequest {
+            repository: "example/demo".into(),
+            target_id: "demo".into(),
+            pr_number: pr_num,
+            pr_url: ready_pr.url.clone(),
+            branch: branch.into(),
+            base_branch: "main".into(),
+            queued_head: head.clone(),
+            patch_id: Some("f".repeat(40)),
+            run_id: Some(id.clone()),
+            queued_by: "person:operator".into(),
+            depends_on_pr: None,
+        })
+        .await
+        .unwrap();
+    let second_entry_id = match second_enqueued {
+        order_up_db::EnqueueLandOutcome::Queued(e)
+        | order_up_db::EnqueueLandOutcome::AlreadyQueued(e) => e.id,
+    };
+    assert!(h
+        .db
+        .update_land_queue_state(order_up_db::UpdateLandQueueStateRequest {
+            id: second_entry_id,
+            state: LandQueueState::Dequeued,
+            rebased_head: Some(rebased_head),
+            patch_id: Some("f".repeat(40)),
+            reason: Some("CI_FAILED: unit tests failed".into()),
+            failing_checks: None,
+            batch_id: None,
+            failure_card: None,
+        })
+        .await
+        .unwrap());
+    let unrecoverable_status = h
+        .controller
+        .handle_rpc(json!({"action": "pr_status", "run_id": id}))
+        .await
+        .unwrap();
+    let unrecoverable_permitted: Vec<&str> = unrecoverable_status["permitted_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(!unrecoverable_permitted.contains(&"merge_pr"));
+    assert_eq!(
+        unrecoverable_status["denied_actions"]["merge_pr"]["code"],
+        "dequeued_not_recoverable"
+    );
+    assert!(h
+        .controller
+        .handle_rpc(json!({"action": "merge_pr", "run_id": id, "head": head}))
+        .await
+        .is_err());
+
+    // 3. Named `buzz_review` binding exists: deny both `publish_pr` and `merge_pr`
+    // in `pr_status` and refuse both RPCs (both draft and ready PR states).
+    let buzz_branch = "order-up/pr-status-buzz-review";
+    let buzz_head = push_file_commit(
+        &h.bare_repo,
+        buzz_branch,
+        Some(&base),
+        "tests/buzz_eligibility.rs",
+        "#[test] fn buzz_eligibility_ok() {}",
+        "test: named buzz review eligibility guard",
+    );
+    let mut buzz_pr = register_open_pr(&h.github, 513, buzz_branch, &buzz_head);
+    buzz_pr.is_draft = true;
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .insert(513, buzz_pr.clone());
+
+    let handoff_id = "1".repeat(64);
+    let channel = Uuid::new_v4();
+    let root = "2".repeat(64);
+    let scope_hash = "3".repeat(64);
+    let brief_hash = "4".repeat(64);
+    let author = "5".repeat(64);
+    let reviewer = order_up_db::buzz_builds::Reviewer {
+        key: "6".repeat(64),
+        kitchen: Uuid::new_v4(),
+    };
+    let valid_until = OffsetDateTime::now_utc() + time::Duration::minutes(5);
+    h.db.record_buzz_build(order_up_db::buzz_builds::BuildDecision {
+        scope: order_up_db::buzz_builds::BuildScope {
+            claim_reviewer: Some(reviewer.clone()),
+            channel,
+            root: root.clone(),
+            scope_hash: scope_hash.clone(),
+        },
+        revision: 1,
+        brief_hash: brief_hash.clone(),
+        reviewer: Some(reviewer.clone()),
+        action_id: Uuid::new_v4(),
+        action: order_up_db::buzz_builds::BuildAction::Offer,
+        valid_until,
+    })
+    .await
+    .unwrap();
+    h.db.record_buzz_build(order_up_db::buzz_builds::BuildDecision {
+        scope: order_up_db::buzz_builds::BuildScope {
+            claim_reviewer: Some(reviewer.clone()),
+            channel,
+            root: root.clone(),
+            scope_hash: scope_hash.clone(),
+        },
+        revision: 1,
+        brief_hash,
+        reviewer: Some(reviewer),
+        action_id: Uuid::new_v4(),
+        action: order_up_db::buzz_builds::BuildAction::Accept {
+            handoff_id: handoff_id.clone(),
+        },
+        valid_until,
+    })
+    .await
+    .unwrap();
+    let buzz_run_id =
+        h.db.admit_buzz_intent(
+            order_up_db::buzz_intents::BuzzIntent {
+                lific_issue: None,
+                planning_scope: Some(scope_hash),
+                valid_until: Some(valid_until),
+                handoff_id,
+                channel: channel.to_string(),
+                root,
+                author,
+                owner: "operator".into(),
+                repository: "example/demo".into(),
+                target_id: "demo".into(),
+                request_hash: "7".repeat(64),
+            },
+            order_up_db::InsertRunRequest {
+                run_id: None,
+                issue_id: -513,
+                identifier: "BUZZ-513".into(),
+                title: "Named Buzz review eligibility".into(),
+                instructions: "Verify named buzz_review denies approval actions.".into(),
+                fingerprint: "fp-buzz-513".into(),
+                target_id: "demo".into(),
+                profile_hash: run.profile_hash.clone(),
+                stage_id: String::new(),
+                stage_hash: run.stage_hash.clone(),
+                stage_spec: None,
+                task_spec: None,
+                feedback_parent: None,
+                attach_kind: None,
+                initial_stage: "queued".into(),
+                initial_summary: "Queued named review".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: buzz_run_id.clone(),
+        stage: Some("pr_open".into()),
+        base: Some(base.clone()),
+        head: Some(buzz_head.clone()),
+        tree: Some(buzz_head.clone()),
+        pr_url: Some(buzz_pr.url.clone()),
+        published_branch: Some(buzz_branch.into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    for is_draft in [true, false] {
+        h.github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&513)
+            .unwrap()
+            .is_draft = is_draft;
+        let buzz_status = h
+            .controller
+            .handle_rpc(json!({"action": "pr_status", "run_id": buzz_run_id}))
+            .await
+            .unwrap();
+        let buzz_permitted: Vec<&str> = buzz_status["permitted_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!buzz_permitted.contains(&"publish_pr"));
+        assert!(!buzz_permitted.contains(&"merge_pr"));
+        assert_eq!(
+            buzz_status["denied_actions"]["publish_pr"]["code"],
+            "named_buzz_review"
+        );
+        assert_eq!(
+            buzz_status["denied_actions"]["publish_pr"]["bound"],
+            "buzz.review"
+        );
+        assert_eq!(
+            buzz_status["denied_actions"]["merge_pr"]["code"],
+            "named_buzz_review"
+        );
+        assert_eq!(
+            buzz_status["denied_actions"]["merge_pr"]["bound"],
+            "buzz.review"
+        );
+        assert!(h
+            .controller
+            .handle_rpc(json!({"action": "publish_pr", "run_id": buzz_run_id, "head": buzz_head}))
+            .await
+            .is_err());
+        assert!(h
+            .controller
+            .handle_rpc(json!({"action": "merge_pr", "run_id": buzz_run_id, "head": buzz_head}))
+            .await
+            .is_err());
+    }
+
+    close_writer(h.writer).await;
+}
+
 async fn exercise_resume_on_target(
     h: TestHarness,
     from_other_chat: bool,
@@ -25773,7 +27000,34 @@ async fn exercise_resume_on_target(
             .await
             .unwrap();
         assert_eq!(b["queued"], true, "{b}");
-        for rpc in [retry, request] {
+        let status = h
+            .controller
+            .handle_rpc(json!({"action":"pr_status", "run_id":id}))
+            .await
+            .unwrap();
+        for action in ["resume_pr", "verify_pr"] {
+            assert!(
+                !status["permitted_actions"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(action)),
+                "{status}"
+            );
+            let denied = &status["denied_actions"][action];
+            assert_eq!(denied["code"], "resume_ineligible", "{status}");
+            assert!(
+                denied["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Consolidation already active"),
+                "{status}"
+            );
+        }
+        for rpc in [
+            retry,
+            request,
+            json!({"action":"verify_pr","run_id":id,"head":head}),
+        ] {
             let err = h.controller.handle_rpc(rpc).await.unwrap_err();
             assert!(
                 format!("{err:#}").contains("Consolidation already active"),
@@ -25791,6 +27045,44 @@ async fn exercise_resume_on_target(
         );
         close_writer(h.writer).await;
         return;
+    }
+    if !from_other_chat {
+        let original = h.tracker.issues.lock().unwrap().remove(&92).unwrap();
+        let mut changed = original.clone();
+        changed.title.push_str(" changed");
+        for code in ["issue_unavailable", "issue_changed"] {
+            if code == "issue_changed" {
+                h.tracker.issues.lock().unwrap().insert(92, changed.clone());
+            }
+            let status = h
+                .controller
+                .handle_rpc(json!({"action":"pr_status", "run_id":id}))
+                .await
+                .unwrap();
+            for op in ["resume_pr", "verify_pr"] {
+                assert_eq!(status["denied_actions"][op]["code"], code, "{status}");
+                assert!(!status["permitted_actions"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(op)));
+                let err = h
+                    .controller
+                    .handle_rpc(json!({"action":op,"run_id":id,"head":head}))
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    status["denied_actions"][op]["reason"].as_str().unwrap()
+                );
+            }
+            assert!(h
+                .db
+                .rounds_for_run_kind(id, "pr_resume")
+                .await
+                .unwrap()
+                .is_empty());
+        }
+        h.tracker.issues.lock().unwrap().insert(92, original);
     }
     // A transport failure may leave the original worker active. A generic
     // retry must never start a new coder or automatically repeat the review.
@@ -26292,6 +27584,23 @@ async fn dequeue_with_legacy_failure() -> (TestHarness, String, String, i64) {
 #[tokio::test]
 async fn paseo_recovers_a_legacy_dequeued_pr_idempotently_without_new_runs_or_prs() {
     let (h, run, head, id) = dequeue_with_legacy_failure().await;
+    // Review-mode dequeued recovery where live PR head matches controller `rebased_head`
+    // (distinct from `run.head`) must still permit `merge_pr` in `pr_status`.
+    let pre_status = h
+        .controller
+        .handle_rpc(json!({"action": "pr_status", "run_id": run}))
+        .await
+        .unwrap();
+    let pre_permitted: Vec<&str> = pre_status["permitted_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        pre_permitted.contains(&"merge_pr"),
+        "review-mode dequeued recovery must keep merge_pr permitted in pr_status: {pre_status}"
+    );
     let prs_before = h.github.created_prs.lock().unwrap().len();
     let runs_before =
         h.db.runs_in_stages(order_up_db::ACTIVE_STAGES)

@@ -28,6 +28,25 @@ use crate::db::derive_status_with;
 use crate::store::{OrderUpReadStore, WorkLesson, WorkLessonSummary};
 use crate::write_store::{CreateOrderRequest, OrderUpWriteStore};
 
+/// Persist the requested action with the round, before any worker can resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrResumeAction {
+    VerifyPr,
+    ResumePr,
+}
+
+/// Reason a retained same-head draft PR is eligible for a single bounded
+/// explicit `resume_pr` fresh verification and independent review pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrResumeEligibility {
+    /// Draft was interrupted before a valid structured review response arrived.
+    RetainedReviewInterruption,
+    /// Draft's single exact-head review round was a verified infrastructure-only
+    /// `escalate` failure (for example `missing_socket` preventing reviewer checkout).
+    VerifiedInfraEscalation(order_up_core::review_recovery::VerifiedReviewerInfraEscalation),
+}
+
 /// Maximum number of phase telemetry rows persisted in a single batch.
 pub const MAX_PHASE_TELEMETRY_BATCH: usize = 256;
 /// Retention window (in days) for `verification_phase_telemetry` rows.
@@ -1594,6 +1613,74 @@ pub(crate) async fn close_blocked_by_branch_update(
     Ok(false)
 }
 
+/// Normalize a GitHub PR URL for comparisons (case-insensitive, no trailing slash).
+pub fn normalize_pr_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Find an in-flight run that already owns the pull request or its branch.
+///
+/// Runs parked in `pr_open` only observe the PR (CI, owner reviews, merge) and
+/// tolerate new commits, so they do not block a revision. Read-only
+/// `pr-review` runs never push and also do not block. Any other active run
+/// with the same PR URL, the same published branch on the same target, or a
+/// queued `pr-revise` for the same PR owns it.
+pub fn conflicting_revision_owner<'a>(
+    runs: &'a [RunRow],
+    exclude_run_id: Option<&str>,
+    target_id: &str,
+    pr_url: &str,
+    head_branch: &str,
+) -> Option<&'a RunRow> {
+    use order_up_core::lessons::{pr_review_inputs, pr_revise_inputs, PR_REVIEW_TASK};
+    let wanted = normalize_pr_url(pr_url);
+    runs.iter().find(|r| {
+        if exclude_run_id == Some(r.id.as_str())
+            || r.stage == "pr_open"
+            || !ACTIVE_STAGES.contains(&r.stage.as_str())
+            || r.is_cancelled()
+        {
+            return false;
+        }
+        let task_spec = r.task_spec.as_deref();
+        if pr_review_inputs(task_spec).is_some()
+            || order_up_core::lessons::run_task_kind(task_spec).as_deref() == Some(PR_REVIEW_TASK)
+        {
+            return false;
+        }
+        let same_url = r
+            .pr_url
+            .as_deref()
+            .is_some_and(|u| normalize_pr_url(u) == wanted);
+        let same_branch =
+            r.target_id == target_id && r.published_branch.as_deref() == Some(head_branch);
+        let queued_revise = pr_revise_inputs(task_spec).is_some_and(|rv| {
+            normalize_pr_url(&rv.pr_url) == wanted
+                || (r.target_id == target_id && rv.head_branch == head_branch)
+        });
+        same_url || same_branch || queued_revise
+    })
+}
+
+// Claiming a revision and reactivating its parent are competing writes.
+// Repeat the controller's ownership test in the same transaction as each.
+async fn ensure_revision_unowned(
+    conn: &mut SqliteConnection,
+    target: &str,
+    url: &str,
+    branch: &str,
+) -> Result<()> {
+    let runs = OrderUpReadStore
+        .active_runs_in_stages(conn, ACTIVE_STAGES)
+        .await?;
+    if conflicting_revision_owner(&runs, None, target, url, branch).is_some() {
+        return Err(OrderUpError::Conflict(
+            "Another active run owns this PR or branch".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Both sides of the close/revision interlock must agree on task identity.
 pub(crate) fn revision_identity(
     task: Option<&str>,
@@ -1688,6 +1775,7 @@ impl ControllerStore {
         target: &str,
         parent: Option<&str>,
         task: Option<&str>,
+        entering: bool,
     ) -> Result<()> {
         let (pr, branch) = match revision_identity(task) {
             Ok(Some(identity)) => identity,
@@ -1719,6 +1807,9 @@ impl ControllerStore {
                 "PR close pending reconciliation".into(),
             ));
         }
+        if entering {
+            ensure_revision_unowned(conn, target, &pr.canonical_url(), &branch).await?;
+        }
         Ok(())
     }
 
@@ -1730,6 +1821,7 @@ impl ControllerStore {
             &run.target_id,
             run.feedback_parent.as_deref(),
             run.task_spec.as_deref(),
+            !ACTIVE_STAGES.contains(&run.stage.as_str()),
         )
         .await
     }
@@ -1859,6 +1951,7 @@ impl ControllerStore {
             &req.target_id,
             req.feedback_parent.as_deref(),
             req.task_spec.as_deref(),
+            ACTIVE_STAGES.contains(&req.initial_stage.as_str()),
         )
         .await?;
         let run_id = req
@@ -2198,7 +2291,7 @@ impl ControllerStore {
             {
                 self.ensure_branch_admission(&target, branch.as_deref())?;
                 self.ensure_branch_admission(&target, req.published_branch.as_deref())?;
-                self.ensure_revision_admission(conn, &target, parent.as_deref(), task.as_deref()).await?;
+                self.ensure_revision_admission(conn, &target, parent.as_deref(), task.as_deref(), false).await?;
             }
             let existing = stored_pr_url(conn, &req.run_id).await?;
             self.ensure_pr_admission(
@@ -3379,6 +3472,133 @@ impl ControllerStore {
         Ok(())
     }
 
+    /// Evaluate whether `expected` is eligible for a bounded explicit `resume_pr`
+    /// verification pass on its retained same-head draft.
+    ///
+    /// Shared by both `resume_pr_verification` (sole-writer RPC) and read-only
+    /// `pr-status` action advertising so advertised eligibility never drifts from
+    /// actual write preconditions.
+    pub async fn evaluate_pr_resume_eligibility_conn(
+        &self,
+        conn: &mut SqliteConnection,
+        expected: &RunRow,
+    ) -> Result<PrResumeEligibility> {
+        Self::ensure_not_closing(conn, &expected.id).await?;
+        let is_pr_review = order_up_core::lessons::run_task_kind(expected.task_spec.as_deref())
+            .as_deref()
+            == Some(order_up_core::lessons::PR_REVIEW_TASK);
+        if expected.stage != "needs_you"
+            || expected.pr_url.is_none()
+            || is_pr_review
+            || expected.is_cancelled()
+            || expected.feedback_parent.is_some()
+            || !expected.stage_id.is_empty()
+            || expected.head.is_none()
+            || expected.tree.is_none()
+            || expected.base.is_none()
+            || expected.published_head.is_some()
+        {
+            return Err(OrderUpError::InvalidInput(
+                "Only a retained draft interrupted before a valid review response or after a verified infrastructure-only reviewer failure can resume verification."
+                    .into(),
+            ));
+        }
+
+        // Match the reactivation guard in record_run_event for both PR actions.
+        crate::dream_batches::check_retry(conn, expected).await?;
+
+        // A retained draft is inactive until the resume commits. A sibling
+        // can own it solely via its queued task, before writing its own PR URL.
+        ensure_revision_unowned(
+            conn,
+            &expected.target_id,
+            expected
+                .pr_url
+                .as_deref()
+                .ok_or_else(|| OrderUpError::InvalidInput("Missing retained PR".into()))?,
+            expected.published_branch.as_deref().unwrap_or_default(),
+        )
+        .await?;
+
+        let has_quick_and_unresumed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM rounds WHERE run_id = ?1 AND attempt = ?2
+                AND head = ?3 AND kind = 'quick' AND outcome = 'pass')
+             AND NOT EXISTS (SELECT 1 FROM rounds WHERE run_id = ?1 AND attempt = ?2
+                AND kind IN ('pr_resume', 'review_revision'))",
+        )
+        .bind(&expected.id)
+        .bind(expected.attempt)
+        .bind(&expected.head)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if !has_quick_and_unresumed {
+            return Err(OrderUpError::Conflict(
+                "Missing passing quick check, already reviewed or already resumed.".into(),
+            ));
+        }
+
+        let review_rows: Vec<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT head, outcome, detail FROM rounds
+             WHERE run_id = ?1 AND attempt = ?2 AND kind = 'review'
+             ORDER BY id ASC",
+        )
+        .bind(&expected.id)
+        .bind(expected.attempt)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db_err)?;
+
+        match review_rows.as_slice() {
+            [] => {
+                if !expected.retained_review_interruption() {
+                    return Err(OrderUpError::InvalidInput(
+                        "Only a retained draft interrupted before a valid review response or after a verified infrastructure-only reviewer failure can resume verification."
+                            .into(),
+                    ));
+                }
+                Ok(PrResumeEligibility::RetainedReviewInterruption)
+            }
+            [(rev_head, rev_outcome, rev_detail)] => {
+                if rev_head.as_deref() != expected.head.as_deref()
+                    || rev_outcome.as_deref() != Some("escalate")
+                {
+                    return Err(OrderUpError::Conflict(
+                        "Missing passing quick check, already reviewed or already resumed.".into(),
+                    ));
+                }
+                let Some(detail) = rev_detail.as_deref() else {
+                    return Err(OrderUpError::Conflict(
+                        "Missing passing quick check, already reviewed or already resumed.".into(),
+                    ));
+                };
+                let Some(proof) =
+                    order_up_core::review_recovery::classify_reviewer_infra_escalation(detail)
+                else {
+                    return Err(OrderUpError::Conflict(
+                        "Only a verified infrastructure-only reviewer failure can resume verification on an already-reviewed draft."
+                            .into(),
+                    ));
+                };
+                Ok(PrResumeEligibility::VerifiedInfraEscalation(proof))
+            }
+            _ => Err(OrderUpError::Conflict(
+                "Missing passing quick check, already reviewed or already resumed.".into(),
+            )),
+        }
+    }
+
+    pub async fn check_pr_resume_eligibility(
+        &self,
+        pool: &sqlx::SqlitePool,
+        expected: &RunRow,
+    ) -> Result<PrResumeEligibility> {
+        let mut conn = pool.acquire().await.map_err(db_err)?;
+        self.ensure_run_admission(&mut conn, expected).await?;
+        self.evaluate_pr_resume_eligibility_conn(&mut conn, expected)
+            .await
+    }
+
     /// Recheck the retained candidate without creating a new coding attempt.
     /// The caller inspected GitHub outside the writer. Reject concurrent changes.
     pub async fn resume_pr_verification(
@@ -3386,6 +3606,7 @@ impl ControllerStore {
         conn: &mut SqliteConnection,
         expected: &RunRow,
         observer: Option<&crate::paseo_threads::ResumeObserver>,
+        action: PrResumeAction,
         now: OffsetDateTime,
     ) -> Result<()> {
         self.ensure_run_admission(conn, expected).await?;
@@ -3397,36 +3618,20 @@ impl ControllerStore {
             ));
         }
 
-        // A failed review response is recoverable. Never clear an owner's
-        // decision, a cancellation, a failed check or an actual review verdict.
-        if !expected.retained_review_interruption()
-            || expected.is_cancelled()
-            || expected.feedback_parent.is_some()
-            || !expected.stage_id.is_empty()
-            || expected.head.is_none()
-            || expected.tree.is_none()
-            || expected.base.is_none()
-            || expected.published_head.is_some()
-        {
-            return Err(OrderUpError::InvalidInput("Only a retained draft interrupted before a valid review response can resume verification.".into()));
-        }
-        let eligible: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM rounds WHERE run_id = ?1 AND attempt = ?2
-                AND head = ?3 AND kind = 'quick' AND outcome = 'pass')
-             AND NOT EXISTS (SELECT 1 FROM rounds WHERE run_id = ?1 AND attempt = ?2
-                AND kind IN ('review', 'pr_resume'))",
-        )
-        .bind(&expected.id)
-        .bind(expected.attempt)
-        .bind(&expected.head)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(db_err)?;
-        if !eligible {
-            return Err(OrderUpError::Conflict(
-                "Missing passing quick check, already reviewed or already resumed.".into(),
-            ));
-        }
+        // A failed review response or verified infrastructure-only reviewer
+        // checkout escalation is recoverable once. Never clear an owner's
+        // decision, a cancellation, a failed check or a substantive review verdict.
+        let eligibility = self
+            .evaluate_pr_resume_eligibility_conn(conn, expected)
+            .await?;
+        let resume_detail = match &eligibility {
+            PrResumeEligibility::RetainedReviewInterruption => json!({"action": action}),
+            PrResumeEligibility::VerifiedInfraEscalation(proof) => json!({
+                "action": action,
+                "reason": "verified_reviewer_infra_escalation",
+                "kind": proof.kind().as_str(),
+            }),
+        };
         let stamp = format_utc_seconds(now);
         self.record_round(
             conn,
@@ -3439,11 +3644,19 @@ impl ControllerStore {
                 started: stamp.clone(),
                 finished: Some(stamp),
                 outcome: Some("queued".into()),
-                detail: None,
+                detail: Some(resume_detail.to_string()),
                 reviewer_provider: None,
             },
         )
         .await?;
+        // Invalidate pre-resume intra-run verifier stage receipts so post-resume
+        // verification must re-execute instead of replaying pre-resume passes.
+        sqlx::query("DELETE FROM verifier_stage_receipts WHERE run_id = ? AND attempt = ?")
+            .bind(&expected.id)
+            .bind(expected.attempt)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
         crate::paseo_threads::record_pr_resume(conn, expected, observer, now).await?;
         self.record_run_event(
             conn,
@@ -6203,6 +6416,23 @@ impl ControllerStore {
         Ok(map)
     }
 
+    pub async fn has_pr_resume(
+        &self,
+        pool: &sqlx::SqlitePool,
+        run_id: &str,
+        attempt: i64,
+    ) -> Result<bool> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM rounds WHERE run_id = ? AND attempt = ? AND kind = 'pr_resume')",
+        )
+        .bind(run_id)
+        .bind(attempt)
+        .fetch_one(pool)
+        .await
+        .map_err(db_err)?;
+        Ok(exists)
+    }
+
     pub async fn full_verification_pass_detail(
         &self,
         pool: &sqlx::SqlitePool,
@@ -6210,19 +6440,32 @@ impl ControllerStore {
         attempt: i64,
         head: &str,
     ) -> Result<Option<String>> {
-        let detail: Option<String> = sqlx::query_scalar(
-            "SELECT detail FROM rounds
-             WHERE run_id = ? AND attempt = ? AND round = 1 AND kind = 'full' AND outcome = 'pass' AND head = ?
+        let resume_floor: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(id), 0) FROM rounds
+             WHERE run_id = ? AND attempt = ? AND kind = 'pr_resume'",
+        )
+        .bind(run_id)
+        .bind(attempt)
+        .fetch_one(pool)
+        .await
+        .map_err(db_err)?;
+        let latest: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT outcome, detail FROM rounds
+             WHERE run_id = ? AND attempt = ? AND round = 1 AND kind = 'full' AND head = ? AND id > ?
              ORDER BY id DESC LIMIT 1",
         )
         .bind(run_id)
         .bind(attempt)
         .bind(head)
+        .bind(resume_floor)
         .fetch_optional(pool)
         .await
-        .map_err(db_err)?
-        .flatten();
-        Ok(detail)
+        .map_err(db_err)?;
+        Ok(latest.and_then(|(outcome, detail)| {
+            (outcome.as_deref() == Some("pass"))
+                .then_some(detail)
+                .flatten()
+        }))
     }
 
     pub async fn passing_review_detail(
@@ -6232,19 +6475,32 @@ impl ControllerStore {
         attempt: i64,
         head: &str,
     ) -> Result<Option<String>> {
-        let detail: Option<String> = sqlx::query_scalar(
-            "SELECT detail FROM rounds
-             WHERE run_id = ? AND attempt = ? AND kind = 'review' AND outcome = 'pass' AND head = ?
+        let resume_floor: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(id), 0) FROM rounds
+             WHERE run_id = ? AND attempt = ? AND kind = 'pr_resume'",
+        )
+        .bind(run_id)
+        .bind(attempt)
+        .fetch_one(pool)
+        .await
+        .map_err(db_err)?;
+        let latest: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT outcome, detail FROM rounds
+             WHERE run_id = ? AND attempt = ? AND kind = 'review' AND head = ? AND id > ?
              ORDER BY id DESC LIMIT 1",
         )
         .bind(run_id)
         .bind(attempt)
         .bind(head)
+        .bind(resume_floor)
         .fetch_optional(pool)
         .await
-        .map_err(db_err)?
-        .flatten();
-        Ok(detail)
+        .map_err(db_err)?;
+        Ok(latest.and_then(|(outcome, detail)| {
+            (outcome.as_deref() == Some("pass"))
+                .then_some(detail)
+                .flatten()
+        }))
     }
 
     /// Reads persisted round records and verifier execution inputs/results for

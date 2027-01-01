@@ -9,20 +9,13 @@
 
 use order_up_adapters::github::{LandingPrInfo, PullRequestState};
 use order_up_core::forge::PrRef;
-use order_up_core::lessons::{
-    pr_review_inputs, pr_revise_inputs, ORDER_UP_BRANCH_PREFIX, PR_REVIEW_TASK,
-};
-use order_up_core::model::RunRow;
-use order_up_db::ACTIVE_STAGES;
+use order_up_core::lessons::ORDER_UP_BRANCH_PREFIX;
 
 /// Appended to every rejection so the assistant knows the supported fallback.
 pub const FRESH_RUN_HINT: &str =
     "Queue a normal run off the target branch instead (omit kind=\"revise\").";
 
-/// Normalize a GitHub PR URL for comparisons (case-insensitive, no trailing slash).
-pub fn normalize_pr_url(url: &str) -> String {
-    url.trim().trim_end_matches('/').to_ascii_lowercase()
-}
+pub use order_up_db::controller_store::{conflicting_revision_owner, normalize_pr_url};
 
 /// Parse a GitHub PR in the configured repository. Each caller decides which
 /// PR number to check or retain.
@@ -88,49 +81,6 @@ pub fn check_revisable_pr(
     Ok(())
 }
 
-/// Find an in-flight run that already owns the pull request or its branch.
-///
-/// Runs parked in `pr_open` only observe the PR (CI, owner reviews, merge) and
-/// tolerate new commits, so they do not block a revision. Read-only
-/// `pr-review` runs never push and also do not block. Any other active run
-/// with the same PR URL, the same published branch on the same target, or a
-/// queued `pr-revise` for the same PR owns it.
-pub fn conflicting_revision_owner<'a>(
-    runs: &'a [RunRow],
-    exclude_run_id: Option<&str>,
-    target_id: &str,
-    pr_url: &str,
-    head_branch: &str,
-) -> Option<&'a RunRow> {
-    let wanted = normalize_pr_url(pr_url);
-    runs.iter().find(|r| {
-        if exclude_run_id == Some(r.id.as_str())
-            || r.stage == "pr_open"
-            || !ACTIVE_STAGES.contains(&r.stage.as_str())
-            || r.is_cancelled()
-        {
-            return false;
-        }
-        let task_spec = r.task_spec.as_deref();
-        if pr_review_inputs(task_spec).is_some()
-            || order_up_core::lessons::run_task_kind(task_spec).as_deref() == Some(PR_REVIEW_TASK)
-        {
-            return false;
-        }
-        let same_url = r
-            .pr_url
-            .as_deref()
-            .is_some_and(|u| normalize_pr_url(u) == wanted);
-        let same_branch =
-            r.target_id == target_id && r.published_branch.as_deref() == Some(head_branch);
-        let queued_revise = pr_revise_inputs(task_spec).is_some_and(|rv| {
-            normalize_pr_url(&rv.pr_url) == wanted
-                || (r.target_id == target_id && rv.head_branch == head_branch)
-        });
-        same_url || same_branch || queued_revise
-    })
-}
-
 /// Coder prompt section for a `pr-revise` run.
 pub fn format_revise_prompt_section(
     pr_number: u64,
@@ -164,6 +114,8 @@ pub fn format_revise_prompt_section(
 mod tests {
     use super::*;
     use order_up_adapters::github::LandingChecksSummary;
+    use order_up_core::lessons::PR_REVIEW_TASK;
+    use order_up_core::model::RunRow;
     use serde_json::json;
 
     const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
