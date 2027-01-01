@@ -373,6 +373,8 @@ struct HostedReviewJobBind {
     token_hash: Option<String>,
 }
 
+type HostedReviewBindSlots = Arc<[std::sync::Mutex<Option<HostedReviewJobBind>>]>;
+
 impl HostedReviewJobBind {
     /// Withdraw a failed or cancelled review unit's binding: remove any unused
     /// pending nonce, stop a started direct sandbox (or mark an in-flight start
@@ -8032,6 +8034,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             }];
                             let mut review_workspace_slot: Option<String> = None;
                             let mut review_checkouts: Vec<crate::cook::Checkout> = Vec::new();
+                            let mut active_review_binds: Option<HostedReviewBindSlots> = None;
 
                             let (verify_res, review_res, verif_elapsed_u64) = {
                                 let verify_fut = self.run_verification_phase(
@@ -8051,6 +8054,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                         Some(&mut active_review_sessions),
                                         Some(&mut review_workspace_slot),
                                         Some(&mut review_checkouts),
+                                        Some(&mut active_review_binds),
                                         review_cancel.clone(),
                                     )
                                     .instrument(tracing::info_span!("run.review", run_id = %run.id, attempt = run.attempt)),
@@ -8146,6 +8150,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                         &active_review_sessions,
                                         review_workspace_slot.as_deref(),
                                         &mut review_checkouts,
+                                        active_review_binds.as_ref(),
                                         "cancelled",
                                     )
                                     .await;
@@ -8253,6 +8258,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                                 &active_review_sessions,
                                                 review_workspace_slot.as_deref(),
                                                 &mut review_checkouts,
+                                                active_review_binds.as_ref(),
                                                 "ci_failed",
                                             )
                                             .await;
@@ -8298,6 +8304,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                                 &active_review_sessions,
                                                 review_workspace_slot.as_deref(),
                                                 &mut review_checkouts,
+                                                active_review_binds.as_ref(),
                                                 "verify_error",
                                             )
                                             .await;
@@ -8374,6 +8381,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                             &active_review_sessions,
                                             review_workspace_slot.as_deref(),
                                             &mut review_checkouts,
+                                            active_review_binds.as_ref(),
                                             "review_error",
                                         )
                                         .await;
@@ -9239,6 +9247,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         active_sessions: Option<&mut Vec<ActiveReviewSession>>,
         workspace_slot: Option<&mut Option<String>>,
         external_checkouts: Option<&mut Vec<crate::cook::Checkout>>,
+        external_binds: Option<&mut Option<HostedReviewBindSlots>>,
         cancel: CancellationToken,
     ) -> Result<FreshReviewOutcome> {
         let run_uuid = Uuid::parse_str(&run.id).unwrap_or_else(|_| Uuid::new_v4());
@@ -9258,6 +9267,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 plan,
                 active_sessions,
                 workspace_slot,
+                external_binds,
                 cancel,
                 checkouts,
                 &mut tracked_review_sessions,
@@ -9300,6 +9310,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         plan: &FreshReviewPlan,
         mut active_sessions: Option<&mut Vec<ActiveReviewSession>>,
         workspace_slot: Option<&mut Option<String>>,
+        external_binds: Option<&mut Option<HostedReviewBindSlots>>,
         cancel: CancellationToken,
         checkouts: &mut Vec<crate::cook::Checkout>,
         tracked_review_sessions: &mut Vec<Uuid>,
@@ -9801,10 +9812,12 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let session_states: Arc<[AtomicU8]> = (0..upfront_sessions.len())
             .map(|_| AtomicU8::new(ReviewSessionTerminal::None as u8))
             .collect();
-        let bind_slots: Arc<[std::sync::Mutex<Option<HostedReviewJobBind>>]> = (0
-            ..upfront_sessions.len())
+        let bind_slots: HostedReviewBindSlots = (0..upfront_sessions.len())
             .map(|_| std::sync::Mutex::new(None))
             .collect();
+        if let Some(slot) = external_binds {
+            *slot = Some(Arc::clone(&bind_slots));
+        }
         let bind_ctx = Arc::new(ReviewBindContext {
             config: self.config.clone(),
             db: self.db.clone(),
@@ -12080,6 +12093,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
 
     /// Best-effort stop + archive of any in-flight review session(s) when a parallel
     /// verification fails or cancels before review returns.
+    #[allow(clippy::too_many_arguments)]
     async fn cleanup_cancelled_review_sessions(
         &self,
         run: &RunRow,
@@ -12087,8 +12101,22 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         sessions: &[ActiveReviewSession],
         workspace_id: Option<&str>,
         checkouts: &mut Vec<crate::cook::Checkout>,
+        binds: Option<&HostedReviewBindSlots>,
         reason: &str,
     ) {
+        if let Some(bind_slots) = binds {
+            for slot in bind_slots.iter() {
+                let leftover = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(bind) = leftover {
+                    bind.withdraw(
+                        &self.job_binds,
+                        self.direct_sandbox_manager.as_ref(),
+                        &self.db,
+                    )
+                    .await;
+                }
+            }
+        }
         let inventory = self.paseo.review_inventory().await.ok().unwrap_or_default();
         let run_uuid_str = run_uuid.to_string();
         for active in sessions {
@@ -12183,7 +12211,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     )
                     .await?;
                 match self
-                    .execute_fresh_review(run, base, head, &repo, &plan, None, None, None, cancel)
+                    .execute_fresh_review(
+                        run, base, head, &repo, &plan, None, None, None, None, cancel,
+                    )
                     .instrument(
                         tracing::info_span!("run.review", run_id = %run.id, attempt = run.attempt),
                     )
@@ -14944,9 +14974,40 @@ diff --git a/src/lib.rs b/src/lib.rs
                 assert_eq!(spec.args.first().map(String::as_str), Some("issue"));
                 let binding: serde_json::Value =
                     serde_json::from_slice(spec.stdin.as_deref().unwrap()).unwrap();
-                assert_eq!(binding["read_only"], true);
-                assert_eq!(binding["isolated"], true);
-                assert!(binding.get("ingest_token").is_none());
+                // Only the issuance binding goes to the signer. Review policy
+                // and telemetry credentials belong to the direct manager request.
+                let keys: std::collections::BTreeSet<_> = binding
+                    .as_object()
+                    .expect("issuance binding")
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                assert_eq!(
+                    keys,
+                    std::collections::BTreeSet::from([
+                        "producer",
+                        "chat_owner",
+                        "relay",
+                        "namespace",
+                        "channel_id",
+                        "thread_root",
+                        "repository",
+                        "attempt_number",
+                        "scope",
+                    ])
+                );
+                for field in [
+                    "read_only",
+                    "isolated",
+                    "review_pr",
+                    "ingest_url",
+                    "ingest_token",
+                ] {
+                    assert!(
+                        binding.get(field).is_none(),
+                        "unexpected signing field {field}"
+                    );
+                }
                 let owner = "7".repeat(64);
                 let issued = serde_json::json!({
                     "owner": owner, "producer": binding["producer"], "scope": binding["scope"],
@@ -15144,8 +15205,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             &mut unsigned_prompt,
         )
         .await
-        .err()
-        .expect("ingest-only launches cannot provide Git review");
+        .expect_err("ingest-only launches cannot provide Git review");
         assert!(denied.to_string().contains("requires signed job scope"));
         assert_eq!(unsigned_prompt, "Review");
         assert!(manager.started.lock().unwrap().is_empty());

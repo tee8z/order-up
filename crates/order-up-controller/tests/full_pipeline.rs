@@ -25946,6 +25946,42 @@ async fn exercise_infra_recovery(action: &str, policy: &str) {
     .await
     .unwrap();
 
+    // Seed a pre-resume verifier stage receipt to prove `resume_pr` invalidates it
+    // and forces fresh post-resume verification rather than replaying stale receipts.
+    h.db.record_verifier_stage_receipt(order_up_db::RecordVerifierStageReceiptRequest {
+        run_id: id.clone(),
+        attempt: run.attempt,
+        head: head.clone(),
+        tree: run.tree.clone().unwrap_or_else(|| head.clone()),
+        stage_hash: run
+            .stage_hash
+            .clone()
+            .unwrap_or_else(|| "pre-resume-hash".into()),
+        phase: "verification".into(),
+        stage_name: "default".into(),
+        inputs_digest: "pre-resume-digest".into(),
+        outcome: "pass".into(),
+        duration_ms: Some(10),
+        execution_id: None,
+        recorded_at: None,
+    })
+    .await
+    .unwrap();
+
+    let before_resume =
+        h.db.list_verifier_stage_receipts(
+            &id,
+            &head,
+            run.tree.as_deref().unwrap_or(head.as_str()),
+            run.stage_hash.as_deref().unwrap_or("pre-resume-hash"),
+            "verification",
+        )
+        .await
+        .unwrap();
+    assert!(before_resume
+        .iter()
+        .any(|receipt| receipt.inputs_digest == "pre-resume-digest"));
+
     // 2. The explicit action succeeds once and preserves the original review.
     let resumed = h
         .controller
@@ -25954,6 +25990,19 @@ async fn exercise_infra_recovery(action: &str, policy: &str) {
         .unwrap();
     assert_eq!(resumed["status"], "verification_queued");
     assert_eq!(resumed["head"], head);
+    assert!(
+        h.db.list_verifier_stage_receipts(
+            &id,
+            &head,
+            run.tree.as_deref().unwrap_or(head.as_str()),
+            run.stage_hash.as_deref().unwrap_or("pre-resume-hash"),
+            "verification",
+        )
+        .await
+        .unwrap()
+        .is_empty(),
+        "resume_pr must clear pre-resume verifier_stage_receipts"
+    );
 
     // Resume wins first. Bypass the controller preflight to exercise the
     // writer transaction used by an already in-flight revision admission.
@@ -27508,6 +27557,23 @@ async fn dequeue_with_legacy_failure() -> (TestHarness, String, String, i64) {
 #[tokio::test]
 async fn paseo_recovers_a_legacy_dequeued_pr_idempotently_without_new_runs_or_prs() {
     let (h, run, head, id) = dequeue_with_legacy_failure().await;
+    // Review-mode dequeued recovery where live PR head matches controller `rebased_head`
+    // (distinct from `run.head`) must still permit `merge_pr` in `pr_status`.
+    let pre_status = h
+        .controller
+        .handle_rpc(json!({"action": "pr_status", "run_id": run}))
+        .await
+        .unwrap();
+    let pre_permitted: Vec<&str> = pre_status["permitted_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        pre_permitted.contains(&"merge_pr"),
+        "review-mode dequeued recovery must keep merge_pr permitted in pr_status: {pre_status}"
+    );
     let prs_before = h.github.created_prs.lock().unwrap().len();
     let runs_before =
         h.db.runs_in_stages(order_up_db::ACTIVE_STAGES)

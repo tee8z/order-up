@@ -3646,6 +3646,14 @@ impl ControllerStore {
             },
         )
         .await?;
+        // Invalidate pre-resume intra-run verifier stage receipts so post-resume
+        // verification must re-execute instead of replaying pre-resume passes.
+        sqlx::query("DELETE FROM verifier_stage_receipts WHERE run_id = ? AND attempt = ?")
+            .bind(&expected.id)
+            .bind(expected.attempt)
+            .execute(&mut *conn)
+            .await
+            .map_err(db_err)?;
         crate::paseo_threads::record_pr_resume(conn, expected, observer, now).await?;
         self.record_run_event(
             conn,

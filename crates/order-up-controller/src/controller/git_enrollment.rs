@@ -2463,12 +2463,12 @@ impl Controller {
         if let Some(denial) = buzz_review_denial {
             return Some(denial.clone());
         }
-        if mode == PaseoPrTargetMode::PersonOnlyApproval && run.stage != "pr_open" {
+        if run.stage != "pr_open" {
             return Some(PolicyDenialDetail {
                 code: "stage_not_pr_open",
                 bound: "run.stage".to_owned(),
                 reason: format!(
-                    "Approval targets cannot merge via merge_pr from stage `{}`; only an eligible reviewed PR in pr_open can be approved and enqueued.",
+                    "Run in stage `{}` cannot be merged via merge_pr; only an eligible reviewed PR in pr_open can be enqueued.",
                     run.stage
                 ),
                 required_actor: "operator",
@@ -2515,40 +2515,22 @@ impl Controller {
                 },
             });
         }
-        if mode == PaseoPrTargetMode::PersonOnlyApproval {
-            let repo = pr_ref.repo().path().as_str();
-            let number = pr_ref.number();
-            let latest_entry = match land_entry_lookup {
-                Ok(entry) => entry,
-                Err(()) => return Some(land_queue_lookup_failed_denial()),
-            };
-            if let Some(entry) = latest_entry.filter(|entry| {
-                entry.run_id.as_deref() == Some(run.id.as_str())
-                    && entry.queued_head == head
-                    && entry.state == order_up_core::land_queue::LandQueueState::Dequeued
-            }) {
-                return self
-                    .evaluate_dequeued_recovery_denial(entry, profile, url, pr)
-                    .await;
-            }
-            if !live_pr_matches_run_head(pr, run, profile, url, pr_ref.number(), &head, false) {
-                return Some(PolicyDenialDetail {
-                    code: "stale_revision",
-                    bound: "pr.head".to_owned(),
-                    reason: "PR head or branch changed from the reviewed commit.".to_owned(),
-                    required_actor: "operator",
-                    next_action: "enqueue_fresh_run",
-                });
-            }
-            let entries_lookup = self
-                .deps
-                .db
-                .read_handle()
-                .list_land_queue(Some(repo), Some(number), None, false, 1)
+        let repo = pr_ref.repo().path().as_str();
+        let number = pr_ref.number();
+        let latest_entry = match land_entry_lookup {
+            Ok(entry) => entry,
+            Err(()) => return Some(land_queue_lookup_failed_denial()),
+        };
+        if let Some(entry) = latest_entry.filter(|entry| {
+            entry.run_id.as_deref() == Some(run.id.as_str())
+                && entry.queued_head == head
+                && entry.state == order_up_core::land_queue::LandQueueState::Dequeued
+        }) {
+            return self
+                .evaluate_dequeued_recovery_denial(entry, profile, url, pr)
                 .await;
-            return land_queue_entries_denial(entries_lookup, &run.id, &head);
         }
-        if !live_pr_matches_run_head(pr, run, profile, url, pr_ref.number(), &head, false) {
+        if !live_pr_matches_run_head(pr, run, profile, url, number, &head, false) {
             return Some(PolicyDenialDetail {
                 code: "stale_revision",
                 bound: "pr.head".to_owned(),
@@ -2556,6 +2538,15 @@ impl Controller {
                 required_actor: "operator",
                 next_action: "enqueue_fresh_run",
             });
+        }
+        if mode == PaseoPrTargetMode::PersonOnlyApproval {
+            let entries_lookup = self
+                .deps
+                .db
+                .read_handle()
+                .list_land_queue(Some(repo), Some(number), None, false, 1)
+                .await;
+            return land_queue_entries_denial(entries_lookup, &run.id, &head);
         }
         None
     }

@@ -670,6 +670,25 @@ impl HttpDirectSandboxManagerClient {
                 ));
             }
         }
+        if req.job_events.read_only
+            && (!req.job_events.isolated
+                || req.job_events.allow_open_revision
+                || req.job_events.revision.is_some()
+                || req.job_events.repository.is_none())
+        {
+            return Err(AdapterError::refused(
+                None,
+                "read-only review direct job requires isolated=true, repository, and no write grants",
+            ));
+        }
+        if let Some(ref pin) = req.job_events.review_pr {
+            if !req.job_events.read_only || !pin.is_valid() {
+                return Err(AdapterError::refused(
+                    None,
+                    "review_pr requires read_only=true and a valid PR number + 40-hex lowercase SHA",
+                ));
+            }
+        }
         let has_http_ingest = req
             .job_events
             .ingest_url
@@ -5715,6 +5734,7 @@ mod tests {
             assert_eq!(issued_binding.repository, "voltagecloud/ghost-kitchen");
             assert_eq!(issued_binding.scope.project, "ghost-kitchen");
         }
+        HttpDirectSandboxManagerClient::validate_start_request(&signed_req).unwrap();
         let wire_payload = serde_json::to_value(&signed_req).unwrap();
         let direct_events: GhostKitchenDirectJobEvents =
             serde_json::from_value(wire_payload["job_events"].clone())
@@ -5784,6 +5804,17 @@ mod tests {
                 sign_direct_job(&runner, &cfg, &mut rejected).await.is_err(),
                 "expected sign_direct_job rejection"
             );
+            // Exercise the manager boundary with a grant so rejection
+            // depends on the malformed review scope, not a missing signature.
+            rejected
+                .job_events
+                .owner
+                .clone_from(&signed_req.job_events.owner);
+            rejected
+                .job_events
+                .grant
+                .clone_from(&signed_req.job_events.grant);
+            assert!(HttpDirectSandboxManagerClient::validate_start_request(&rejected).is_err());
         }
         assert!(
             runner.calls.lock().unwrap().is_empty(),
