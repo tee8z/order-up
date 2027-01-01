@@ -143,6 +143,24 @@ pub const CORRUPT_EXPEDITER_LEDGER_MESSAGE: &str =
 /// from `attention_count` unless it errors or requests a permission.
 pub const EXPEDITER_PASEO_ROLE: &str = "workstream-expediter";
 
+/// Structured `attempt_events.source` value for bounded Expediter stall-inspection notes.
+pub const EXPEDITER_STALL_INSPECT_SOURCE: &str = "controller";
+/// Structured `attempt_events.kind` value for bounded Expediter stall-inspection notes.
+pub const EXPEDITER_STALL_INSPECT_KIND: &str = "note";
+/// Structured `attempt_events.tool_name` value for bounded Expediter stall-inspection notes.
+pub const EXPEDITER_STALL_INSPECT_TOOL_NAME: &str = "expediter_stall_inspect";
+/// Structured `attempt_events.status` value for bounded Expediter stall-inspection notes.
+pub const EXPEDITER_STALL_INSPECT_STATUS: &str = "inspected";
+/// Prefix for deterministic `attempt_events.source_event_id` values emitted by
+/// bounded Expediter stall-inspection notes (`<prefix><64-hex>` = 91 ASCII chars,
+/// strictly under `MAX_EVENT_SOURCE_ID_CHARS = 256` with zero truncation collisions).
+pub const EXPEDITER_STALL_INSPECT_EVENT_PREFIX: &str = "expediter:stall-inspect:v1:";
+/// Fixed factual prefix for bounded Expediter stall-inspection note summaries.
+pub const EXPEDITER_STALL_INSPECT_SUMMARY_PREFIX: &str = "Expediter stall inspection:";
+/// Strict upper bound (in UTF-8 characters) for a valid factual Expediter
+/// stall-inspection note summary (far below `MAX_EVENT_SUMMARY_CHARS = 2048`).
+pub const MAX_EXPEDITER_STALL_NOTE_CHARS: usize = 512;
+
 const DEFAULT_SWEEP_INTERVAL_SECS: u64 = 300;
 const MIN_SWEEP_INTERVAL_SECS: u64 = 60;
 const MAX_SWEEP_INTERVAL_SECS: u64 = 3_600;
@@ -183,7 +201,7 @@ const MAX_RECENT_PROPOSALS: usize = 100;
 /// Maximum persisted active-mode action outcome records retained in
 /// `settings["workstream_expediter"].recent_actions`.
 pub const MAX_RECENT_ACTIONS: usize = 30;
-const MAX_COOLDOWN_ENTRIES: usize = 500;
+pub const MAX_COOLDOWN_ENTRIES: usize = 500;
 const MAX_TRACKED_RUNS: usize = 500;
 
 /// Minimum freshness window (seconds) for aggregate `/api/v1/summary` Expediter
@@ -2382,6 +2400,28 @@ pub struct RunDriveInput {
 }
 
 impl RunDriveInput {
+    /// Local observation only. A proposal to contact a worker requires separate authority.
+    pub fn eligible_for_stall_inspection(&self, cfg: &ExpediterConfig, now_nanos: i128) -> bool {
+        if self.stage != "coding"
+            || self.cancel
+            || self.updated_invalid
+            || self.in_active_land_queue
+            || self.has_active_revise_run
+            || self.unknown_write_outcome
+            || self.assigned_worker.is_none()
+            || !matches!(self.question_evidence, PendingQuestionEvidence::None)
+        {
+            return false;
+        }
+        let Some(updated) = self.updated_nanos else {
+            return false;
+        };
+        let age = now_nanos.saturating_sub(updated);
+        age >= i128::from(cfg.stall_threshold_secs) * 1_000_000_000
+            && classify_run_drive_state(self, &self.question_evidence, false).0
+                == ThreadDriveState::Driving
+    }
+
     fn has_future_pr_evidence(&self, now_nanos: i128) -> bool {
         self.ci_observed_nanos.is_some_and(|t| t > now_nanos)
             || self.ci_failed_latest_nanos.is_some_and(|t| t > now_nanos)
@@ -2883,6 +2923,109 @@ pub fn proposal_fingerprint(
     h.update(b"\0");
     h.update(anchor.as_bytes());
     hex::encode(h.finalize())
+}
+
+/// Bounded, unambiguous SHA-256 episode digest for one Expediter stall
+/// inspection over exact `(run_id, attempt, stage, updated_nanos,
+/// worker_agent_id, session_uuid, session_finished_nanos,
+/// latest_worker_progress_nanos)`.
+///
+/// Uses length-prefixed big-endian canonical framing so arbitrarily long worker
+/// or session identities (even exceeding `MAX_EVENT_SOURCE_ID_CHARS = 256`) and
+/// single-nanosecond timestamp shifts never collide or truncate.
+#[allow(clippy::too_many_arguments)]
+pub fn expediter_stall_episode_digest(
+    run_id: &str,
+    attempt: i64,
+    stage: &str,
+    updated_nanos: i128,
+    worker_agent_id: &str,
+    session_uuid: &str,
+    session_finished_nanos: Option<i128>,
+    latest_worker_progress_nanos: Option<i128>,
+) -> String {
+    let mut h = Sha256::new();
+    let feed_str = |hasher: &mut Sha256, s: &str| {
+        hasher.update((s.len() as u64).to_be_bytes());
+        hasher.update(s.as_bytes());
+    };
+    let feed_opt_nanos = |hasher: &mut Sha256, opt: Option<i128>| match opt {
+        None => hasher.update([0u8]),
+        Some(ns) => {
+            hasher.update([1u8]);
+            hasher.update(ns.to_be_bytes());
+        }
+    };
+    h.update(b"order-up:expediter:stall-inspect:v1\0");
+    feed_str(&mut h, run_id);
+    h.update(attempt.to_be_bytes());
+    feed_str(&mut h, stage);
+    h.update(updated_nanos.to_be_bytes());
+    feed_str(&mut h, worker_agent_id);
+    feed_str(&mut h, session_uuid);
+    feed_opt_nanos(&mut h, session_finished_nanos);
+    feed_opt_nanos(&mut h, latest_worker_progress_nanos);
+    hex::encode(h.finalize())
+}
+
+/// Deterministic `attempt_events.source_event_id` for one stall-inspection
+/// episode (`"expediter:stall-inspect:v1:<64-hex>"`, always 91 ASCII chars).
+pub fn expediter_stall_source_event_id(episode_digest: &str) -> String {
+    format!("{EXPEDITER_STALL_INSPECT_EVENT_PREFIX}{episode_digest}")
+}
+
+/// Verified controller-side facts rendered into one bounded Expediter
+/// stall-inspection `attempt_events` note. Deliberately omits all raw worker
+/// stdout, prompts, and run summaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpediterStallInspectionNoteParams<'a> {
+    pub stage: &'a str,
+    pub attempt: i64,
+    pub worker_agent_id: &'a str,
+    pub session_uuid: &'a str,
+    pub session_status: &'a str,
+    pub silent_secs: i64,
+    pub threshold_secs: u64,
+    pub worker_event_count: usize,
+    pub session_finished_nanos: Option<i128>,
+    pub latest_worker_progress_nanos: Option<i128>,
+}
+
+fn clip_stall_note_identity(raw: &str) -> String {
+    const MAX_DISPLAY_ID_CHARS: usize = 48;
+    let total_chars = raw.chars().count();
+    if total_chars <= MAX_DISPLAY_ID_CHARS {
+        raw.to_owned()
+    } else {
+        let prefix: String = raw.chars().take(MAX_DISPLAY_ID_CHARS).collect();
+        format!("{prefix}..len={total_chars}")
+    }
+}
+
+fn format_opt_utc_nanos_for_note(opt: Option<i128>) -> String {
+    opt.and_then(|ns| OffsetDateTime::from_unix_timestamp_nanos(ns).ok())
+        .and_then(crate::try_format_utc_rfc3339)
+        .unwrap_or_else(|| "none".to_owned())
+}
+
+/// Renders one factual, strictly bounded `controller/note` summary for an
+/// Expediter stall-inspection episode without including raw worker output.
+pub fn render_expediter_stall_inspection_note(
+    params: &ExpediterStallInspectionNoteParams<'_>,
+) -> String {
+    let display_worker = clip_stall_note_identity(params.worker_agent_id);
+    let display_session = clip_stall_note_identity(params.session_uuid);
+    let last_progress = format_opt_utc_nanos_for_note(params.latest_worker_progress_nanos);
+    let session_finished = format_opt_utc_nanos_for_note(params.session_finished_nanos);
+    let silent = params.silent_secs.max(0);
+    format!(
+        "{EXPEDITER_STALL_INSPECT_SUMMARY_PREFIX} stage={} attempt={} worker={display_worker} session_id={display_session} session={} silent={silent}s threshold={}s worker_events={} last_worker_progress={last_progress} session_finished={session_finished} (read-only note; no worker nudge sent).",
+        params.stage,
+        params.attempt,
+        params.session_status,
+        params.threshold_secs,
+        params.worker_event_count,
+    )
 }
 
 /// Sweep evaluation clock accepted by [`evaluate_expediter_sweep`]: accepts
@@ -5671,5 +5814,164 @@ mod tests {
         assert_eq!(separate_plan.drive_counts.waiting_external, 1);
         assert_eq!(separate_plan.proposals.len(), 1);
         assert_eq!(separate_plan.proposals[0].run_id, "obs-cur");
+    }
+
+    #[test]
+    fn stall_inspection_episode_identity_preserves_nanos_and_avoids_truncation_collisions() {
+        let base_ns: i128 = 1_767_000_000_000_000_000;
+        let d_base = expediter_stall_episode_digest(
+            "run-1", 1, "coding", base_ns, "worker-a", "sess-1", None, None,
+        );
+        assert_eq!(d_base.len(), 64);
+        assert!(d_base
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+        // 1ns drift in `updated_nanos` produces a distinct episode digest.
+        let d_ns = expediter_stall_episode_digest(
+            "run-1",
+            1,
+            "coding",
+            base_ns + 1,
+            "worker-a",
+            "sess-1",
+            None,
+            None,
+        );
+        assert_ne!(d_base, d_ns);
+
+        // Same-agent session replacement (`sess-1` -> `sess-2`) and retained
+        // `session_finished_nanos` each produce distinct episode digests.
+        let d_sess2 = expediter_stall_episode_digest(
+            "run-1", 1, "coding", base_ns, "worker-a", "sess-2", None, None,
+        );
+        let d_fin = expediter_stall_episode_digest(
+            "run-1",
+            1,
+            "coding",
+            base_ns,
+            "worker-a",
+            "sess-1",
+            Some(base_ns + 100),
+            None,
+        );
+        assert_ne!(d_base, d_sess2);
+        assert_ne!(d_base, d_fin);
+
+        // `None` vs `Some(0)` vs `Some(ns)` vs `Some(ns + 1)` are all distinct.
+        let d_zero = expediter_stall_episode_digest(
+            "run-1",
+            1,
+            "coding",
+            base_ns,
+            "worker-a",
+            "sess-1",
+            None,
+            Some(0),
+        );
+        let d_prog = expediter_stall_episode_digest(
+            "run-1",
+            1,
+            "coding",
+            base_ns,
+            "worker-a",
+            "sess-1",
+            None,
+            Some(base_ns + 500_000_000),
+        );
+        let d_prog_1ns = expediter_stall_episode_digest(
+            "run-1",
+            1,
+            "coding",
+            base_ns,
+            "worker-a",
+            "sess-1",
+            None,
+            Some(base_ns + 500_000_001),
+        );
+        assert_ne!(d_base, d_zero);
+        assert_ne!(d_zero, d_prog);
+        assert_ne!(d_prog, d_prog_1ns);
+
+        // Long worker & session IDs exceeding `MAX_EVENT_SOURCE_ID_CHARS` (256) that differ
+        // only past byte 280 produce distinct fixed-length 91-char source_event_ids.
+        let long_a = format!("{}-a", "w".repeat(300));
+        let long_b = format!("{}-b", "w".repeat(300));
+        let long_sess_a = format!("{}-sa", "s".repeat(300));
+        let long_sess_b = format!("{}-sb", "s".repeat(300));
+        let id_a = expediter_stall_source_event_id(&expediter_stall_episode_digest(
+            "run-1",
+            1,
+            "coding",
+            base_ns,
+            &long_a,
+            &long_sess_a,
+            None,
+            None,
+        ));
+        let id_b = expediter_stall_source_event_id(&expediter_stall_episode_digest(
+            "run-1",
+            1,
+            "coding",
+            base_ns,
+            &long_b,
+            &long_sess_a,
+            None,
+            None,
+        ));
+        let id_c = expediter_stall_source_event_id(&expediter_stall_episode_digest(
+            "run-1",
+            1,
+            "coding",
+            base_ns,
+            &long_a,
+            &long_sess_b,
+            None,
+            None,
+        ));
+        assert_eq!(id_a.len(), 91);
+        assert_eq!(id_b.len(), 91);
+        assert_eq!(id_c.len(), 91);
+        assert!(id_a.len() < 256);
+        assert_ne!(id_a, id_b);
+        assert_ne!(id_a, id_c);
+        assert!(id_a.starts_with(EXPEDITER_STALL_INSPECT_EVENT_PREFIX));
+
+        // Length-prefixed framing prevents boundary concatenation collisions.
+        let f1 = expediter_stall_episode_digest("ab", 1, "c", base_ns, "w", "s", None, None);
+        let f2 = expediter_stall_episode_digest("a", 1, "bc", base_ns, "w", "s", None, None);
+        assert_ne!(f1, f2);
+
+        // Rendered note stays strictly factual, bounded (<= MAX_EXPEDITER_STALL_NOTE_CHARS),
+        // and free of secrets even with 302-char worker and session IDs.
+        let note = render_expediter_stall_inspection_note(&ExpediterStallInspectionNoteParams {
+            stage: "coding",
+            attempt: 2,
+            worker_agent_id: &long_a,
+            session_uuid: &long_sess_a,
+            session_status: "running",
+            silent_secs: 1_845,
+            threshold_secs: 1_800,
+            worker_event_count: 3,
+            session_finished_nanos: Some(base_ns + 250_000_000),
+            latest_worker_progress_nanos: Some(base_ns + 500_000_000),
+        });
+        assert!(note.starts_with(EXPEDITER_STALL_INSPECT_SUMMARY_PREFIX));
+        assert!(note.contains("stage=coding"));
+        assert!(note.contains("attempt=2"));
+        assert!(note.contains("..len=302"));
+        assert!(note.contains("session_id="));
+        assert!(note.contains("..len=303"));
+        assert!(note.contains("session=running"));
+        assert!(note.contains("silent=1845s"));
+        assert!(note.contains("threshold=1800s"));
+        assert!(note.contains("worker_events=3"));
+        assert!(note.contains("last_worker_progress="));
+        assert!(note.contains(".5Z"));
+        assert!(note.contains("session_finished="));
+        assert!(note.contains(".25Z"));
+        assert!(note.contains("read-only note; no worker nudge sent"));
+        assert!(note.chars().count() <= MAX_EXPEDITER_STALL_NOTE_CHARS);
+        assert_eq!(crate::land_queue::scrub_secrets(&note), note);
     }
 }

@@ -204,9 +204,12 @@ pub struct ControllerConfig {
     #[serde(default)]
     pub builder_watcher: Option<crate::builder_watcher::BuilderWatcherConfig>,
     /// Optional Workstream Expediter configuration (defaults to `mode = "shadow"` with
-    /// an auto-rotating Paseo `"Order Up Expediter"` thread).
+    /// a retained Paseo `"Order Up Expediter"` thread).
     #[serde(default)]
     pub expediter: Option<order_up_core::expediter::ExpediterConfig>,
+    /// Separately opt in to local stall notes. Never grants worker or PR access.
+    #[serde(default)]
+    pub expediter_stall_inspections: bool,
     /// Optional installed Paseo plugin directory (defaults to `~/repos/paseo-lific-kitchen`)
     /// checked by the periodic Paseo SDK compatibility release watcher.
     #[serde(default)]
@@ -6199,6 +6202,7 @@ review_model = "maple/kimi-k3-1-pro"
         .unwrap();
         let default_cfg = ControllerConfig::from_json_file(&default_path).unwrap();
         assert!(default_cfg.expediter.is_none());
+        assert!(!default_cfg.expediter_stall_inspections);
         assert_eq!(
             crate::expediter::effective_expediter_config(&default_cfg).mode,
             ExpediterMode::Shadow
@@ -6213,6 +6217,7 @@ review_model = "maple/kimi-k3-1-pro"
                 "runtime": "local",
                 "owner": "alice",
                 "repositories": {},
+                "expediter_stall_inspections": true,
                 "expediter": {
                     "mode": "active",
                     "sweep_interval_secs": 120,
@@ -6225,6 +6230,7 @@ review_model = "maple/kimi-k3-1-pro"
         let active_cfg = ControllerConfig::from_json_file(&active_path).unwrap();
         let eff_active = crate::expediter::effective_expediter_config(&active_cfg);
         assert_eq!(eff_active.mode, ExpediterMode::Active);
+        assert!(active_cfg.expediter_stall_inspections);
         assert_eq!(eff_active.sweep_interval_secs, 120);
         assert_eq!(eff_active.pr_ci_grace_secs, 300);
 

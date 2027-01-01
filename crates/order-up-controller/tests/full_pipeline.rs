@@ -3011,6 +3011,7 @@ apps = ["demo"]
         cluster: None,
         builder_watcher: None,
         expediter: None,
+        expediter_stall_inspections: false,
         plugin_dir: None,
         paseo_npm_url: None,
         recovery_policy: order_up_controller::RecoveryPolicy::default(),
@@ -7782,6 +7783,7 @@ deployment = "Manual."
         cluster: None,
         builder_watcher: None,
         expediter: None,
+        expediter_stall_inspections: false,
         plugin_dir: None,
         paseo_npm_url: None,
         recovery_policy: order_up_controller::RecoveryPolicy::default(),
@@ -8086,6 +8088,7 @@ deployment = "Manual."
         cluster: None,
         builder_watcher: None,
         expediter: None,
+        expediter_stall_inspections: false,
         plugin_dir: None,
         paseo_npm_url: None,
         recovery_policy: order_up_controller::RecoveryPolicy::default(),
@@ -8597,6 +8600,7 @@ deployment = "Manual."
         cluster: None,
         builder_watcher: None,
         expediter: None,
+        expediter_stall_inspections: false,
         plugin_dir: Some(state_dir.join("no-paseo-plugin")),
         paseo_npm_url: None,
         recovery_policy: order_up_controller::RecoveryPolicy::default(),
@@ -8893,6 +8897,7 @@ deployment = "Manual."
         cluster: None,
         builder_watcher: None,
         expediter: None,
+        expediter_stall_inspections: false,
         plugin_dir: Some(state_dir.join("no-paseo-plugin")),
         paseo_npm_url: None,
         recovery_policy: order_up_controller::RecoveryPolicy::default(),
@@ -11510,6 +11515,15 @@ async fn buzz_config_synthesizes_agent_policy_and_wires_relay_and_notify() {
 
 #[tokio::test]
 async fn hosted_idle_progress_requests_one_report_then_verifies_the_original_branch() {
+    check_hosted_idle_progress(false).await;
+}
+
+#[tokio::test]
+async fn hosted_idle_progress_keeps_success_at_inspection_window_boundary() {
+    check_hosted_idle_progress(true).await;
+}
+
+async fn check_hosted_idle_progress(with_inspection: bool) {
     let h = setup_harness_with_config(
         CoderBehavior::AddFeatureAndTest,
         MockVerifier::new(true),
@@ -11550,10 +11564,61 @@ async fn hosted_idle_progress_requests_one_report_then_verifies_the_original_bra
     let session = h.db.coding_session(id, 1).await.unwrap().unwrap();
     let agent_id = Uuid::parse_str(session.agent_id.as_deref().unwrap()).unwrap();
     *h.paseo.remote_candidate.lock().unwrap() = None;
-    *h.paseo.agent_log_items.lock().unwrap() = vec![
-        json!({"type":"tool_call","name":"execute","status":"ok"}),
-        json!({"type":"assistant_message","text":"Waiting on CI."}),
-    ];
+    if with_inspection {
+        use order_up_core::expediter::{
+            EXPEDITER_STALL_INSPECT_STATUS, EXPEDITER_STALL_INSPECT_TOOL_NAME,
+        };
+        use order_up_db::RecordAttemptEventRequest;
+        // No fresh tool log is available. The sole success must remain visible
+        // at the edge of the 200-event recovery window after an inspection.
+        let mut events = vec![RecordAttemptEventRequest {
+            ts: None,
+            source: "paseo_tool".into(),
+            kind: "tool_call".into(),
+            tool_name: Some("execute".into()),
+            target: None,
+            status: Some("ok".into()),
+            summary: "Worker succeeded".into(),
+            digest: None,
+            source_event_id: "tool-1".into(),
+        }];
+        events.extend((1..200).map(|seq| RecordAttemptEventRequest {
+            ts: None,
+            source: "paseo_text".into(),
+            kind: "note".into(),
+            tool_name: None,
+            target: None,
+            status: None,
+            summary: "Worker update".into(),
+            digest: None,
+            source_event_id: format!("update-{seq}"),
+        }));
+        events.push(RecordAttemptEventRequest {
+            ts: None,
+            source: "controller".into(),
+            kind: "note".into(),
+            tool_name: Some(EXPEDITER_STALL_INSPECT_TOOL_NAME.into()),
+            target: None,
+            status: Some(EXPEDITER_STALL_INSPECT_STATUS.into()),
+            summary: "Inspected".into(),
+            digest: None,
+            source_event_id: "inspection-1".into(),
+        });
+        assert_eq!(
+            h.db.append_attempt_events(id.into(), 1, events)
+                .await
+                .unwrap(),
+            201
+        );
+        let raw = h.db.list_attempt_events(id, Some(1), 200).await.unwrap();
+        assert_eq!(raw.len(), 200);
+        assert!(raw.iter().all(|event| event.kind != "tool_call"));
+    } else {
+        *h.paseo.agent_log_items.lock().unwrap() = vec![
+            json!({"type":"tool_call","name":"execute","status":"ok"}),
+            json!({"type":"assistant_message","text":"Waiting on CI."}),
+        ];
+    }
     for _ in 0..2 {
         let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
         assert_eq!(row.stage, "coding", "{}", row.summary);

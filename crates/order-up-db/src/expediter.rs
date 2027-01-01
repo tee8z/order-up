@@ -28,9 +28,12 @@ use order_up_core::settings::{parse_execution_hold_str, ExecutionHoldState, EXEC
 use order_up_core::{parse_strict_rfc3339_utc, OrderUpError, Result};
 use serde_json::Value;
 use sqlx::{Row, SqliteConnection};
+use time::OffsetDateTime;
 
 use crate::controller_store::{ControllerStore, ACTIVE_STAGES};
 use crate::write_db::OrderWriteError;
+
+pub(crate) mod stall;
 
 fn db_err(err: sqlx::Error) -> OrderUpError {
     OrderUpError::Database(err.to_string())
@@ -1593,6 +1596,7 @@ pub struct RecordExpediterSweepRequest {
     now_nanos: i128,
     target_policies: BTreeMap<String, ExpediterTargetPolicy>,
     pass_heads: BTreeMap<String, String>,
+    inspection: Option<stall::PlannedInspection>,
 }
 
 impl RecordExpediterSweepRequest {
@@ -1744,6 +1748,7 @@ impl RecordExpediterSweepRequest {
             now_nanos,
             target_policies: input.target_policies,
             pass_heads: input.pass_heads,
+            inspection: None,
         })
     }
 }
@@ -2023,6 +2028,7 @@ pub(crate) async fn is_canonical_pr_open_observer_in_tx(
 /// Payload returned when [`record_expediter_sweep`] persists a sweep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpediterSweepRecorded {
+    pub stall_inspections: usize,
     pub state: ExpediterState,
     pub new_proposals: Vec<ExpediterProposal>,
     /// Authoritative in-transaction `execution_hold` state (active or unreadable => `true`).
@@ -2043,6 +2049,7 @@ pub async fn record_expediter_sweep(
     controller: &ControllerStore,
     conn: &mut SqliteConnection,
     req: &RecordExpediterSweepRequest,
+    writer_now: OffsetDateTime,
 ) -> std::result::Result<ExpediterSweepOutcome, OrderWriteError> {
     // Adopt the collection snapshot's legacy ID before the writer rereads the ledger.
     // A missing or substituted pointer must never turn into first-launch authority.
@@ -2080,6 +2087,17 @@ pub async fn record_expediter_sweep(
         // An error would roll back the binding. Leave the changed ledger untouched.
         return Ok(ExpediterSweepOutcome::ThreadChanged);
     }
+    // An inspection planned before a restart, policy transition, or newer sweep
+    // cannot write against the new generation.
+    let can_inspect = req.inspection.as_ref().is_some_and(|planned| {
+        state.config == req.config
+            && state.config.mode == ExpediterMode::Active
+            && state.sweep_seq == planned.sweep_seq
+            && state.last_sweep_at.is_some_and(|at| at < req.now_unix)
+            && writer_now.unix_timestamp_nanos() >= req.now_nanos
+            && writer_now.unix_timestamp().saturating_sub(req.now_unix)
+                < req.config.sweep_interval_secs as i64
+    });
     state.config = req.config.clone();
 
     // 2. Re-check `execution_hold` inside the sole-writer transaction using the
@@ -2104,6 +2122,14 @@ pub async fn record_expediter_sweep(
     .await?;
 
     let new_proposals = state.apply_sweep(&effective_plan, req.now_unix);
+    let mut stall_inspections = 0;
+    if can_inspect && !hold_active && new_proposals.is_empty() {
+        if let Some(inspection) = &req.inspection {
+            stall_inspections = usize::from(
+                stall::commit_inspection(conn, inspection, &mut state, req.now_unix).await?,
+            );
+        }
+    }
     let encoded = serde_json::to_value(&state)
         .map_err(|e| OrderUpError::InvalidData(format!("encode workstream_expediter: {e}")))?;
     controller
@@ -2112,6 +2138,7 @@ pub async fn record_expediter_sweep(
 
     Ok(ExpediterSweepOutcome::Recorded(Box::new(
         ExpediterSweepRecorded {
+            stall_inspections,
             state,
             new_proposals,
             hold_active,

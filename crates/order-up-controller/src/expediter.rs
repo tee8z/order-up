@@ -11,7 +11,8 @@
 //! - In [`ExpediterMode::Shadow`] (default): records shadow proposals and
 //!   manages one dedicated Paseo `"Order Up Expediter"` thread labeled
 //!   `order-up.role=workstream-expediter` without mutating runs or PRs.
-//! - In [`ExpediterMode::Active`] (opt-in): executes ONLY the supported bounded
+//! - In [`ExpediterMode::Active`] (opt-in): optionally records a local stall
+//!   inspection when no CI work is planned. Dispatches only the bounded
 //!   `EnqueueReviseForCi` action through live PR/CI/owner revalidation and the
 //!   shared atomic `pr_advance` sole writer, recording durable outcome audits in
 //!   `settings["workstream_expediter"].recent_actions`. Never replays shadow
@@ -204,7 +205,7 @@ pub(crate) async fn run_expediter_sweep(
 
     let sweep_req = RecordExpediterSweepRequest::try_new_at_nanos(
         RecordExpediterSweepInput {
-            observed_thread: prev_state.thread,
+            observed_thread: prev_state.thread.clone(),
             config: cfg.clone(),
             plan,
             terminal_runs_count: inputs.terminal_runs_count,
@@ -216,6 +217,17 @@ pub(crate) async fn run_expediter_sweep(
         },
         now_nanos,
     )?;
+
+    let sweep_req = if cfg.mode == ExpediterMode::Active
+        && config.expediter_stall_inspections
+        && !inputs.hold_active
+    {
+        db.read_handle()
+            .prepare_stall_inspection(sweep_req, &inputs.run_inputs, &prev_state)
+            .await?
+    } else {
+        sweep_req
+    };
 
     // Commit sweep state and cooldowns atomically BEFORE any active dispatch so
     // concurrent sweeps or restarts never re-dispatch the same candidate.
@@ -258,12 +270,15 @@ pub(crate) async fn run_expediter_sweep(
             })
         }
         ExpediterMode::Active => {
-            // Active mode executes ONLY supported `EnqueueReviseForCi` actions
+            // The sweep transaction already audited local notes. Only dispatch CI actions
             // from the current sweep's freshly revalidated `new_proposals` that
             // carry an exact durable `PendingActiveCiAuthorization`.
             // Never replays `state.recent_proposals`, never auto-merges, and
             // performs zero Paseo thread launches/sends/archives.
-            let mut report = ExpediterPassReport::default();
+            let mut report = ExpediterPassReport {
+                actions_executed: recorded.stall_inspections,
+                ..ExpediterPassReport::default()
+            };
             if recorded.hold_active || recorded.new_proposals.is_empty() {
                 return Ok(report);
             }

@@ -569,7 +569,8 @@ pub async fn capture_local_worktree_checkpoint(
 ) -> Result<Option<String>> {
     let run = params.run;
     let events = db
-        .list_attempt_events(&run.id, Some(run.attempt), 150)
+        .read_handle()
+        .list_worker_evidence_events(&run.id, Some(run.attempt), 150)
         .await
         .unwrap_or_default();
     let mut progress = derive_progress_from_events(&events, params.last_error);
@@ -1603,7 +1604,8 @@ pub async fn capture_remote_checkpoint(
 ) -> Result<Option<String>> {
     let run = params.run;
     let events = db
-        .list_attempt_events(&run.id, Some(run.attempt), 150)
+        .read_handle()
+        .list_worker_evidence_events(&run.id, Some(run.attempt), 150)
         .await
         .unwrap_or_default();
     let progress = derive_progress_from_events(&events, params.last_error);
@@ -3173,6 +3175,144 @@ mod tests {
         let _ = writer_task.await;
     }
 
+    async fn insert_remote_checkpoint_run(db: &OrderUpWriteDb, run_id: &str) -> RunRow {
+        db.insert_run(InsertRunRequest {
+            run_id: Some(run_id.to_owned()),
+            issue_id: 2,
+            identifier: "LAB-173".to_owned(),
+            title: "Remote checkpoint test".to_owned(),
+            instructions: "implement".to_owned(),
+            fingerprint: "fp-r1".to_owned(),
+            target_id: "demo".to_owned(),
+            profile_hash: "prof-r1".to_owned(),
+            stage_id: String::new(),
+            stage_hash: Some("stage-r1".to_owned()),
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "coding".to_owned(),
+            initial_summary: "coding".to_owned(),
+        })
+        .await
+        .unwrap();
+        db.read_handle().run_by_id(run_id).await.unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn remote_checkpoint_keeps_worker_ref_and_progress_at_inspection_boundary() {
+        use order_up_core::expediter::{
+            EXPEDITER_STALL_INSPECT_STATUS, EXPEDITER_STALL_INSPECT_TOOL_NAME,
+        };
+
+        async fn capture(inspected: bool) -> RunCheckpointRow {
+            let tmp = TempDir::new().unwrap();
+            let (db, writer) = OrderUpWriteDb::open(&tmp.path().join("cp.sqlite3"), 32, None)
+                .await
+                .unwrap();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let task = tokio::spawn(writer.run(cancel.clone()));
+            let run = insert_remote_checkpoint_run(&db, "run-boundary").await;
+            let note = RecordAttemptEventRequest {
+                ts: None,
+                source: "paseo_text".into(),
+                kind: "note".into(),
+                tool_name: None,
+                target: None,
+                status: None,
+                summary: "Worker progress".into(),
+                digest: None,
+                source_event_id: "note".into(),
+            };
+            let mut events = vec![RecordAttemptEventRequest {
+                source: "mcp_checkpoint".into(),
+                kind: "checkpoint".into(),
+                summary: serde_json::json!({
+                    "branch": "kitchen/wip-boundary",
+                    "head": "a".repeat(40),
+                    "completed_steps": ["restore workspace"],
+                    "verified_checks": ["unit tests"],
+                    "next_step": "finish review"
+                })
+                .to_string(),
+                source_event_id: "worker-checkpoint".into(),
+                ..note.clone()
+            }];
+            events.extend((1..150).map(|i| RecordAttemptEventRequest {
+                source_event_id: format!("note-{i}"),
+                ..note.clone()
+            }));
+            if inspected {
+                events.push(RecordAttemptEventRequest {
+                    source: "controller".into(),
+                    tool_name: Some(EXPEDITER_STALL_INSPECT_TOOL_NAME.into()),
+                    status: Some(EXPEDITER_STALL_INSPECT_STATUS.into()),
+                    source_event_id: "inspection".into(),
+                    summary: "Local stall inspection".into(),
+                    ..note
+                });
+            }
+            let count = events.len();
+            assert_eq!(
+                db.append_attempt_events(run.id.clone(), run.attempt, events)
+                    .await
+                    .unwrap(),
+                count
+            );
+            let history = db
+                .list_attempt_events(&run.id, Some(run.attempt), 150)
+                .await
+                .unwrap();
+            assert_eq!(history.len(), 150);
+            assert_eq!(history[0].kind == "checkpoint", !inspected);
+            // No published ref or sandbox. Only the first worker event can
+            // provide recovery metadata at the edge of the 150-event window.
+            capture_remote_checkpoint(
+                &db,
+                RemoteCheckpointCaptureParams {
+                    run: &run,
+                    base_sha: &"b".repeat(40),
+                    trigger: "sandbox_ended",
+                    provider: None,
+                    model: None,
+                    last_error: None,
+                    sandbox: None,
+                    remote_branch: None,
+                    head_sha: None,
+                    tree_sha: None,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("checkpoint recorded");
+            let cp = db
+                .latest_run_checkpoint(&run.id, Some(run.attempt))
+                .await
+                .unwrap()
+                .unwrap();
+            cancel.cancel();
+            task.await.unwrap().unwrap();
+            cp
+        }
+
+        let baseline = capture(false).await;
+        let inspected = capture(true).await;
+        assert_eq!(baseline.storage_kind, "remote_git_ref");
+        assert_eq!(
+            baseline.remote_branch.as_deref(),
+            Some("kitchen/wip-boundary")
+        );
+        assert_eq!(baseline.head_sha, Some("a".repeat(40)));
+        let progress: CheckpointProgress = serde_json::from_str(&baseline.progress_json).unwrap();
+        assert_eq!(progress.completed_steps, ["restore workspace"]);
+        assert_eq!(progress.verified_checks, ["unit tests"]);
+        assert_eq!(progress.next_step.as_deref(), Some("finish review"));
+        assert_eq!(inspected.storage_kind, baseline.storage_kind);
+        assert_eq!(inspected.remote_branch, baseline.remote_branch);
+        assert_eq!(inspected.head_sha, baseline.head_sha);
+        assert_eq!(inspected.progress_json, baseline.progress_json);
+    }
+
     #[tokio::test]
     async fn remote_buzz_s3_quarantine_rejection_and_cross_provider_wip_ref_failover() {
         use async_trait::async_trait;
@@ -3233,27 +3373,7 @@ mod tests {
         run_git_sync(&work, &["checkout", "--quiet", "main"]);
 
         let run_id = "run-remote-cp".to_owned();
-        db.insert_run(InsertRunRequest {
-            run_id: Some(run_id.clone()),
-            issue_id: 2,
-            identifier: "LAB-173".to_owned(),
-            title: "Remote checkpoint test".to_owned(),
-            instructions: "implement".to_owned(),
-            fingerprint: "fp-r1".to_owned(),
-            target_id: "demo".to_owned(),
-            profile_hash: "prof-r1".to_owned(),
-            stage_id: String::new(),
-            stage_hash: Some("stage-r1".to_owned()),
-            stage_spec: None,
-            task_spec: None,
-            feedback_parent: None,
-            attach_kind: None,
-            initial_stage: "coding".to_owned(),
-            initial_summary: "coding".to_owned(),
-        })
-        .await
-        .unwrap();
-        let run = db.read_handle().run_by_id(&run_id).await.unwrap().unwrap();
+        let run = insert_remote_checkpoint_run(&db, &run_id).await;
 
         let channel_id = "00000000-0000-4000-8000-000000000001".to_owned();
         let thread_root = "9".repeat(64);

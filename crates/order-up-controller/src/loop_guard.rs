@@ -541,7 +541,10 @@ fn is_controller_bookkeeping(ev: &AttemptEventRow) -> bool {
     ev.source == "controller"
         && matches!(
             ev.tool_name.as_deref(),
-            Some("loop_guard") | Some("auto_recovery") | Some("coder")
+            Some("loop_guard")
+                | Some("auto_recovery")
+                | Some("coder")
+                | Some(order_up_core::expediter::EXPEDITER_STALL_INSPECT_TOOL_NAME)
         )
 }
 
