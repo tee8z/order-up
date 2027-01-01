@@ -576,9 +576,15 @@ async function reconcileResumedPr(
   state: RunReconcileState,
 ): Promise<boolean> {
   const { run_id: runId, attempt, events, binding } = snapshot;
-  const markerId = `run:${runId}:att:${attempt}:pr_resume`;
-  const marker = events.find((ev) => ev.event_id === markerId && ev.kind === "pr_resume");
-  if (!marker || marker.run_id !== runId || marker.attempt !== attempt) return false;
+  const base = `run:${runId}:att:${attempt}:pr_resume`;
+  // Multiple read-only retries can share an attempt. Only the latest marker
+  // owns the current snapshot, even when its caller is the original chat.
+  const marker = events
+    .filter((ev) => ev.run_id === runId && ev.attempt === attempt && ev.kind === "pr_resume")
+    .sort((a, b) => b.seq - a.seq)[0];
+  if (!marker) return false;
+  const markerId = marker.event_id;
+  if (markerId !== base && !(markerId.startsWith(base) && /^:review-[1-9]\d*$/.test(markerId.slice(base.length)))) return false;
   const pending = events.filter((ev) =>
     ev.run_id === runId && ev.attempt === attempt && !ev.delivered_to_chat &&
     (ev === marker || (ev.kind === "pr_resume_notice" && ev.event_id.startsWith(markerId + ":notice:") &&

@@ -1999,6 +1999,7 @@ pub(crate) async fn record_pr_resume(
     conn: &mut SqliteConnection,
     run: &RunRow,
     observer: Option<&ResumeObserver>,
+    review_round: Option<i64>,
     now: OffsetDateTime,
 ) -> Result<()> {
     let Some(binding) = binding_for_run(conn, &run.id).await? else {
@@ -2016,15 +2017,28 @@ pub(crate) async fn record_pr_resume(
             payload = serde_json::json!({"observer_agent_id": chat.agent_id});
         }
     }
+    let mut event_id = resume_marker(&run.id, run.attempt);
+    let (stage, summary) = if let Some(round) = review_round {
+        event_id.push_str(&format!(":review-{round}"));
+        (
+            "review_queued",
+            "Retrying the read-only pull request review.",
+        )
+    } else {
+        (
+            "verification_queued",
+            "Resumed review of the existing draft.",
+        )
+    };
     append_run_thread_event(
         conn,
         &AppendRunThreadEventRequest {
             run_id: run.id.clone(),
-            event_id: resume_marker(&run.id, run.attempt),
+            event_id,
             attempt: run.attempt,
             kind: "pr_resume".into(),
-            stage: "verification_queued".into(),
-            summary: "Resumed review of the existing draft.".into(),
+            stage: stage.into(),
+            summary: summary.into(),
             payload_json: payload.to_string(),
             record_in_history: false,
         },
@@ -2046,13 +2060,18 @@ pub async fn maybe_record_bound_stage_event(
     notice: Option<&str>,
     now: OffsetDateTime,
 ) -> Result<()> {
-    let Some(resume): Option<Option<String>> = sqlx::query_scalar(
-        "SELECT e.payload_json FROM run_paseo_bindings b
-         LEFT JOIN run_thread_events e ON e.run_id = b.run_id AND e.event_id = ?
-         WHERE b.run_id = ?",
+    // A later retry may have a different observer, including no observer.
+    // Resolve only the marker for the current round, never a previous caller.
+    let Some((marker, resume)): Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT e.event_id, e.payload_json FROM run_paseo_bindings b
+         LEFT JOIN run_thread_events e ON e.run_id = b.run_id AND e.event_id = ?1 ||
+           COALESCE((SELECT ':review-' || MAX(id) FROM rounds
+                     WHERE run_id = ?2 AND attempt = ?3 AND kind = 'pr_review_resume'), '')
+         WHERE b.run_id = ?2",
     )
     .bind(resume_marker(run_id, attempt))
     .bind(run_id)
+    .bind(attempt)
     .fetch_optional(&mut *conn)
     .await
     .map_err(db_err)?
@@ -2076,11 +2095,7 @@ pub async fn maybe_record_bound_stage_event(
         }
     }
     let discriminator = notice.unwrap_or(stage);
-    let prefix = if resume.is_some() {
-        resume_marker(run_id, attempt)
-    } else {
-        format!("run:{run_id}:att:{attempt}")
-    };
+    let prefix = marker.unwrap_or_else(|| format!("run:{run_id}:att:{attempt}"));
     let event_id = format!("{prefix}:{kind}:{discriminator}");
     let _ = append_run_thread_event(
         conn,

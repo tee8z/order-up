@@ -117,6 +117,11 @@ pub(crate) fn sanitize_verdict_for_persistence(verdict: &ReviewVerdict) -> Revie
         assumption.basis = sanitize_untrusted_text(&assumption.basis, 240);
         assumption.impact = sanitize_untrusted_text(&assumption.impact, 160);
     }
+    clean.escalation_reason = clean
+        .escalation_reason
+        .as_deref()
+        .map(|r| sanitize_untrusted_text(r, 600))
+        .filter(|r| !r.is_empty());
     clean
 }
 
@@ -1030,6 +1035,7 @@ mod tests {
             dispute_resolutions: None,
             efficiency: None,
             assumptions: Vec::new(),
+            escalation_reason: None,
         }
     }
 

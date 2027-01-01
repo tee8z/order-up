@@ -532,6 +532,7 @@ pub enum ControllerRpcRequest {
     MergePr(PaseoPrRpcRequest),
     ResumePr(PaseoPrRpcRequest),
     VerifyPr(PaseoPrRpcRequest),
+    RetryPrReview(PaseoPrRpcRequest),
     PrStatus(RunIdRpcRequest),
     UpdateBranch(UpdateBranchRpcRequest),
     ClosePr(UpdateBranchRpcRequest),
@@ -622,6 +623,7 @@ impl ControllerRpcRequest {
                 | "merge_pr"
                 | "resume_pr"
                 | "verify_pr"
+                | "retry_pr_review"
                 | "pr_status"
                 | "update_branch"
                 | "close_pr"
@@ -665,6 +667,7 @@ impl ControllerRpcRequest {
                 | Self::MergePr(_)
                 | Self::ResumePr(_)
                 | Self::VerifyPr(_)
+                | Self::RetryPrReview(_)
                 | Self::ReleaseCoderSlot(_)
                 | Self::AbandonPublication(_)
                 | Self::Enqueue(_)

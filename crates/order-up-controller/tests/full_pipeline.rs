@@ -24359,7 +24359,11 @@ async fn paseo_pr_actions_never_impersonate_an_approver() {
             .handle_rpc(json!({"action":action,"run_id":id,"head":head}))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("review-based merging"));
+        assert!(
+            err.to_string().contains("review-based merging")
+                && err.to_string().contains("code=draft_only_repository"),
+            "{action} returned: {err}"
+        );
     }
     assert!(h.db.active_land_queue().await.unwrap().is_empty());
     close_writer(h.writer).await;
@@ -24659,11 +24663,12 @@ require_zero_unresolved_threads = true
         }))
         .await
         .unwrap_err();
+    let thread_err_msg = thread_err.to_string();
     assert!(
-        thread_err
-            .to_string()
-            .contains("Controller policy requires human intervention"),
-        "expected auto_bounds refusal for unresolved thread, got: {thread_err}"
+        thread_err_msg.contains("require_zero_unresolved_threads")
+            && thread_err_msg.contains("code=policy_bound_human_merge_required")
+            && !thread_err_msg.contains("Check the Land Queue"),
+        "expected structured auto_bounds refusal for unresolved thread, got: {thread_err_msg}"
     );
     let routed =
         h.db.setting_value(&format!("auto-merge-routed:{run_id}:{migration_head}"))
@@ -25018,8 +25023,28 @@ async fn paseo_pr_actions_on_approval_target_reject_draft_only_exclusions_holds_
                 .await
                 .unwrap_err();
             assert!(
-                err.to_string().contains("review-based merging"),
-                "{label} ({action}) expected review-mode refusal, got: {err}"
+                err.to_string().contains("review-based merging")
+                    && err.to_string().contains("code=")
+                    && err.to_string().contains("next_action="),
+                "{label} ({action}) expected structured policy refusal, got: {err}"
+            );
+        }
+        // `verify_pr` is decoupled to read-only verification on forge targets (still refusing
+        // local Git queue targets and never promoting or enrolling an already-reviewed draft).
+        let verify_err = h
+            .controller
+            .handle_rpc(json!({"action":"verify_pr","run_id":id,"head":head}))
+            .await
+            .unwrap_err();
+        if raw {
+            assert!(
+                verify_err.to_string().contains("code=git_queue_target"),
+                "{label} (verify_pr) expected git_queue_target refusal, got: {verify_err}"
+            );
+        } else {
+            assert!(
+                !verify_err.to_string().contains("review-based merging"),
+                "{label} (verify_pr) must not fail on merge-mode gating, got: {verify_err}"
             );
         }
         assert!(h.github.ready_prs.lock().unwrap().is_empty(), "{label}");
@@ -26157,6 +26182,14 @@ async fn exercise_infra_recovery(action: &str, policy: &str) {
         && r.outcome.as_deref() == Some("pass")
         && r.head.as_ref() == Some(&head)));
     assert!(review_rounds[1].id > resume_rounds[0].id);
+    let recovery_key = format!(
+        "review-verdict-receipt:{id}:{}:review:resume-{}:{head}",
+        resume_rounds[0].attempt, resume_rounds[0].id
+    );
+    assert!(
+        h.db.setting_value(&recovery_key).await.unwrap().is_some(),
+        "missing fresh verdict for {action}"
+    );
     // 4. Now in `pr_open` with fresh exact proof on an open draft: `pr_status` advertises `publish_pr` only.
     let pr_open_row = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
     let pr_num = order_up_core::PrRef::parse_github_pr(pr_open_row.pr_url.as_deref().unwrap())
@@ -28330,6 +28363,443 @@ fn revise_request(pr_number: u64) -> Value {
 }
 
 #[tokio::test]
+async fn retry_pr_review_retries_an_escalated_read_only_review_without_replaying_the_verdict() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let (_, head) = seed_order_up_pr(&h, 80, REVISE_BRANCH);
+    *h.github.head_sha.lock().unwrap() = head.clone();
+    *h.paseo.review_verdict.lock().unwrap() = Some(json!({
+        "verdict": "escalate",
+        "findings": [],
+        "test_integrity": {
+            "weakened": false,
+            "hardcoded_or_special_cased": false,
+            "notes": "token=synthetic-secret-123456789"
+        },
+        "within_task_scope": true,
+        "escalation_reason": "Source checkout unavailable"
+    }));
+    let submitter = Uuid::new_v4().to_string();
+    let callers = [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()];
+    let origin = |chat: &str| order_up_controller::rpc::TrustedRpcOrigin {
+        verified_paseo_origin: Some(order_up_controller::paseo_origin::VerifiedPaseoOrigin {
+            owner: "owner".to_owned(),
+            server_id: "paseo-test".to_owned(),
+            conversation_agent_id: chat.to_owned(),
+            workspace_id: None,
+            submission_id: format!("review-{chat}"),
+        }),
+        paseo_thread: None,
+    };
+    let typed = |req| order_up_controller::rpc::ControllerRpcRequest::from_value(req).unwrap();
+    let queued = h
+        .controller
+        .handle_rpc_with_origin(
+            typed(json!({
+                "action": "enqueue_run", "kind": "review", "target_id": "demo",
+                "title": "Review PR", "instructions": "Independently review the existing PR.",
+                "pr_number": 80
+            })),
+            origin(&submitter),
+        )
+        .await
+        .unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    let (stage, summary) = run_until_stage(&h, id, "needs_you", 10).await;
+    assert_eq!(stage, "needs_you", "{summary}");
+    assert!(summary.contains("Source checkout unavailable"), "{summary}");
+    let receipt =
+        h.db.setting_value(&format!("review-verdict-receipt:{id}:1:review:{head}"))
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(!receipt.to_string().contains("synthetic-secret"));
+    let status = h
+        .controller
+        .handle_rpc(json!({"action":"pr_status","run_id":id}))
+        .await
+        .unwrap();
+    assert!(status["permitted_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a == "retry_pr_review"));
+    for action in ["resume_pr", "verify_pr"] {
+        assert!(!status["permitted_actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == action));
+        assert!(h
+            .controller
+            .handle_rpc(json!({"action":action,"run_id":id,"head":head}))
+            .await
+            .is_err());
+    }
+    let request = json!({"action":"retry_pr_review","run_id":id,"head":head});
+    let first = h
+        .controller
+        .handle_rpc_with_origin(typed(request.clone()), origin(&callers[0]))
+        .await
+        .unwrap();
+    assert_eq!(first["status"], "review_queued");
+    let (stage, summary) = run_until_stage(&h, id, "needs_you", 10).await;
+    assert_eq!(stage, "needs_you", "{summary}");
+    *h.paseo.review_verdict.lock().unwrap() = None;
+    let resumed = h
+        .controller
+        .handle_rpc_with_origin(typed(request.clone()), origin(&callers[1]))
+        .await
+        .unwrap();
+    assert_eq!(resumed["status"], "review_queued");
+    assert!(h.controller.handle_rpc(request).await.is_err());
+    let retries =
+        h.db.rounds_for_run_kind(id, "pr_review_resume")
+            .await
+            .unwrap();
+    assert_eq!(retries.len(), 2);
+    assert!(h
+        .db
+        .rounds_for_run_kind(id, "pr_resume")
+        .await
+        .unwrap()
+        .is_empty());
+    let (stage, summary) = run_until_stage(&h, id, "done", 10).await;
+    assert_eq!(stage, "done", "{summary}");
+    assert!(summary.contains("**pass**"), "{summary}");
+    assert!(h.github.ready_prs.lock().unwrap().is_empty());
+    assert!(h.db.active_land_queue().await.unwrap().is_empty());
+    assert!(h.paseo.coder_prompts.lock().unwrap().is_empty());
+    let snap =
+        h.db.read_handle()
+            .run_thread_snapshot(id, 0)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(snap.binding.conversation_agent_id, submitter);
+    let mut rounds: Vec<_> = retries.iter().map(|r| r.id).collect();
+    rounds.sort_unstable();
+    for (round, caller) in rounds.iter().zip(callers) {
+        let marker = format!("run:{id}:att:1:pr_resume:review-{round}");
+        for kind in ["pr_resume", "pr_resume_notice"] {
+            let events: Vec<_> = snap
+                .events
+                .iter()
+                .filter(|e| {
+                    e.kind == kind
+                        && (e.event_id == marker
+                            || e.event_id.starts_with(&format!("{marker}:notice:")))
+                })
+                .collect();
+            assert_eq!(events.len(), 1, "{kind} for {marker}");
+            let payload: Value = serde_json::from_str(&events[0].payload_json).unwrap();
+            assert_eq!(payload["observer_agent_id"], caller);
+        }
+    }
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn authenticated_review_verdict_restart_keeps_one_worker_and_usage_record() {
+    check_authenticated_review_replay(false).await;
+}
+
+#[tokio::test]
+async fn authenticated_review_verdict_lookup_failure_skips_recapture() {
+    check_authenticated_review_replay(true).await;
+}
+
+async fn check_authenticated_review_replay(fail_lookup: bool) {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let (_, head) = seed_order_up_pr(&h, 81, REVISE_BRANCH);
+    *h.github.head_sha.lock().unwrap() = head.clone();
+    *h.paseo.inspect_usage.lock().unwrap() = Some(order_up_adapters::paseo::SessionUsage {
+        total_tokens: 41,
+        cost_usd: 0.25,
+        ..Default::default()
+    });
+    let queued = h.controller.handle_rpc(json!({
+        "action":"enqueue_run","kind":"review","target_id":"demo",
+        "title":"Review PR","instructions":"Review this existing PR independently.","pr_number":81
+    })).await.unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    let (stage, summary) = run_until_stage(&h, id, "done", 10).await;
+    assert_eq!(stage, "done", "{summary}");
+    let receipt =
+        h.db.setting_value(&format!("review-verdict-receipt:{id}:1:review:{head}"))
+            .await
+            .unwrap()
+            .unwrap();
+    let session = receipt["session_uuid"].as_str().unwrap();
+    let launches = h.paseo.review_prompts.lock().unwrap().len();
+    let usage_before = h.db.run_session_usage(id, 1).await.unwrap();
+    let original = usage_before
+        .iter()
+        .find(|row| row.role == "review")
+        .unwrap();
+    assert_eq!(original.id, format!("{id}:1:review:{session}"));
+    assert_eq!(original.total_tokens, 41);
+    // Bury this observation below the recent-session page. A different live
+    // measurement must neither replace it nor appear in the recovered verdict.
+    for n in 0..51 {
+        let mut row = serde_json::to_value(original).unwrap();
+        row["id"] = json!(format!("{id}:1:advisor:{n}"));
+        row["role"] = json!("advisor");
+        row["created_at"] = json!("9999-01-01T00:00:00Z");
+        h.db.record_session_usage(serde_json::from_value(row).unwrap())
+            .await
+            .unwrap();
+    }
+    let page = h.db.run_session_usage(id, 1).await.unwrap();
+    assert_eq!(page.len(), 50);
+    assert!(!page.iter().any(|r| r.id == original.id));
+    // Simulate a replay of this same round after the receipt and usage were
+    // committed. An explicit retry would allocate a new recovery round.
+    h.db.record_run_event(RecordRunEventRequest {
+        run_id: id.into(),
+        stage: "review_queued".into(),
+        summary: "Replay interrupted review".into(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    *h.paseo.inspect_usage.lock().unwrap() = Some(order_up_adapters::paseo::SessionUsage {
+        total_tokens: 999,
+        cost_usd: 8.75,
+        ..Default::default()
+    });
+    let h = restart(h).await;
+    if fail_lookup {
+        order_up_db::create_sqlite_tables_for_test(
+            &h.db_path,
+            &["ALTER TABLE session_usage RENAME TO unavailable_usage"],
+        )
+        .await
+        .unwrap();
+        assert!(h
+            .db
+            .read_handle()
+            .session_usage_by_id(&original.id)
+            .await
+            .is_err());
+    }
+    let (stage, summary) = run_until_stage(&h, id, "done", 10).await;
+    assert_eq!(stage, "done", "{summary}");
+    assert_eq!(h.paseo.review_prompts.lock().unwrap().len(), launches);
+    let workers = h.db.read_handle().run_worker_sessions(id).await.unwrap();
+    let primary: Vec<_> = workers.iter().filter(|w| w.role == "review").collect();
+    assert_eq!(primary.len(), 1);
+    assert_eq!(primary[0].session_uuid, session);
+    assert_eq!(primary[0].status, "done");
+    let rounds = h.db.rounds_for_run_kind(id, "review").await.unwrap();
+    assert_eq!(rounds.len(), 2, "restart must exercise verdict recovery");
+    let latest = rounds.iter().max_by_key(|r| r.id).unwrap();
+    let detail: Value = serde_json::from_str(latest.detail.as_deref().unwrap()).unwrap();
+    assert_eq!(detail["review_session"], session);
+    if fail_lookup {
+        assert!(
+            detail["reviewer_usage"].is_null(),
+            "unexpected live usage: {detail}"
+        );
+        order_up_db::create_sqlite_tables_for_test(
+            &h.db_path,
+            &["ALTER TABLE unavailable_usage RENAME TO session_usage"],
+        )
+        .await
+        .unwrap();
+    } else {
+        assert_eq!(detail["reviewer_usage"]["total_tokens"], 41);
+        assert_eq!(detail["reviewer_usage"]["cost_usd"], 0.25);
+    }
+    let usage =
+        h.db.read_handle()
+            .list_session_usage(Some(id), Some(1), None, 100)
+            .await
+            .unwrap();
+    assert_eq!(usage.len(), usage_before.len() + 51);
+    let saved =
+        h.db.read_handle()
+            .session_usage_by_id(&original.id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(&saved, original);
+    let charged: Vec<_> = usage.iter().filter(|r| r.role == "review").collect();
+    assert_eq!(charged.len(), 1);
+    assert_eq!(charged[0].id, original.id);
+    assert_eq!(charged[0].total_tokens, 41);
+    assert_eq!(charged[0].cost_usd, 0.25);
+    close_writer(h.writer).await;
+}
+
+async fn seed_ready_owner(h: &TestHarness, branch: &str, head: &str) -> String {
+    let id =
+        h.db.insert_run(order_up_db::InsertRunRequest {
+            run_id: None,
+            issue_id: -994001,
+            identifier: "DEMO-994001".into(),
+            title: "Ready candidate".into(),
+            instructions: String::new(),
+            fingerprint: "ready-owner".into(),
+            target_id: "demo".into(),
+            profile_hash: h.controller.config().load_registry().targets["demo"].digest(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "ready".into(),
+            initial_summary: "Ready".into(),
+        })
+        .await
+        .unwrap()
+        .run_id;
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: id.clone(),
+        published_branch: Some(branch.into()),
+        head: Some(head.into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    id
+}
+
+async fn seed_published_ready_owner(
+    h: &TestHarness,
+    url: &str,
+    branch: &str,
+    head: &str,
+) -> String {
+    let id = seed_ready_owner(h, branch, head).await;
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: id.clone(),
+        pr_url: Some(url.into()),
+        published_head: Some(head.into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn pr_revise_cancel_keeps_completed_draft_owner() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let (_, head) = seed_order_up_pr(&h, 82, REVISE_BRANCH);
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&82)
+        .unwrap()
+        .is_draft = true;
+    let prior = seed_published_ready_owner(
+        &h,
+        "https://github.com/example/demo/pull/82",
+        REVISE_BRANCH,
+        &head,
+    )
+    .await;
+    let queued = h.controller.handle_rpc(revise_request(82)).await.unwrap();
+    let id = queued["run_id"].as_str().unwrap();
+    h.db.request_cancel(id.into()).await.unwrap();
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let old = h.db.read_handle().run_by_id(&prior).await.unwrap().unwrap();
+    assert_eq!(old.stage, "ready");
+    assert!(!old.is_cancelled());
+    assert_eq!(old.published_head.as_ref(), Some(&head));
+    assert!(h.paseo.coder_prompts.lock().unwrap().is_empty());
+    // With the replacement cancelled the predecessor is independently cancellable again.
+    h.db.request_cancel(prior).await.unwrap();
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn pr_revise_rechecks_completed_draft_publication_before_coding() {
+    for changed in [false, true] {
+        let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+        let (_, head) = seed_order_up_pr(&h, 79, REVISE_BRANCH);
+        h.github
+            .landing_prs
+            .lock()
+            .unwrap()
+            .get_mut(&79)
+            .unwrap()
+            .is_draft = true;
+        let prior = seed_ready_owner(&h, REVISE_BRANCH, &head).await;
+        let denied = h
+            .controller
+            .handle_rpc(revise_request(79))
+            .await
+            .unwrap_err();
+        assert!(denied.to_string().contains("already working"), "{denied}");
+        h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+            run_id: prior.clone(),
+            pr_url: Some("https://github.com/example/demo/pull/79".into()),
+            published_head: Some(head.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let queued = h.controller.handle_rpc(revise_request(79)).await.unwrap();
+        let id = queued["run_id"].as_str().unwrap();
+        let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        let spec: Value = serde_json::from_str(row.task_spec.as_deref().unwrap()).unwrap();
+        assert_eq!(spec["inputs"]["prior_run_id"], prior);
+        assert_eq!(spec["inputs"]["prior_stage"], "ready");
+        assert_eq!(spec["inputs"]["prior_head"], head);
+        let err =
+            h.db.queue_publish(prior.clone(), head.clone())
+                .await
+                .unwrap_err();
+        assert!(err.to_string().contains("Another active run owns"), "{err}");
+        if changed {
+            let db = h.db.clone();
+            let prior_id = prior.clone();
+            *h.github.inspect_pr_async_hook.lock().unwrap() = Some(Arc::new(move |_, info| {
+                let db = db.clone();
+                let run_id = prior_id.clone();
+                Box::pin(async move {
+                    db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+                        run_id,
+                        head: Some("b".repeat(40)),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                    info
+                })
+            }));
+        }
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        let after = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+        if changed {
+            assert!(
+                after.summary.contains("publication changed"),
+                "{}",
+                after.summary
+            );
+            assert!(h.paseo.coder_prompts.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(after.stage, "coding", "{}", after.summary);
+        }
+        let original = h.db.read_handle().run_by_id(&prior).await.unwrap().unwrap();
+        assert_eq!(original.stage, "ready");
+        assert!(!original.is_cancelled());
+        close_writer(h.writer).await;
+    }
+}
+
+#[tokio::test]
 async fn pr_revise_continues_existing_order_up_pr_and_updates_it_in_place() {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
     let cancel = CancellationToken::new();
@@ -28453,6 +28923,185 @@ async fn pr_revise_continues_existing_order_up_pr_and_updates_it_in_place() {
         .unwrap()
         .iter()
         .any(|(sha, state)| sha == &head && state == "success"));
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
+async fn single_job_replacement_updates_open_pr_and_keeps_ci_review_and_manual_approval() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    // High-risk repository: auto_bounds blocks unattended auto-merge (requiring
+    // explicit manual approval via Paseo `merge_pr`), while keeping full CI and
+    // fresh independent review mandatory.
+    std::fs::write(
+        h._tmp.path().join("projects.toml"),
+        r#"version = 2
+
+[targets.demo]
+name = "Demo"
+project = "LAB"
+repository = "example/demo"
+branch = "main"
+status_context = "kitchen/verification"
+deployment = "Manual merge and rollout."
+auto_open_pr = true
+
+[targets.demo.merge]
+land = "forge"
+mode = "review"
+
+[targets.demo.merge.auto_bounds]
+enabled = true
+exclude_paths = ["src/**"]
+require_cross_family_review = false
+block_irreversible_assumptions = false
+"#,
+    )
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let (initial_main, pr_head) = seed_order_up_pr(&h, 78, REVISE_BRANCH);
+    if let Some(info) = h.github.landing_prs.lock().unwrap().get_mut(&78) {
+        info.files = vec!["src/lib.rs".to_owned()];
+        info.unresolved_review_threads = Some(0);
+    }
+    let pr_url = "https://github.com/example/demo/pull/78";
+
+    // Single-job replacement naming an existing open PR without `kind: "revise"`
+    // must update PR #78 in place instead of ignoring `pr_number` and creating a duplicate PR.
+    let queued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "enqueue_run",
+            "target_id": "demo",
+            "title": "Single-job replacement for PR #78",
+            "instructions": "Replace the helper implementation on existing PR #78 and keep all tests passing.",
+            "pr_number": 78,
+        }))
+        .await
+        .unwrap();
+    let run_id = queued["run_id"].as_str().unwrap().to_owned();
+    let row =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        run_task_kind(row.task_spec.as_deref()).as_deref(),
+        Some("pr-revise")
+    );
+
+    let (stage, summary) = run_until_stage(&h, &run_id, "pr_open", 15).await;
+    assert_eq!(stage, "pr_open", "{summary}");
+    let run =
+        h.db.read_handle()
+            .run_by_id(&run_id)
+            .await
+            .unwrap()
+            .unwrap();
+    let head = run.head.clone().unwrap();
+    assert_ne!(head, pr_head);
+    assert_eq!(run.pr_url.as_deref(), Some(pr_url));
+    // Independent review must have run over the full PR from merge-base.
+    let review_prompt = h
+        .paseo
+        .review_prompts
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap();
+    assert!(
+        review_prompt.contains(&initial_main),
+        "replacement must run fresh independent review from merge-base: {review_prompt}"
+    );
+    assert!(
+        h.github.created_prs.lock().unwrap().is_empty(),
+        "single-job replacement must update existing PR #78 rather than creating a new PR"
+    );
+    assert!(h
+        .github
+        .statuses
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(sha, state)| sha == &head && state == "success"));
+
+    // High-risk repo (`merge.mode = "manual"`): even after full CI + review pass and
+    // multiple controller ticks, the PR must NEVER auto-enroll or auto-merge unattended.
+    for _ in 0..5 {
+        h.controller.run_tick(cancel.clone(), true).await.unwrap();
+    }
+    assert!(
+        h.db.read_handle()
+            .list_land_queue(Some("example/demo"), Some(78), None, false, 5)
+            .await
+            .unwrap()
+            .is_empty(),
+        "high-risk repo must not auto-enroll into LandQueue"
+    );
+    assert!(
+        h.github.merged_prs.lock().unwrap().is_empty(),
+        "high-risk repo must not auto-merge without manual approval from Paseo"
+    );
+
+    // Explicit `kind: "replace"` targeting another open PR also routes through `pr-revise`.
+    let (_, pr_head_79) = seed_order_up_pr(&h, 79, "order-up/pa-replace-79");
+    let queued_replace = h
+        .controller
+        .handle_rpc(json!({
+            "action": "enqueue_run",
+            "target_id": "demo",
+            "title": "Explicit replace for PR #79",
+            "instructions": "Apply replacement fix on PR #79 and verify everything.",
+            "kind": "replace",
+            "pr_url": "https://github.com/example/demo/pull/79",
+        }))
+        .await
+        .unwrap();
+    let replace_row =
+        h.db.read_handle()
+            .run_by_id(queued_replace["run_id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        run_task_kind(replace_row.task_spec.as_deref()).as_deref(),
+        Some("pr-revise")
+    );
+    let replace_inputs =
+        order_up_core::lessons::pr_revise_inputs(replace_row.task_spec.as_deref()).unwrap();
+    assert_eq!(replace_inputs.pr_number, 79);
+    assert_eq!(replace_inputs.head_branch, "order-up/pa-replace-79");
+    let replace_spec: Value =
+        serde_json::from_str(replace_row.task_spec.as_deref().unwrap()).unwrap();
+    assert_eq!(replace_spec["inputs"]["queued_head"], pr_head_79);
+
+    // Explicit manual approval (`merge_pr`) from Paseo lands PR #78 cleanly.
+    // Mark PR #78 ready in mock GitHub state so `merge_pr` accepts it.
+    if let Some(info) = h.github.landing_prs.lock().unwrap().get_mut(&78) {
+        info.is_draft = false;
+        info.head_ref_oid = head.clone();
+    }
+    let enqueued = h
+        .controller
+        .handle_rpc(json!({
+            "action": "merge_pr",
+            "run_id": run_id,
+            "head": head,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(enqueued["status"], "queued");
+    assert_eq!(enqueued["pr_url"], pr_url);
+    for _ in 0..8 {
+        h.controller.run_tick(cancel.clone(), true).await.unwrap();
+        if !h.github.merged_prs.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(h.github.merged_prs.lock().unwrap().len(), 1);
+    assert_eq!(h.github.merged_prs.lock().unwrap()[0].0, 78);
+
     close_writer(h.writer).await;
 }
 
@@ -28615,7 +29264,21 @@ async fn pr_revise_rechecks_the_pr_before_coding() {
 #[tokio::test]
 async fn pr_revise_dedup_retry_and_publication_attention_regressions() {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
-    seed_order_up_pr(&h, 89, "order-up/regress-89");
+    let (_, old_head) = seed_order_up_pr(&h, 89, "order-up/regress-89");
+    h.github
+        .landing_prs
+        .lock()
+        .unwrap()
+        .get_mut(&89)
+        .unwrap()
+        .is_draft = true;
+    let prior = seed_published_ready_owner(
+        &h,
+        "https://github.com/example/demo/pull/89",
+        "order-up/regress-89",
+        &old_head,
+    )
+    .await;
 
     // Blocker 3: idempotent retry with the same Paseo submission_id deduplicates
     // instead of tripping conflicting_revision_owner on the run it just created.
@@ -28670,7 +29333,34 @@ async fn pr_revise_dedup_retry_and_publication_attention_regressions() {
         .handle_rpc(json!({ "action": "publish", "run_id": run_id, "head": head1 }))
         .await
         .unwrap();
+    // During the last forge inspection before the push, cancellation of the
+    // predecessor must lose to the admitted replacement, even across an await.
+    let checked = Arc::new(AtomicUsize::new(0));
+    let seen = checked.clone();
+    let db = h.db.clone();
+    let old_id = prior.clone();
+    *h.github.inspect_pr_async_hook.lock().unwrap() = Some(Arc::new(move |_, info| {
+        let db = db.clone();
+        let old_id = old_id.clone();
+        let seen = seen.clone();
+        Box::pin(async move {
+            let err = db.request_cancel(old_id).await.unwrap_err();
+            assert!(
+                err.to_string().contains("active draft replacement"),
+                "{err}"
+            );
+            seen.fetch_add(1, Ordering::SeqCst);
+            info
+        })
+    }));
     let (stage, summary) = run_until_stage(&h, &run_id, "publication_attention", 5).await;
+    *h.github.inspect_pr_async_hook.lock().unwrap() = None;
+    assert!(checked.load(Ordering::SeqCst) > 0);
+    let err = h.db.request_cancel(prior.clone()).await.unwrap_err();
+    assert!(
+        err.to_string().contains("active draft replacement"),
+        "{err}"
+    );
     assert_eq!(stage, "publication_attention", "{summary}");
     assert_eq!(h.github.set_status_calls.load(Ordering::SeqCst), 1);
     // Simulate GitHub reflecting the pushed head on PR #89; ticking in
@@ -28689,6 +29379,9 @@ async fn pr_revise_dedup_retry_and_publication_attention_regressions() {
             .await
             .unwrap()
             .unwrap();
+    let old = h.db.read_handle().run_by_id(&prior).await.unwrap().unwrap();
+    assert_eq!(old.stage, "ready");
+    assert_eq!(old.published_head.as_ref(), Some(&old_head));
     assert_eq!(paused.stage, "publication_attention");
     assert_eq!(h.github.set_status_calls.load(Ordering::SeqCst), 1);
     // Owner retries publication: head_ref_oid == head, yet set_commit_status runs!
@@ -28703,6 +29396,17 @@ async fn pr_revise_dedup_retry_and_publication_attention_regressions() {
         2,
         "expected set_commit_status retry even when head_ref_oid == head"
     );
+
+    let old = h.db.read_handle().run_by_id(&prior).await.unwrap().unwrap();
+    assert_eq!(old.stage, "done");
+    assert!(!old.is_cancelled());
+    assert_eq!(old.published_head.as_ref(), Some(&old_head));
+    assert!(old.summary.contains(&run_id));
+    assert!(h.db.queue_publish(prior, old_head).await.is_err());
+    let next = h.controller.handle_rpc(revise_request(89)).await.unwrap();
+    let next_id = next["run_id"].as_str().unwrap();
+    assert_ne!(next_id, run_id);
+    h.db.request_cancel(next_id.into()).await.unwrap();
 
     // Blocker 1: a pr-revise run in publication_attention whose live PR head
     // does not match its verified head must remain observe-only across ticks
@@ -28767,8 +29471,74 @@ async fn pr_revise_dedup_retry_and_publication_attention_regressions() {
     close_writer(h.writer).await;
 }
 
+// Reuse the actual automatic-admission scenarios below with a replacement
+// publication as the parent, so planning and writer admission see its history.
+async fn prior_draft_fixture(h: &TestHarness, url: &str, number: u64) -> (String, String) {
+    let old_head = "a".repeat(40);
+    let id = seed_published_ready_owner(h, url, REVISE_BRANCH, &old_head).await;
+    let spec = json!({"inputs":{
+        "kind":"pr-revise","pr_url":url,"pr_number":number,"head_branch":REVISE_BRANCH,
+        "queued_head":old_head,"prior_head":old_head,"prior_run_id":id,"prior_stage":"ready"
+    }});
+    (id, spec.to_string())
+}
+
+async fn finish_replacement_fixture(
+    h: &TestHarness,
+    prior: &str,
+    run_id: &str,
+    url: &str,
+    head: &str,
+) {
+    h.db.claim_publication_durable(order_up_db::ClaimPublicationRequest {
+        run_id: run_id.into(),
+        repository: "example/demo".into(),
+        base_ref: "main".into(),
+        branch: REVISE_BRANCH.into(),
+        head: head.into(),
+    })
+    .await
+    .unwrap();
+    let complete = order_up_db::CompletePublicationRequest {
+        run_id: run_id.into(),
+        pr_url: url.into(),
+        summary: "Published replacement".into(),
+    };
+    h.db.complete_publication_durable(complete.clone())
+        .await
+        .unwrap();
+    h.db.complete_publication_durable(complete).await.unwrap();
+    assert_eq!(
+        h.db.read_handle()
+            .run_by_id(prior)
+            .await
+            .unwrap()
+            .unwrap()
+            .stage,
+        "done"
+    );
+    assert_eq!(
+        h.db.read_handle()
+            .run_by_id(run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .stage,
+        "pr_open"
+    );
+}
+
 #[tokio::test]
 async fn pr_advance_auto_queues_revise_on_owner_changes_and_inherits_paseo_binding() {
+    exercise_owner_feedback_admission(false).await;
+}
+
+#[tokio::test]
+async fn pr_revise_completed_replacement_allows_owner_feedback() {
+    exercise_owner_feedback_admission(true).await;
+}
+
+async fn exercise_owner_feedback_admission(replaced: bool) {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
     let cancel = CancellationToken::new();
     let (_initial_main, pr_head) = seed_order_up_pr(&h, 77, REVISE_BRANCH);
@@ -28781,6 +29551,11 @@ async fn pr_advance_auto_queues_revise_on_owner_changes_and_inherits_paseo_bindi
     )
     .unwrap();
     let profile = &reg.targets["demo"];
+    let prior = if replaced {
+        Some(prior_draft_fixture(&h, pr_url, 77).await)
+    } else {
+        None
+    };
     h.db.insert_run_with_paseo_binding_and_repository(
         order_up_db::InsertRunRequest {
             run_id: Some(parent_run_id.clone()),
@@ -28794,10 +29569,15 @@ async fn pr_advance_auto_queues_revise_on_owner_changes_and_inherits_paseo_bindi
             stage_id: String::new(),
             stage_hash: None,
             stage_spec: None,
-            task_spec: None,
+            task_spec: prior.as_ref().map(|(_, spec)| spec.clone()),
             feedback_parent: None,
             attach_kind: Some("refit".to_owned()),
-            initial_stage: "pr_open".to_owned(),
+            initial_stage: if replaced {
+                "publish_queued"
+            } else {
+                "pr_open"
+            }
+            .to_owned(),
             initial_summary: "PR #77 open.".to_owned(),
         },
         order_up_db::CreatePaseoBindingRequest {
@@ -28823,6 +29603,9 @@ async fn pr_advance_auto_queues_revise_on_owner_changes_and_inherits_paseo_bindi
     })
     .await
     .unwrap();
+    if let Some((prior_id, _)) = prior {
+        finish_replacement_fixture(&h, &prior_id, &parent_run_id, pr_url, &pr_head).await;
+    }
 
     *h.github.owner_review_summary.lock().unwrap() = OwnerReviewSummary {
         reviews: vec![order_up_adapters::github::OwnerReview {
@@ -33870,6 +34653,15 @@ async fn expediter_owner_briefs_and_thread_continuity_combined_rehearsal() {
 #[tokio::test]
 async fn expediter_active_ci_revise_enqueues_real_run_is_idempotent_across_restart_and_never_replays_shadow(
 ) {
+    exercise_active_ci_admission(false).await;
+}
+
+#[tokio::test]
+async fn pr_revise_completed_replacement_allows_active_ci() {
+    exercise_active_ci_admission(true).await;
+}
+
+async fn exercise_active_ci_admission(replaced: bool) {
     use order_up_core::expediter::{
         ExpediterActionKind, ExpediterActionOutcome, ExpediterConfig, ExpediterMode,
         ExpediterProposal, ExpediterState, ExpediterSummary, ThreadDriveState,
@@ -33948,6 +34740,11 @@ async fn expediter_active_ci_revise_enqueues_real_run_is_idempotent_across_resta
 
     h.db.mutations().clock().pin(Some(old_dt));
     let parent_run_id = Uuid::new_v4().to_string();
+    let prior = if replaced {
+        Some(prior_draft_fixture(&h, pr_url, 116).await)
+    } else {
+        None
+    };
     h.db.insert_run_with_paseo_binding_and_repository(
         order_up_db::InsertRunRequest {
             run_id: Some(parent_run_id.clone()),
@@ -33961,10 +34758,15 @@ async fn expediter_active_ci_revise_enqueues_real_run_is_idempotent_across_resta
             stage_id: String::new(),
             stage_hash: None,
             stage_spec: None,
-            task_spec: None,
+            task_spec: prior.as_ref().map(|(_, spec)| spec.clone()),
             feedback_parent: None,
             attach_kind: Some("refit".to_owned()),
-            initial_stage: "pr_open".to_owned(),
+            initial_stage: if replaced {
+                "publish_queued"
+            } else {
+                "pr_open"
+            }
+            .to_owned(),
             initial_summary: "PR #116 open.".to_owned(),
         },
         order_up_db::CreatePaseoBindingRequest {
@@ -33990,6 +34792,9 @@ async fn expediter_active_ci_revise_enqueues_real_run_is_idempotent_across_resta
     })
     .await
     .unwrap();
+    if let Some((prior_id, _)) = prior {
+        finish_replacement_fixture(&h, &prior_id, &parent_run_id, pr_url, &pr_head).await;
+    }
 
     // Also seed a needs_you run (must NEVER trigger nudges or Paseo sends in Active mode).
     h.db.insert_run_with_repository(
@@ -34935,7 +35740,68 @@ async fn expediter_active_ci_revise_rejects_a_to_b_drift_mid_dispatch_mode_switc
     assert_eq!(tick_bad_draft.expediter_actions_executed, 0);
     assert_eq!(tick_bad_draft.expediter_actions_deferred, 1);
 
-    // Confirm ZERO child runs and ZERO auto-revise ledger writes across all 4 denial cases!
+    // The unrelated ready branch permits planning. Its unpublished candidate
+    // acquires this branch during inspection, after the controller preflight.
+    let candidate = seed_ready_owner(&h, "order-up/unrelated", &"d".repeat(40)).await;
+    let db = h.db.clone();
+    let id = candidate.clone();
+    *h.github.inspect_pr_async_hook.lock().unwrap() = Some(Arc::new(move |_, info| {
+        let db = db.clone();
+        let run_id = id.clone();
+        Box::pin(async move {
+            db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+                run_id,
+                published_branch: Some(REVISE_BRANCH.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            info
+        })
+    }));
+    for offset in [100, 110] {
+        h.db.mutations()
+            .clock()
+            .pin(Some(base_now + time::Duration::seconds(offset)));
+        let mut fresh = expediter_state(&h).await;
+        fresh.cooldowns.clear();
+        set_expediter_state(&h, &fresh).await;
+        let denied = make_controller()
+            .run_tick(cancel.clone(), true)
+            .await
+            .unwrap();
+        *h.github.inspect_pr_async_hook.lock().unwrap() = None;
+        assert_eq!(denied.expediter_actions_executed, 0);
+        assert_eq!(
+            denied.expediter_actions_deferred,
+            usize::from(offset == 100)
+        );
+        let owner =
+            h.db.read_handle()
+                .run_by_id(&candidate)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(owner.published_branch.as_deref(), Some(REVISE_BRANCH));
+        assert_eq!(owner.stage, "ready");
+        assert!(owner.published_head.is_none());
+        let parent =
+            h.db.read_handle()
+                .run_by_id(&parent_run_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(!parent.summary.contains("auto-queued CI revision"));
+    }
+    h.db.update_run_fields(order_up_db::UpdateRunFieldsRequest {
+        run_id: candidate,
+        published_branch: Some("order-up/unrelated".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Confirm zero children and ledger writes across all denials.
     assert_eq!(
         h.db.read_handle()
             .all_runs()

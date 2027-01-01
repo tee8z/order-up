@@ -190,6 +190,8 @@ struct FreshReviewPlan {
     identity: Option<order_up_core::land_queue::ChangeIdentityRecord>,
     target: Option<TargetProfile>,
     review_session: Uuid,
+    receipt_role: String,
+    recovered_verdict: Option<AuthenticatedReviewVerdict>,
     started_stamp: String,
 }
 
@@ -248,6 +250,8 @@ enum ReviewFanoutUnitInput {
         request: LaunchReviewRequest,
         repo: PathBuf,
         head: String,
+        receipt_role: String,
+        recovered_verdict: Option<Box<AuthenticatedReviewVerdict>>,
     },
     Second {
         request: LaunchReviewRequest,
@@ -800,11 +804,107 @@ fn format_triggered_review_checks_section(
     out
 }
 
+/// Durable, strictly identity-bound review verdict receipt persisted before worker
+/// teardown so controller restarts or post-verdict disconnects never lose a valid review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AuthenticatedReviewVerdict {
+    pub run_id: String,
+    pub attempt: i64,
+    pub role: String,
+    pub session_uuid: Uuid,
+    pub reviewer_provider: String,
+    pub reviewer_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub repository: String,
+    pub head: String,
+    pub decision: String,
+    #[serde(default)]
+    pub assumptions_unverified: bool,
+    pub raw_verdict: Value,
+}
+
+pub(crate) fn review_verdict_receipt_key(
+    run_id: &str,
+    attempt: i64,
+    role: &str,
+    head: &str,
+) -> String {
+    format!("review-verdict-receipt:{run_id}:{attempt}:{role}:{head}")
+}
+
+/// Idempotently persist an authenticated review verdict before worker teardown.
+/// Duplicate writes with matching identity succeed without duplicating records;
+/// conflicting identity writes fail closed.
+pub(crate) async fn persist_authenticated_review_verdict(
+    db: &OrderUpWriteDb,
+    receipt: &AuthenticatedReviewVerdict,
+) -> Result<()> {
+    anyhow::ensure!(
+        receipt.head.len() == 40 && receipt.head.bytes().all(|b| b.is_ascii_hexdigit()),
+        "review verdict receipt requires a full 40-hex head SHA"
+    );
+    let key = review_verdict_receipt_key(
+        &receipt.run_id,
+        receipt.attempt,
+        &receipt.role,
+        &receipt.head,
+    );
+    let value = serde_json::to_value(receipt)?;
+    db.update_setting_atomic(key, move |old| {
+        if old.as_ref().is_some_and(|prior| prior != &value) {
+            return Err(order_up_core::OrderUpError::InvalidData(
+                "conflicting authenticated review verdict receipt".to_owned(),
+            ));
+        }
+        Ok((value, ()))
+    })
+    .await?;
+    Ok(())
+}
+
+/// Load and strictly authenticate a previously persisted review verdict receipt.
+/// Rejects any receipt whose run, attempt, role, reviewer, repository, or head does not match.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn load_authenticated_review_verdict(
+    db: &OrderUpWriteDb,
+    run_id: &str,
+    attempt: i64,
+    role: &str,
+    reviewer_provider: &str,
+    reviewer_model: &str,
+    repository: &str,
+    head: &str,
+) -> Result<Option<AuthenticatedReviewVerdict>> {
+    let key = review_verdict_receipt_key(run_id, attempt, role, head);
+    let Some(raw) = db.setting_value(&key).await? else {
+        return Ok(None);
+    };
+    let receipt: AuthenticatedReviewVerdict =
+        serde_json::from_value(raw).context("corrupt authenticated review verdict receipt")?;
+    anyhow::ensure!(
+        !receipt.session_uuid.is_nil()
+            && receipt.run_id == run_id
+            && receipt.attempt == attempt
+            && receipt.role == role
+            && receipt.reviewer_provider == reviewer_provider
+            && receipt.reviewer_model == reviewer_model
+            && receipt.repository.eq_ignore_ascii_case(repository)
+            && receipt.head == head,
+        "persisted review verdict receipt identity mismatch (expected run={run_id} attempt={attempt} role={role} reviewer={reviewer_provider}/{reviewer_model} repo={repository} head={head})"
+    );
+    Ok(Some(receipt))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_primary_review_unit(
     tracker: &ReviewUnitTracker<'_>,
     mut request: LaunchReviewRequest,
     repo_buf: PathBuf,
+    repository: String,
     head_owned: String,
+    receipt_role: String,
+    stored: Option<AuthenticatedReviewVerdict>,
     expected_review_checks: &[String],
     expected_dispute_ids: &[String],
     has_owner_decisions: bool,
@@ -812,6 +912,54 @@ async fn run_primary_review_unit(
     if tracker.sibling_cancel.is_cancelled() {
         return tracker.mark_cancelled().await;
     }
+    let recovered = stored
+        .map(|persisted| -> Result<_> {
+            let (parsed, decision) = evaluate_verdict_for_review_with_disputes(
+                &persisted.raw_verdict,
+                &[],
+                Some(expected_review_checks),
+                Some(expected_dispute_ids),
+                has_owner_decisions,
+            )?;
+            anyhow::ensure!(
+                decision == persisted.decision,
+                "Recovered review decision changed"
+            );
+            Ok(PrimaryReviewUnitSuccess {
+                parsed,
+                decision,
+                agent_id: persisted
+                    .agent_id
+                    .as_deref()
+                    .map(Uuid::parse_str)
+                    .transpose()?,
+                assumptions_unverified: persisted.assumptions_unverified,
+            })
+        })
+        .transpose();
+    if tracker.sibling_cancel.is_cancelled() {
+        return tracker.mark_cancelled().await;
+    }
+    match recovered {
+        Ok(Some(result)) => {
+            tracker
+                .record_terminal(result.agent_id, "done", Some(&result.decision))
+                .await;
+            return crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Primary(Ok(
+                result,
+            )));
+        }
+        Err(err) => {
+            tracker
+                .record_terminal(None, "failed", Some("receipt_failed"))
+                .await;
+            return crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Primary(Err(
+                err,
+            )));
+        }
+        Ok(None) => {}
+    }
+
     if let Err(err) = tracker.bind_hosted_review(&mut request).await {
         tracker
             .record_terminal(None, "failed", Some("bind_failed"))
@@ -827,10 +975,14 @@ async fn run_primary_review_unit(
     let raw_verdict = match launch_res {
         Ok(v) => v,
         Err(launch_err) => {
-            if matches!(
-                launch_err,
-                order_up_adapters::error::AdapterError::Malformed { .. }
-            ) {
+            // Only skip timeline recovery for hard schema/malformed payloads that did NOT
+            // come from an interrupted/unattributed remote turn.
+            let is_non_recoverable_malformed = matches!(
+                &launch_err,
+                order_up_adapters::error::AdapterError::Malformed { message }
+                    if !message.starts_with(order_up_core::model::REVIEW_INTERRUPTED)
+            );
+            if is_non_recoverable_malformed {
                 if tracker.sibling_cancel.is_cancelled() {
                     return tracker.mark_cancelled().await;
                 }
@@ -851,7 +1003,7 @@ async fn run_primary_review_unit(
                     expected_cwd: repo_buf,
                     for_cleanup: false,
                 },
-                head: head_owned,
+                head: head_owned.clone(),
                 prompt: request.prompt.clone(),
                 browser_criteria: Vec::new(),
                 review_checks: expected_review_checks.to_vec(),
@@ -915,6 +1067,38 @@ async fn run_primary_review_unit(
             };
             if tracker.sibling_cancel.is_cancelled() {
                 return tracker.mark_cancelled().await;
+            }
+            // Persist the authenticated verdict before worker teardown or sibling waits so a
+            // controller restart or disconnect cannot lose a completed review.
+            if head_owned.len() == 40 && head_owned.bytes().all(|b| b.is_ascii_hexdigit()) {
+                // Only persist scrubbed fields. The evaluator reconstructs synthetic
+                // check findings, so retain just the original reviewer findings.
+                let mut clean = crate::review_disputes::sanitize_verdict_for_persistence(&parsed);
+                if let Some(findings) = raw_verdict["findings"].as_array() {
+                    clean.findings.truncate(findings.len());
+                }
+                let receipt = AuthenticatedReviewVerdict {
+                    run_id: tracker.run_id_full.to_owned(),
+                    attempt: tracker.attempt,
+                    role: receipt_role,
+                    session_uuid: tracker.session,
+                    reviewer_provider: tracker.provider.to_owned(),
+                    reviewer_model: tracker.model.to_owned(),
+                    agent_id: review_agent_id.map(|id| id.to_string()),
+                    repository,
+                    head: head_owned,
+                    decision: decision.clone(),
+                    assumptions_unverified,
+                    raw_verdict: json!(clean),
+                };
+                if let Err(err) = persist_authenticated_review_verdict(tracker.db, &receipt).await {
+                    tracker
+                        .record_terminal(review_agent_id, "failed", Some("receipt_failed"))
+                        .await;
+                    return crate::fanout::UnitOutcome::Completed(ReviewFanoutUnitOutput::Primary(
+                        Err(err.context("failed to persist authenticated review verdict")),
+                    ));
+                }
             }
             tracker
                 .record_terminal(review_agent_id, "done", Some(decision.as_str()))
@@ -2218,34 +2402,6 @@ impl PipelineContext {
                 );
             }
         }
-        // Tie-break concurrent submissions: a newer revise run that has not started
-        // coding yields to this one instead of both refusing.
-        let order = (run.created.as_str(), run.id.as_str());
-        let active: Vec<RunRow> = self
-            .db
-            .runs_in_stages(order_up_db::ACTIVE_STAGES)
-            .await?
-            .into_iter()
-            .filter(|r| {
-                !(matches!(r.stage.as_str(), "claiming" | "queued" | "preparing")
-                    && pr_revise_inputs(r.task_spec.as_deref()).is_some()
-                    && (r.created.as_str(), r.id.as_str()) > order)
-            })
-            .collect();
-        if let Some(owner) = crate::pr_revise::conflicting_revision_owner(
-            &active,
-            Some(&run.id),
-            &run.target_id,
-            &rv.pr_url,
-            &rv.head_branch,
-        ) {
-            bail!(
-                "Run {} (stage {}) is already working on PR #{}; refusing a concurrent revision.",
-                owner.identifier,
-                owner.stage,
-                rv.pr_number
-            );
-        }
         let target_git = self.git.for_target(profile);
         let fetched = target_git
             .fetch_pull_request(repo, remote_url, rv.pr_number)
@@ -2271,6 +2427,55 @@ impl PipelineContext {
         }
         let merge_base = self.git.merge_base(repo, target_tip, &fetched).await?;
         self.git.checkout_detach(repo, &fetched).await?;
+        // Tie-break concurrent submissions: a newer revise run that has not started
+        // coding yields to this one instead of both refusing.
+        let order = (run.created.as_str(), run.id.as_str());
+        let mut active: Vec<RunRow> = self
+            .db
+            .runs_in_stages(order_up_db::ACTIVE_STAGES)
+            .await?
+            .into_iter()
+            .filter(|r| {
+                !(matches!(r.stage.as_str(), "claiming" | "queued" | "preparing")
+                    && pr_revise_inputs(r.task_spec.as_deref()).is_some()
+                    && (r.created.as_str(), r.id.as_str()) > order)
+            })
+            .collect();
+        // Revalidate the exact exception recorded by explicit intake. Never
+        // inherit a different ready run or an automatic revision's ownership.
+        if let Some(audit) =
+            order_up_db::controller_store::prior_ready_draft(run.task_spec.as_deref())
+        {
+            let prior = crate::pr_revise::prior_completed_draft_run(
+                &active,
+                &run.target_id,
+                &rv.pr_url,
+                &info,
+            );
+            if audit.prior_head != info.head_ref_oid
+                || prior.is_none_or(|r| r.id != audit.prior_run_id)
+            {
+                bail!(
+                    "PR #{} publication changed after revision intake. {hint}",
+                    rv.pr_number
+                );
+            }
+            active.retain(|r| r.id != audit.prior_run_id);
+        }
+        if let Some(owner) = crate::pr_revise::conflicting_revision_owner(
+            &active,
+            Some(&run.id),
+            &run.target_id,
+            &rv.pr_url,
+            &rv.head_branch,
+        ) {
+            bail!(
+                "Run {} (stage {}) is already working on PR #{}; refusing a concurrent revision.",
+                owner.identifier,
+                owner.stage,
+                rv.pr_number
+            );
+        }
         Ok(PrRevisionCheckout {
             pr_number: rv.pr_number,
             pr_url: info.url.trim_end_matches('/').to_owned(),
@@ -4051,12 +4256,42 @@ impl PipelineContext {
                 profile.repository, pr_review.pr_number
             )
         });
+        let parsed_req_pr = parse_target_pr(&pr_url_ref, &profile.repository)
+            .with_context(|| format!("invalid pull request URL `{pr_url_ref}`"))?
+            .ok_or_else(|| {
+                anyhow!(
+                    "Pull request URL `{pr_url_ref}` does not belong to enrolled repository `{}`.",
+                    profile.repository
+                )
+            })?;
+        if parsed_req_pr.number() != pr_review.pr_number {
+            bail!(
+                "Pull request number #{} does not match PR URL `{pr_url_ref}`.",
+                pr_review.pr_number
+            );
+        }
         let viewed = self.github.view_pr(&pr_url_ref).await.with_context(|| {
             format!(
                 "inspect pull request #{}: {}",
                 pr_review.pr_number, pr_url_ref
             )
         })?;
+        let parsed_viewed_pr = parse_target_pr(&viewed.url, &profile.repository)
+            .with_context(|| format!("invalid GitHub PR URL `{}`", viewed.url))?
+            .ok_or_else(|| {
+                anyhow!(
+                    "GitHub returned PR URL `{}` outside enrolled repository `{}`.",
+                    viewed.url,
+                    profile.repository
+                )
+            })?;
+        if parsed_viewed_pr.number() != pr_review.pr_number {
+            bail!(
+                "GitHub returned PR #{} for requested PR #{}.",
+                parsed_viewed_pr.number(),
+                pr_review.pr_number
+            );
+        }
         let fetched = self
             .git
             .for_target(profile)
@@ -5234,7 +5469,7 @@ impl PipelineContext {
 The isolated shell has no provider credentials. Skip `buzz-subagent review` and leave independent review to Order Up after verification.
 For isolated jobs, check `buzz-job-git status` first. When available, use it for all GitHub work. The shell cannot read signing keys, GitHub tokens or relay credentials. Do not seek credentials, change permissions or bypass the helper. Use a writable temporary directory for HOME and build caches if needed.
 Run `buzz-job-git checkout DIR` for a fresh shallow checkout, then cd into DIR. For an existing Order Up draft specified by the task, add `--pr NUMBER` to status, checkout and publish. Confirm the repository, branch and head before editing.
-Run the required tests, inspect the changes and stage only intended files. Use `buzz-job-git publish -m "type: summary" --body-file /tmp/pr-body.md` (include the same --pr NUMBER for updates). This command signs, pushes and verifies the draft. Report the exact returned branch, head and pr_url. If an existing draft needs no changes after verification, use its current status --pr output. Return the result through the harness for independent review. Order Up handles the GitHub review comment and ready-for-review transition when configured. A missing gh login or relay key is expected in an isolated job. Never approve your own work or claim the PR is ready based on a private review. If the helper is unavailable, use only previously authorized tools and never expose credentials."#);
+Run the required tests, inspect the changes and stage only intended files. Use `buzz-job-git publish -m "type: summary"` (or add `--body "<details>"` for a rich inline PR description, or `--body-file PATH` only after writing and verifying a readable file at PATH; include the same `--pr NUMBER` for updates). This command signs, pushes and verifies the draft. Report the exact returned branch, head and pr_url. If an existing draft needs no changes after verification, use its current status --pr output. Return the result through the harness for independent review. Order Up handles the GitHub review comment and ready-for-review transition when configured. A missing gh login or relay key is expected in an isolated job. Never approve your own work or claim the PR is ready based on a private review. If the helper is unavailable, use only previously authorized tools and never expose credentials."#);
                 }
                 let mut bind = crate::job_events::PendingJobBind::new(
                     agent_pubkey.clone(),
@@ -9218,6 +9453,40 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
         }
 
+        // Resolve the authenticated session before allocating a worker, checkout,
+        // or usage key. Each explicit retry has a separate receipt on the same head.
+        let resume_kind = if is_pr_review {
+            "pr_review_resume"
+        } else {
+            "pr_resume"
+        };
+        let resume_id = self
+            .db
+            .rounds_for_run_kind(&run.id, resume_kind)
+            .await?
+            .into_iter()
+            .filter(|r| r.attempt == run.attempt)
+            .map(|r| r.id)
+            .max();
+        let receipt_role =
+            resume_id.map_or_else(|| "review".to_owned(), |id| format!("review:resume-{id}"));
+        let recovered_verdict = load_authenticated_review_verdict(
+            &self.db,
+            &run.id,
+            run.attempt,
+            &receipt_role,
+            &reviewer.provider,
+            &reviewer.model,
+            target
+                .as_ref()
+                .map_or("", |profile| profile.repository.as_str()),
+            head,
+        )
+        .await?;
+        let review_session = recovered_verdict
+            .as_ref()
+            .map_or_else(Uuid::new_v4, |receipt| receipt.session_uuid);
+
         Ok(PreparedReviewPlan::RunFresh(Box::new(FreshReviewPlan {
             owner_decisions,
             coding,
@@ -9232,7 +9501,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             second,
             identity,
             target,
-            review_session: Uuid::new_v4(),
+            review_session,
+            receipt_role,
+            recovered_verdict,
             started_stamp: format_utc_seconds(now),
         })))
     }
@@ -9372,6 +9643,34 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         review_outcome
     }
 
+    async fn recorded_review_usage(
+        &self,
+        run: &RunRow,
+        reviewer: &AgentActor,
+        usage_id: &str,
+    ) -> Result<Option<order_up_core::usage::SessionUsage>> {
+        let Some(row) = self.db.read_handle().session_usage_by_id(usage_id).await? else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            row.run_id == run.id
+                && row.attempt == run.attempt
+                && row.role == "review"
+                && row.target_id == run.target_id
+                && row.provider == reviewer.provider
+                && row.model == reviewer.model,
+            "Recorded review session usage identity mismatch"
+        );
+        Ok(Some(order_up_core::usage::SessionUsage {
+            input_tokens: row.input_tokens,
+            output_tokens: row.output_tokens,
+            cached_tokens: row.cached_tokens,
+            cache_write_tokens: row.cache_write_tokens,
+            total_tokens: row.total_tokens,
+            cost_usd: row.cost_usd,
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_fresh_review_body(
         &self,
@@ -9449,21 +9748,25 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let mode = plan
             .policy
             .mode_for_role(&plan.reviewer.provider, "review")?;
-        let remote_ref_note = if let Some(ref branch) = run.published_branch {
-            let repo_name = plan
-                .target
-                .as_ref()
-                .map(|p| p.repository.as_str())
-                .unwrap_or_default();
-            let pr_note = run
-                .pr_url
-                .as_deref()
-                .map(|u| format!(", PR: {u}"))
-                .unwrap_or_default();
-            format!("\nRepository: `{repo_name}`, branch: `{branch}`{pr_note}")
-        } else {
-            String::new()
-        };
+        let remote_ref_note = build_review_remote_ref_note(
+            run,
+            plan.target.as_ref(),
+            base,
+            head,
+            self.config.is_remote_runtime(),
+        )?;
+        if self.config.is_remote_runtime() {
+            let observed_head = self.git.rev_parse(repo, "HEAD").await.with_context(|| {
+                format!(
+                    "remote review source unavailable: could not verify prepared checkout head `{head}`"
+                )
+            })?;
+            if observed_head != head {
+                bail!(
+                    "remote review head drift: prepared checkout is at `{observed_head}`, expected `{head}`"
+                );
+            }
+        }
         let coder_usage_rows = self
             .db
             .run_session_usage(&run.id, run.attempt)
@@ -9701,6 +10004,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 request,
                 repo: review_cwd,
                 head: head.to_owned(),
+                receipt_role: plan.receipt_role.clone(),
+                recovered_verdict: plan.recovered_verdict.clone().map(Box::new),
             },
         ));
 
@@ -9865,6 +10170,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             }
         };
         for active in &upfront_sessions {
+            if active.role == "review" && plan.recovered_verdict.is_some() {
+                continue;
+            }
             let _ = self
                 .db
                 .record_worker_session(order_up_db::RecordWorkerSessionRequest {
@@ -9898,6 +10206,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         if let Some(slot) = external_binds {
             *slot = Some(Arc::clone(&bind_slots));
         }
+        let primary_repository = plan
+            .target
+            .as_ref()
+            .map(|t| t.repository.clone())
+            .unwrap_or_default();
         let fanout_outcome = crate::fanout::run_fanout_with_control(
             units,
             cancel.clone(),
@@ -9913,6 +10226,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 let teardown_progress = Arc::clone(teardown_progress);
                 let expected_checks = Arc::clone(&triggered_check_ids);
                 let expected_disputes = Arc::clone(&active_dispute_ids);
+                let primary_repository = primary_repository.clone();
                 async move {
                     let session_state = &session_states[unit.index];
                     let bind_slot = &bind_slots.units[unit.index];
@@ -9921,7 +10235,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             request,
                             repo: repo_buf,
                             head: head_owned,
+                            receipt_role,
+                            recovered_verdict,
                         } => {
+                            // Preserve the original workspace on a recovered worker.
+                            let ws_id = ws_id.filter(|_| recovered_verdict.is_none());
                             let role = request.role.clone();
                             let session = request.session;
                             let provider = request.provider.clone();
@@ -9946,7 +10264,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 &tracker,
                                 request,
                                 repo_buf,
+                                primary_repository,
                                 head_owned,
+                                receipt_role,
+                                recovered_verdict.map(|receipt| *receipt),
                                 &expected_checks,
                                 &expected_disputes,
                                 has_owner_decisions,
@@ -10494,6 +10815,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 review_checks: None,
                                 dispute_resolutions: None,
                                 efficiency: None,
+                                escalation_reason: Some(fallback_notes.to_owned()),
                             },
                             primary_decision.to_owned(),
                             true,
@@ -10561,7 +10883,21 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         // Best-effort capture of the primary reviewer session's own token usage & churn
         // when primary completed normally (its `run_worker_sessions` terminal status was
         // already recorded inside the fan-out task).
-        let reviewer_telemetry = if primary_completed {
+        let usage_id = format!("{}:{}:review:{review_session}", run.id, run.attempt);
+        // Reading the recent page is sufficient for the coder brief, but a
+        // recovered session can be older than every row on that page.
+        let reviewer_usage = async {
+            if plan.recovered_verdict.is_some() {
+                if let Some(original) = self
+                    .recorded_review_usage(run, &plan.reviewer, &usage_id)
+                    .await?
+                {
+                    return Ok(Some(original));
+                }
+            }
+            if !primary_completed {
+                return Ok(None);
+            }
             let telemetry = match primary_agent_id {
                 Some(rev_agent_id) => self
                     .paseo
@@ -10582,10 +10918,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 let u = telemetry.as_ref().and_then(|(u, _)| u.as_ref());
                 let churn = telemetry.as_ref().map(|(_, c)| c);
                 let reviewer_usage_req = RecordSessionUsageRequest {
-                    id: Some(format!(
-                        "{}:{}:review:{review_session}",
-                        run.id, run.attempt
-                    )),
+                    id: Some(usage_id.clone()),
                     target_id: run.target_id.clone(),
                     run_id: run.id.clone(),
                     attempt: run.attempt,
@@ -10610,17 +10943,25 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     created_at: Some(fanout_finished_stamp.clone()),
                 };
                 if let Err(err) = self.db.record_session_usage(reviewer_usage_req).await {
+                    // A concurrent commit can win between lookup and write.
+                    // Never report the losing measurement as the saved usage.
                     tracing::warn!(
                         run_id = %run.id,
                         %err,
                         "failed to record reviewer session_usage telemetry"
                     );
+                    return self
+                        .recorded_review_usage(run, &plan.reviewer, &usage_id)
+                        .await;
                 }
             }
-            telemetry
-        } else {
+            Ok(telemetry.and_then(|(usage, _)| usage))
+        }
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(run_id = %run.id, %err, "review usage unavailable, skipping recapture");
             None
-        };
+        });
 
         if !disclosures.is_empty() || !parsed.assumptions.is_empty() {
             let changed_paths = match plan.identity.as_ref() {
@@ -10781,7 +11122,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             "reviewer": RecordedParticipant::from_actor(&plan.reviewer, &plan.policy),
             "independence": plan.independence.as_str(),
             "coder_usage": coder_usage,
-            "reviewer_usage": reviewer_telemetry.as_ref().and_then(|(u, _)| u.as_ref()),
+            "reviewer_usage": reviewer_usage,
             "verdict": parsed,
         });
         // Only the combined outcome is an authorization receipt. Keep
@@ -11697,6 +12038,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
 
         // Read-only PR review runs complete directly with their structured verdict
         // and findings — never requiring verification receipts, coder revisions, or PR publication.
+        // Escalations (including zero-finding escalations) transition to `needs_you` with
+        // their structured escalation reason so they can never appear as a passed review.
         if let Some(pr_review) = pr_review_inputs(run.task_spec.as_deref()) {
             let pr_label = run
                 .pr_url
@@ -11712,6 +12055,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 executed.decision,
                 executed.parsed.findings.len(),
             );
+            if executed.decision == "escalate" {
+                if let Some(reason) = executed.parsed.escalation_detail() {
+                    summary.push_str(&format!("\n\nEscalation reason: {reason}"));
+                }
+            }
             if !executed.parsed.findings.is_empty() {
                 summary.push_str("\n\nFindings:\n");
                 for f in &executed.parsed.findings {
@@ -11721,13 +12069,18 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     ));
                 }
             }
+            let (stage, notice) = match executed.decision.as_str() {
+                "escalate" => ("needs_you", "review_escalated"),
+                "changes" => ("done", "review_changes_requested"),
+                _ => ("done", "review_complete"),
+            };
             self.db
                 .record_run_event(RecordRunEventRequest {
                     run_id: run.id.clone(),
-                    stage: "done".to_owned(),
+                    stage: stage.to_owned(),
                     summary,
                     stamp: None,
-                    notice: Some("review_complete".to_owned()),
+                    notice: Some(notice.to_owned()),
                     emit_outbox: true,
                 })
                 .await?;
@@ -11739,6 +12092,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 bail!("The independent review needs attention.\n{deadlock_summary}");
             }
             let mut notes: Vec<String> = Vec::new();
+            if executed.decision == "escalate" {
+                if let Some(reason) = executed.parsed.escalation_detail() {
+                    notes.push(format!("Escalation reason: {reason}"));
+                }
+            }
             if executed.parsed.decisions_honored == Some(false) {
                 notes.push("Resolved owner decisions were not fully reflected in the diff.".into());
             }
@@ -13873,6 +14231,119 @@ pub(crate) fn replayed_evidence_confirms_witnesses(
         .all(|name| recorded.get(name.as_str()).and_then(Value::as_str) == Some("pass"))
 }
 
+/// Construct authoritative repository and PR review context independently of
+/// `run.published_branch` so standalone read-only PR reviews, published drafts,
+/// specialist lenses, second opinions, and tie-breakers always receive canonical
+/// repository identity and never guess a repository from a worker's default workspace.
+pub(crate) fn build_review_remote_ref_note(
+    run: &RunRow,
+    target: Option<&TargetProfile>,
+    base: &str,
+    head: &str,
+    is_remote: bool,
+) -> Result<String> {
+    let canonical_repo = target
+        .map(|p| p.repository.trim())
+        .filter(|s| !s.is_empty());
+    let pr_review = pr_review_inputs(run.task_spec.as_deref());
+    let pr_revise = pr_revise_inputs(run.task_spec.as_deref());
+
+    let run_pr_url = run
+        .pr_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let spec_pr_url = pr_review
+        .as_ref()
+        .and_then(|r| r.pr_url.as_deref())
+        .or_else(|| pr_revise.as_ref().map(|r| r.pr_url.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let expected_pr_number = pr_review
+        .as_ref()
+        .map(|r| r.pr_number)
+        .or_else(|| pr_revise.as_ref().map(|r| r.pr_number));
+
+    // Validate every trusted PR URL present against the registered repository and PR number.
+    let mut resolved_pr_number = expected_pr_number;
+    for candidate_url in [run_pr_url, spec_pr_url].into_iter().flatten() {
+        let parsed = if let Some(repo) = canonical_repo {
+            parse_target_pr(candidate_url, repo)
+                .with_context(|| format!("Invalid review PR URL `{candidate_url}`"))?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Review PR URL `{candidate_url}` does not belong to target repository `{repo}`."
+                    )
+                })?
+        } else {
+            github::parse_pr_ref(candidate_url)
+                .with_context(|| format!("Invalid review PR URL `{candidate_url}`"))?
+        };
+        if let Some(expected_num) = resolved_pr_number {
+            if parsed.number() != expected_num {
+                bail!("Review PR number #{expected_num} does not match PR URL `{candidate_url}`.");
+            }
+        } else {
+            resolved_pr_number = Some(parsed.number());
+        }
+    }
+
+    let pr_url = run_pr_url.or(spec_pr_url);
+    let branch = run
+        .published_branch
+        .as_deref()
+        .or_else(|| pr_revise.as_ref().map(|r| r.head_branch.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if canonical_repo.is_none() && pr_url.is_none() && branch.is_none() {
+        return Ok(String::new());
+    }
+
+    let mut header_parts: Vec<String> = Vec::new();
+    if let Some(repo) = canonical_repo {
+        header_parts.push(format!("Repository: `{repo}`"));
+    }
+    if let Some(branch_name) = branch {
+        header_parts.push(format!("branch: `{branch_name}`"));
+    }
+    match (resolved_pr_number, pr_url) {
+        (Some(num), Some(url)) => header_parts.push(format!("PR: #{num} ({url})")),
+        (Some(num), None) => header_parts.push(format!("PR: #{num}")),
+        (None, Some(url)) => header_parts.push(format!("PR: {url}")),
+        (None, None) => {}
+    }
+    header_parts.push(format!("base: `{base}`"));
+    header_parts.push(format!("head: `{head}`"));
+
+    let mut note = format!("\n{}", header_parts.join(", "));
+    note.push_str(&format!(
+        "\nAuthoritative review target: inspect ONLY this repository and commit `{head}`. \
+         Never guess or substitute a repository from the worker's default workspace."
+    ));
+    if is_remote {
+        if let (Some(repo), Some(num)) = (canonical_repo, resolved_pr_number) {
+            note.push_str(&format!(
+                "\nRemote read-only source verification: confirm `buzz-job-git status` matches `{repo}`, \
+                 obtain an isolated read-only checkout via `buzz-job-git source-pr {num} <fresh-dir> --expected-sha {head}`, \
+                 and verify the complete diff (`refs/source/merge-base`..`refs/source/head`) and required isolated tests \
+                 inside that checkout before judging. Do not push, publish, or modify the PR. \
+                 If the tools socket, source checkout, or repository is unavailable or the head drifts, \
+                 return `verdict: \"escalate\"` with the exact infrastructure failure in `escalation_reason` — \
+                 never return `verdict: \"pass\"` without inspecting the actual source."
+            ));
+        } else if let Some(repo) = canonical_repo {
+            note.push_str(&format!(
+                "\nRemote read-only source verification: verify your checkout belongs to `{repo}` at exact commit `{head}` \
+                 (base `{base}`) before judging. Do not push, publish, or modify any branch or PR. \
+                 If source inspection cannot occur, return `verdict: \"escalate\"` with the exact infrastructure failure \
+                 in `escalation_reason` — never return `verdict: \"pass\"` without inspecting the actual source."
+            ));
+        }
+    }
+    Ok(note)
+}
+
 /// Keep malformed URLs distinct from valid PRs in another repository (`Ok(None)`).
 /// Recovery and promotion skip both, but job prompts and review report them separately.
 fn parse_target_pr(url: &str, repository: &str) -> AdapterResult<Option<PrRef>> {
@@ -14564,6 +15035,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             review_checks: None,
             dispute_resolutions: None,
             efficiency: None,
+            escalation_reason: None,
         };
         let actor = AgentActor {
             provider: "codex".to_owned(),
@@ -15537,5 +16009,273 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         writer_cancel.cancel();
         let _ = writer_handle.await;
+    }
+
+    #[test]
+    fn build_review_remote_ref_note_supplies_repo_identity_without_published_branch() {
+        let head = "88cd231e9d2ac72d31eedf6c4fe38d7bc2a74b94";
+        let base = "1111111111111111111111111111111111111111";
+        let pr_url = "https://github.com/voltagecloud/frontend-turbo/pull/2928";
+        let profile = order_up_core::config::ProjectRegistry::from_toml_str(
+            "version = 2\n[targets.frontend]\nname = 'Frontend'\nproject = 'FE'\n\
+             repository = 'voltagecloud/frontend-turbo'\nbranch = 'main'\ndeployment = 'test'\n",
+        )
+        .unwrap()
+        .targets
+        .remove("frontend")
+        .unwrap();
+
+        let make_run =
+            |published_branch: Option<&str>, run_pr_url: Option<&str>, spec: Option<String>| {
+                RunRow {
+                    id: "5c0fe00b-0000-4000-8000-000000000001".to_owned(),
+                    issue_id: -1,
+                    identifier: "PA-5c0fe00b".to_owned(),
+                    title: "Review frontend #2928".to_owned(),
+                    instructions: "Review PR #2928".to_owned(),
+                    fingerprint: String::new(),
+                    stage: "review_queued".to_owned(),
+                    attempt: 1,
+                    created: String::new(),
+                    updated: String::new(),
+                    head: Some(head.to_owned()),
+                    tree: None,
+                    agent_id: None,
+                    summary: String::new(),
+                    pr_url: run_pr_url.map(str::to_owned),
+                    cancel: 0,
+                    base: Some(base.to_owned()),
+                    target_id: "frontend".to_owned(),
+                    profile_hash: String::new(),
+                    stage_id: String::new(),
+                    stage_hash: None,
+                    stage_spec: None,
+                    task_spec: spec,
+                    feedback_parent: None,
+                    published_head: None,
+                    published_branch: published_branch.map(str::to_owned),
+                    order_id: None,
+                }
+            };
+
+        // Regression PA-5c0fe00b: read-only review with no published_branch still gets full
+        // canonical repository, PR number, PR URL, base, head, and remote source-pr instructions.
+        let readonly_spec = serde_json::json!({
+            "inputs": {
+                "kind": PR_REVIEW_TASK,
+                "pr_number": 2928,
+                "pr_url": pr_url,
+            }
+        })
+        .to_string();
+        let readonly_run = make_run(None, Some(pr_url), Some(readonly_spec.clone()));
+        let note = build_review_remote_ref_note(&readonly_run, Some(&profile), base, head, true)
+            .expect("read-only review context should build cleanly");
+        assert!(
+            note.contains("Repository: `voltagecloud/frontend-turbo`"),
+            "{note}"
+        );
+        assert!(
+            note.contains("PR: #2928 (https://github.com/voltagecloud/frontend-turbo/pull/2928)"),
+            "{note}"
+        );
+        assert!(note.contains(&format!("base: `{base}`")), "{note}");
+        assert!(note.contains(&format!("head: `{head}`")), "{note}");
+        assert!(!note.contains("branch:"), "{note}");
+        assert!(
+            note.contains("Never guess or substitute a repository"),
+            "{note}"
+        );
+        assert!(
+            note.contains(&format!(
+                "buzz-job-git source-pr 2928 <fresh-dir> --expected-sha {head}"
+            )),
+            "{note}"
+        );
+        assert!(
+            note.contains("never return `verdict: \"pass\"` without inspecting"),
+            "{note}"
+        );
+
+        // Missing branch name must not suppress PR URL even when run.pr_url is absent and
+        // only task_spec carries the PR URL.
+        let spec_only_run = make_run(None, None, Some(readonly_spec));
+        let spec_note =
+            build_review_remote_ref_note(&spec_only_run, Some(&profile), base, head, false)
+                .unwrap();
+        assert!(spec_note.contains(pr_url), "{spec_note}");
+
+        // Published draft review keeps branch, repository, and PR URL.
+        let draft_run = make_run(Some("order-up/pa-5c0fe00b-5c0fe00b"), Some(pr_url), None);
+        let draft_note =
+            build_review_remote_ref_note(&draft_run, Some(&profile), base, head, false).unwrap();
+        assert!(
+            draft_note.contains("Repository: `voltagecloud/frontend-turbo`"),
+            "{draft_note}"
+        );
+        assert!(
+            draft_note.contains("branch: `order-up/pa-5c0fe00b-5c0fe00b`"),
+            "{draft_note}"
+        );
+        assert!(draft_note.contains(pr_url), "{draft_note}");
+
+        // Mismatched repository fails closed before review.
+        let wrong_repo_run = make_run(
+            None,
+            Some("https://github.com/voltagecloud/buzz/pull/2928"),
+            None,
+        );
+        let err = build_review_remote_ref_note(&wrong_repo_run, Some(&profile), base, head, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("does not belong to target repository"),
+            "{err}"
+        );
+
+        // Mismatched PR number between task_spec and pr_url fails closed before review.
+        let wrong_num_spec = serde_json::json!({
+            "inputs": {
+                "kind": PR_REVIEW_TASK,
+                "pr_number": 9999,
+                "pr_url": pr_url,
+            }
+        })
+        .to_string();
+        let wrong_num_run = make_run(None, Some(pr_url), Some(wrong_num_spec));
+        let err = build_review_remote_ref_note(&wrong_num_run, Some(&profile), base, head, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not match PR URL"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn authenticated_review_verdict_receipt_recovers_idempotently_and_rejects_mismatches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("state.sqlite");
+        let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+        let writer_cancel = CancellationToken::new();
+        let writer_task = tokio::spawn(writer.run(writer_cancel.clone()));
+        let head = "0123456789abcdef0123456789abcdef01234567";
+        let raw_verdict = serde_json::json!({
+            "verdict": "escalate",
+            "findings": [],
+            "test_integrity": {
+                "weakened": false,
+                "hardcoded_or_special_cased": false,
+                "notes": "Remote reviewer lacked source checkout"
+            },
+            "within_task_scope": true,
+            "escalation_reason": "tools socket missing in review sandbox"
+        });
+        let (parsed, decision) = evaluate_verdict_for_review_with_disputes(
+            &raw_verdict,
+            &[],
+            Some(&[]),
+            Some(&[]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(decision, "escalate");
+        assert_eq!(
+            parsed.escalation_detail().as_deref(),
+            Some("tools socket missing in review sandbox")
+        );
+
+        let receipt = AuthenticatedReviewVerdict {
+            run_id: "17093428-0000-4000-8000-000000000001".to_owned(),
+            attempt: 1,
+            role: "review".to_owned(),
+            session_uuid: Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap(),
+            reviewer_provider: "claude".to_owned(),
+            reviewer_model: "claude-opus-4-6".to_owned(),
+            agent_id: Some("33333333-3333-4333-8333-333333333333".to_owned()),
+            repository: "voltagecloud/docs".to_owned(),
+            head: head.to_owned(),
+            decision: decision.clone(),
+            assumptions_unverified: false,
+            raw_verdict: raw_verdict.clone(),
+        };
+
+        // Persist and verify idempotent duplicate write succeeds cleanly.
+        persist_authenticated_review_verdict(&db, &receipt)
+            .await
+            .unwrap();
+        persist_authenticated_review_verdict(&db, &receipt)
+            .await
+            .unwrap();
+
+        // Shut down the writer and reopen SQLite to simulate a real controller restart.
+        writer_cancel.cancel();
+        let _ = writer_task.await;
+        drop(db);
+
+        let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+        let writer_cancel = CancellationToken::new();
+        let writer_task = tokio::spawn(writer.run(writer_cancel.clone()));
+
+        let loaded = load_authenticated_review_verdict(
+            &db,
+            &receipt.run_id,
+            1,
+            "review",
+            "claude",
+            "claude-opus-4-6",
+            "VOLTAGECLOUD/DOCS",
+            head,
+        )
+        .await
+        .unwrap()
+        .expect("persisted receipt must survive restart");
+        assert_eq!(loaded, receipt);
+
+        // Mismatched attempt or head finds no receipt; mismatched reviewer or repository rejects.
+        assert!(load_authenticated_review_verdict(
+            &db,
+            &receipt.run_id,
+            2,
+            "review",
+            "claude",
+            "claude-opus-4-6",
+            "voltagecloud/docs",
+            head,
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert!(load_authenticated_review_verdict(
+            &db,
+            &receipt.run_id,
+            1,
+            "review",
+            "codex",
+            "claude-opus-4-6",
+            "voltagecloud/docs",
+            head,
+        )
+        .await
+        .is_err());
+        assert!(load_authenticated_review_verdict(
+            &db,
+            &receipt.run_id,
+            1,
+            "review",
+            "claude",
+            "claude-opus-4-6",
+            "voltagecloud/other",
+            head,
+        )
+        .await
+        .is_err());
+
+        // Conflicting overwrite with different reviewer fails closed.
+        let mut conflicting = receipt.clone();
+        conflicting.reviewer_provider = "codex".to_owned();
+        assert!(persist_authenticated_review_verdict(&db, &conflicting)
+            .await
+            .is_err());
+
+        writer_cancel.cancel();
+        let _ = writer_task.await;
     }
 }

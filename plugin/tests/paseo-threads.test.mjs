@@ -362,6 +362,45 @@ test("the read-only card follows a draft through promotion without showing the o
   assert.equal(presentResumedPr({ ...open, stage: "ready", pr_url: null }).headline, "Ready to open a draft PR.");
 });
 
+test("read-only retries on one attempt deliver each card and notice to its own caller", async () => {
+  const { snapshot, observer } = resumedDraft();
+  const second = "44444444-4444-4444-8444-444444444444";
+  const [marker, notice] = [snapshot.events[1], snapshot.events[3]];
+  const eventsFor = (round, agent, seq) => {
+    const event_id = marker.event_id + ":review-" + round;
+    const payload_json = JSON.stringify({ observer_agent_id: agent });
+    return [
+      { ...marker, seq, event_id, payload_json, stage: "review_queued" },
+      { ...notice, seq: seq + 1, event_id: event_id + ":notice:needs_you", payload_json },
+    ];
+  };
+  const calls = [], acks = [];
+  const adapter = {
+    async inspectParent() { return { exists: true, archived: false, turnActive: false }; },
+    async appendTimeline(id, item) { calls.push([id, item.kind]); },
+    async ack(id, body) { acks.push(body.delivered_event_ids); },
+    async wakeParent() { assert.fail("observers cannot wake an agent"); },
+  };
+  const seen = new Map();
+  const sync = () => reconcileBoundRunSnapshot(snapshot, snapshot.binding.paseo_server_id, adapter, seen);
+  const firstEvents = eventsFor(81, observer, 12);
+  const secondEvents = eventsFor(82, second, 14);
+  snapshot.events = firstEvents;
+  await sync();
+  // Delayed acknowledgement leaves the old pair visible during retry two.
+  snapshot.events = [...firstEvents, ...secondEvents];
+  snapshot.latest_seq = 15;
+  await sync();
+  assert.deepEqual(calls, [
+    [observer, RUN_CARD_KIND], [observer, RUN_NOTICE_KIND],
+    [second, RUN_CARD_KIND], [second, RUN_NOTICE_KIND],
+  ]);
+  assert.deepEqual(acks, [firstEvents, secondEvents].map((pair) => pair.map((ev) => ev.event_id)));
+  snapshot.events = [...firstEvents, ...secondEvents.map((ev) => ({ ...ev, payload_json: "{}" }))];
+  await reconcileBoundRunSnapshot(snapshot, snapshot.binding.paseo_server_id, adapter, new Map());
+  assert.equal(calls.length, 4);
+});
+
 test("a verified second chat gets one read-only card and its own notice after a same-attempt review", async () => {
   const { snapshot, observer } = resumedDraft();
   const calls = [], acks = [];

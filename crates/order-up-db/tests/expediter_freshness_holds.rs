@@ -1524,6 +1524,19 @@ async fn admit_auto_revise_revalidates_parent_identity_live_review_batch_and_act
         .unwrap(),
         AutoReviseAdmitOutcome::ConflictingRun(c) if c.run_id == "r-active-revise"
     ));
+    // Verification can finish while forge inspection is in flight.
+    sqlx::query("UPDATE runs SET stage = 'ready' WHERE id = 'r-active-revise'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.admit_auto_revise_run(build_req(
+            "r-reval", 1, &head, branch, &batch_701, "c-conflict-ready"
+        ))
+        .await
+        .unwrap(),
+        AutoReviseAdmitOutcome::ConflictingRun(c) if c.run_id == "r-active-revise"
+    ));
 
     // 10. Clear conflict -> valid control admits cleanly.
     sqlx::query("UPDATE runs SET stage = 'done' WHERE id = 'r-active-revise'")

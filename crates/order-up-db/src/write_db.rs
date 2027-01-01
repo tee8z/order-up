@@ -744,6 +744,16 @@ impl OrderUpWriteDb {
             .await
     }
 
+    pub async fn check_readonly_review_retry(
+        &self,
+        expected: &RunRow,
+        max_resumes: i64,
+    ) -> order_up_core::Result<()> {
+        self.controller
+            .check_readonly_review_retry(self.db.readers(), expected, max_resumes)
+            .await
+    }
+
     pub async fn check_pr_resume_eligibility(
         &self,
         expected: &RunRow,
@@ -828,6 +838,18 @@ impl OrderUpWriteDb {
                 crate::controller_store::PrResumeAction::VerifyPr,
                 now,
             )
+            .await
+    }
+
+    #[sole_writer::write(conn, now)]
+    pub async fn resume_readonly_pr_review(
+        &self,
+        expected: RunRow,
+        observer: Option<crate::paseo_threads::ResumeObserver>,
+        max_resumes: i64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        self.controller
+            .resume_readonly_pr_review(conn, &expected, observer.as_ref(), max_resumes, now)
             .await
     }
 

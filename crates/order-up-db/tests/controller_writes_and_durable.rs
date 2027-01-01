@@ -598,6 +598,244 @@ async fn wait_for_prior_writes(db: &OrderUpWriteDb) {
     release.send(()).unwrap();
 }
 
+async fn ready_draft_and_revision(db: &OrderUpWriteDb) -> (String, InsertRunRequest) {
+    let prior = db
+        .insert_run(sample_run_req(101, "T-101", "ready"))
+        .await
+        .unwrap()
+        .run_id;
+    let url = "https://github.com/acme/repo/pull/42";
+    let branch = "order-up/example";
+    let head = "a".repeat(40);
+    db.update_run_fields(UpdateRunFieldsRequest {
+        run_id: prior.clone(),
+        head: Some(head.clone()),
+        published_head: Some(head.clone()),
+        published_branch: Some(branch.into()),
+        pr_url: Some(url.into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let task = serde_json::json!({"inputs":{
+        "kind":"pr-revise", "pr_number":42, "pr_url":url, "head_branch":branch,
+        "queued_head":head, "prior_run_id":prior, "prior_stage":"ready", "prior_head":head
+    }});
+    (
+        prior,
+        InsertRunRequest {
+            task_spec: Some(task.to_string()),
+            ..sample_run_req(102, "T-102", "queued")
+        },
+    )
+}
+
+#[tokio::test]
+async fn pr_revise_predecessor_cancel_serializes_with_admission_and_failure() {
+    let dir = TempDir::new().unwrap();
+    let (db, writer) = OrderUpWriteDb::open(&dir.path().join("runs.sqlite3"), 16, None)
+        .await
+        .unwrap();
+    let (prior, revision) = ready_draft_and_revision(&db).await;
+    let child = db.insert_run(revision.clone()).await.unwrap().run_id;
+    // No child PR URL yet. The audited run ID already protects the predecessor.
+    let err = db.request_cancel(prior.clone()).await.unwrap_err();
+    assert!(
+        err.to_string().contains("active draft replacement"),
+        "{err}"
+    );
+    db.record_run_event(RecordRunEventRequest {
+        run_id: child,
+        stage: "failed".into(),
+        summary: "Verification failed".into(),
+        stamp: None,
+        notice: None,
+        emit_outbox: false,
+    })
+    .await
+    .unwrap();
+    let old = db.read_handle().run_by_id(&prior).await.unwrap().unwrap();
+    assert_eq!(old.stage, "ready");
+    assert!(!old.is_cancelled());
+
+    // Now cancellation wins before the next revision commits its stale inspection.
+    db.request_cancel(prior).await.unwrap();
+    let err = db.insert_run(revision).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Draft publication changed during revision admission"),
+        "{err}"
+    );
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn pr_revise_publication_protects_predecessor_and_rechecks_legacy_cancellation() {
+    use sqlx::ConnectOptions as _;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("runs.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
+    let (prior, revision) = ready_draft_and_revision(&db).await;
+    let child = db.insert_run(revision).await.unwrap().run_id;
+    let claim = ClaimPublicationRequest {
+        run_id: child.clone(),
+        repository: "acme/repo".into(),
+        base_ref: "main".into(),
+        branch: "order-up/example".into(),
+        head: "b".repeat(40),
+    };
+    let url = "https://github.com/acme/repo/pull/42";
+    db.update_run_fields(UpdateRunFieldsRequest {
+        run_id: child.clone(),
+        head: Some(claim.head.clone()),
+        stage: Some("ready".into()),
+        published_branch: Some(claim.branch.clone()),
+        pr_url: Some(url.into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    // Inject prior-version state that the current writer can no longer produce.
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    let legacy_cancel = |flag: bool| {
+        sqlx::query("UPDATE runs SET cancel = ? WHERE id = ?")
+            .bind(flag)
+            .bind(prior.clone())
+    };
+    legacy_cancel(true).execute(&mut conn).await.unwrap();
+    let err = db
+        .queue_publish(child.clone(), claim.head.clone())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("predecessor changed"), "{err}");
+    legacy_cancel(false).execute(&mut conn).await.unwrap();
+    db.queue_publish(child.clone(), claim.head.clone())
+        .await
+        .unwrap();
+    legacy_cancel(true).execute(&mut conn).await.unwrap();
+    let err = db
+        .claim_publication_durable(claim.clone())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("predecessor changed"), "{err}");
+    assert!(db.publication_claim(&child).await.unwrap().is_none());
+
+    legacy_cancel(false).execute(&mut conn).await.unwrap();
+    db.claim_publication_durable(claim.clone()).await.unwrap();
+    let err = db.request_cancel(prior.clone()).await.unwrap_err();
+    assert!(
+        err.to_string().contains("active draft replacement"),
+        "{err}"
+    );
+    legacy_cancel(true).execute(&mut conn).await.unwrap();
+    let err = db
+        .claim_publication_durable(claim.clone())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("predecessor changed"), "{err}");
+    let err = db
+        .resume_publishing(child.clone(), claim.head)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("predecessor changed"), "{err}");
+
+    legacy_cancel(false).execute(&mut conn).await.unwrap();
+    db.complete_publication_durable(CompletePublicationRequest {
+        run_id: child.clone(),
+        pr_url: url.into(),
+        summary: "Replaced draft".into(),
+    })
+    .await
+    .unwrap();
+    let old = db.read_handle().run_by_id(&prior).await.unwrap().unwrap();
+    assert_eq!(old.stage, "done");
+    assert!(!old.is_cancelled());
+    assert_eq!(
+        db.read_handle()
+            .run_by_id(&child)
+            .await
+            .unwrap()
+            .unwrap()
+            .stage,
+        "pr_open"
+    );
+    close_writer(writer).await;
+}
+
+#[tokio::test]
+async fn session_usage_review_preserves_original_on_conflict_and_read_error() {
+    use sqlx::ConnectOptions as _;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("usage.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
+    let id = "r:1:review:4cc47221-abeb-46cc-a058-d487ff1dcb73";
+    let request: order_up_db::RecordSessionUsageRequest =
+        serde_json::from_value(serde_json::json!({
+            "id":id, "run_id":"r", "target_id":"order-up", "attempt":1, "role":"review",
+            "provider":"codex", "model":"gpt", "total_tokens":41, "cost_usd":0.25,
+            "created_at":"2026-12-12T20:00:00Z"
+        }))
+        .unwrap();
+    let read = db.read_handle();
+    assert!(read.session_usage_by_id(id).await.unwrap().is_none());
+    db.record_session_usage(request.clone()).await.unwrap();
+    let original = read.session_usage_by_id(id).await.unwrap().unwrap();
+    db.record_session_usage(request.clone()).await.unwrap();
+    for conflict in [
+        order_up_db::RecordSessionUsageRequest {
+            total_tokens: 999,
+            ..request.clone()
+        },
+        order_up_db::RecordSessionUsageRequest {
+            cost_usd: 8.75,
+            ..request.clone()
+        },
+        order_up_db::RecordSessionUsageRequest {
+            role: "advisor".into(),
+            ..request.clone()
+        },
+        order_up_db::RecordSessionUsageRequest {
+            run_id: "other".into(),
+            ..request.clone()
+        },
+    ] {
+        let err = db.record_session_usage(conflict).await.unwrap_err();
+        assert!(
+            err.to_string().contains("Conflicting review session usage"),
+            "{err}"
+        );
+    }
+    // An undecodable row is not an absent one. Neither the reader nor the writer
+    // may treat this failure as permission to replace the committed measurement.
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("UPDATE session_usage SET model = X'80' WHERE id = ?")
+        .bind(id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(read.session_usage_by_id(id).await.is_err());
+    assert!(db.record_session_usage(request).await.is_err());
+    sqlx::query("UPDATE session_usage SET model = 'gpt' WHERE id = ?")
+        .bind(id)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        read.session_usage_by_id(id).await.unwrap().unwrap(),
+        original
+    );
+    close_writer(writer).await;
+}
+
 #[tokio::test]
 async fn pending_close_blocks_publication_replay_and_resume_after_restart() {
     use sqlx::Connection;

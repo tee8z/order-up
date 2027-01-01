@@ -5082,6 +5082,10 @@ impl Controller {
                 self.rpc_paseo_pr("verify_pr", &req, origin.verified_paseo_origin)
                     .await
             }
+            ControllerRpcRequest::RetryPrReview(req) => {
+                self.rpc_paseo_pr("retry_pr_review", &req, origin.verified_paseo_origin)
+                    .await
+            }
             ControllerRpcRequest::PrStatus(req) => self.rpc_pr_status(&req.run_id).await,
             ControllerRpcRequest::UpdateBranch(req) => {
                 Box::pin(self.rpc_owned_pr(
@@ -7675,31 +7679,37 @@ impl Controller {
         )
         .map_err(|reason| anyhow!("Cannot revise {reason} {hint}"))?;
         let active = self.deps.db.runs_in_stages(ACTIVE_STAGES).await?;
+        let prior = crate::pr_revise::prior_completed_draft_run(&active, target_id, &pr_url, &info);
         if let Some(owner) = crate::pr_revise::conflicting_revision_owner(
             &active,
-            None,
+            prior.map(|r| r.id.as_str()),
             target_id,
             &pr_url,
             &info.head_ref_name,
         ) {
             bail!(
                 "Run {} (`{}`, stage {}) is already working on PR #{pr_number}. \
-                 Wait for it to reach pr_open or cancel it before queuing a revision.",
+                 Wait for it to finish or cancel it before queuing a revision.",
                 owner.identifier,
                 &owner.id[..owner.id.len().min(8)],
                 owner.stage
             );
         }
-        Ok(json!({
-            "inputs": {
-                "kind": PR_REVISE_TASK,
-                "pr_number": pr_number,
-                "pr_url": pr_url,
-                "head_branch": info.head_ref_name,
-                "queued_head": info.head_ref_oid,
+        let mut inputs = json!({
+            "kind": PR_REVISE_TASK,
+            "pr_number": pr_number,
+            "pr_url": pr_url,
+            "head_branch": info.head_ref_name,
+            "queued_head": info.head_ref_oid,
+        });
+        if let Some(prev) = prior {
+            inputs["prior_run_id"] = json!(prev.id);
+            inputs["prior_stage"] = json!(prev.stage);
+            if let Some(ref prev_head) = prev.head {
+                inputs["prior_head"] = json!(prev_head);
             }
-        })
-        .to_string())
+        }
+        Ok(json!({ "inputs": inputs }).to_string())
     }
 
     /// Direct trackerless intake for PA / orchestrator-submitted runs (`POST /api/v1/runs`
@@ -7732,9 +7742,28 @@ impl Controller {
         let is_review_only = requested_kind.is_some_and(|k| {
             k.eq_ignore_ascii_case("review") || k.eq_ignore_ascii_case(PR_REVIEW_TASK)
         });
-        let is_revise = requested_kind.is_some_and(|k| {
-            k.eq_ignore_ascii_case("revise") || k.eq_ignore_ascii_case(PR_REVISE_TASK)
+        let has_pr_target = request.pr_number.is_some()
+            || request
+                .pr_url
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+        let is_explicit_revise = requested_kind.is_some_and(|k| {
+            k.eq_ignore_ascii_case("revise")
+                || k.eq_ignore_ascii_case(PR_REVISE_TASK)
+                || k.eq_ignore_ascii_case("replace")
+                || k.eq_ignore_ascii_case("replacement")
         });
+        // Single-job replacements that name an existing open `order-up/*` PR
+        // (via `kind: "replace"`/`"replacement"` or by passing `pr_number`/`pr_url`
+        // without a specialized task) update that PR in place through the full
+        // `pr-revise` pipeline (verification, fresh independent review, and
+        // repository merge/approval policy).
+        let is_revise = is_explicit_revise
+            || (!is_review_only
+                && has_pr_target
+                && request.task.as_ref().is_none_or(Value::is_null)
+                && requested_kind.is_none_or(|k| k.eq_ignore_ascii_case("refit")));
         if let Some(ref origin) = verified_origin {
             if let Some(existing) = self
                 .deps

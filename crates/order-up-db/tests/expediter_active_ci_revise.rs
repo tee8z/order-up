@@ -1178,6 +1178,17 @@ async fn ci_revise_admit_denials_fail_closed_with_zero_writes() {
             .unwrap(),
         AutoReviseAdmitOutcome::ConflictingRun(ref c) if c.run_id == "conflict-1"
     ));
+    // Verification can finish while forge inspection is in flight.
+    sqlx::query("UPDATE runs SET stage = 'ready' WHERE id = 'conflict-1'")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.admit_auto_revise_run(make_req("d-conflict-ready", ok_dt))
+            .await
+            .unwrap(),
+        AutoReviseAdmitOutcome::ConflictingRun(ref c) if c.run_id == "conflict-1"
+    ));
     sqlx::query("DELETE FROM runs WHERE id = 'conflict-1'")
         .execute(&mut conn)
         .await

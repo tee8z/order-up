@@ -1662,6 +1662,65 @@ pub fn conflicting_revision_owner<'a>(
     })
 }
 
+/// Match a completed publication, never just the intended branch of a ready run.
+pub fn matches_published_pr(
+    run: &RunRow,
+    target: &str,
+    url: &str,
+    branch: &str,
+    head: &str,
+) -> bool {
+    use order_up_core::{
+        forge::PrRef,
+        lessons::{run_task_kind, PR_REVIEW_TASK},
+    };
+    !run.is_cancelled()
+        && run.target_id == target
+        && order_up_core::is_valid_git_sha1(head)
+        && !head.bytes().all(|b| b == b'0')
+        && run.head.as_deref() == Some(head)
+        && run.published_head.as_deref() == Some(head)
+        && run.published_branch.as_deref() == Some(branch)
+        && run
+            .pr_url
+            .as_deref()
+            .and_then(PrRef::parse_github_pr)
+            .zip(PrRef::parse_github_pr(url))
+            .is_some_and(|(a, b)| a.canonical_url().eq_ignore_ascii_case(&b.canonical_url()))
+        && run_task_kind(run.task_spec.as_deref()).as_deref() != Some(PR_REVIEW_TASK)
+}
+
+/// A manual revision can name one completed ready draft inspected at intake.
+/// Automatic revisions can never inherit this exception.
+#[derive(serde::Deserialize)]
+pub struct PriorDraft {
+    pub prior_run_id: String,
+    prior_stage: String,
+    pub prior_head: String,
+    queued_head: String,
+}
+
+struct ReplacementPredecessor {
+    id: String,
+    pr: order_up_core::forge::PrRef,
+    branch: String,
+}
+
+pub fn prior_ready_draft(task: Option<&str>) -> Option<PriorDraft> {
+    #[derive(serde::Deserialize)]
+    struct RevisionAudit {
+        inputs: PriorDraft,
+    }
+    if order_up_core::lessons::pr_revise_inputs(task)?
+        .auto_revise_batch_key
+        .is_some()
+    {
+        return None;
+    }
+    let audit = serde_json::from_str::<RevisionAudit>(task?).ok()?.inputs;
+    (audit.prior_stage == "ready" && audit.prior_head == audit.queued_head).then_some(audit)
+}
+
 // Claiming a revision and reactivating its parent are competing writes.
 // Repeat the controller's ownership test in the same transaction as each.
 async fn ensure_revision_unowned(
@@ -1669,11 +1728,24 @@ async fn ensure_revision_unowned(
     target: &str,
     url: &str,
     branch: &str,
+    prior: Option<PriorDraft>,
 ) -> Result<()> {
     let runs = OrderUpReadStore
         .active_runs_in_stages(conn, ACTIVE_STAGES)
         .await?;
-    if conflicting_revision_owner(&runs, None, target, url, branch).is_some() {
+    if let Some(audit) = &prior {
+        if !runs.iter().any(|r| {
+            r.id == audit.prior_run_id
+                && r.stage == "ready"
+                && matches_published_pr(r, target, url, branch, &audit.prior_head)
+        }) {
+            return Err(OrderUpError::Conflict(
+                "Draft publication changed during revision admission".into(),
+            ));
+        }
+    }
+    let exclude = prior.as_ref().map(|p| p.prior_run_id.as_str());
+    if conflicting_revision_owner(&runs, exclude, target, url, branch).is_some() {
         return Err(OrderUpError::Conflict(
             "Another active run owns this PR or branch".into(),
         ));
@@ -1808,7 +1880,12 @@ impl ControllerStore {
             ));
         }
         if entering {
-            ensure_revision_unowned(conn, target, &pr.canonical_url(), &branch).await?;
+            let prior = if parent.is_none() {
+                prior_ready_draft(task)
+            } else {
+                None
+            };
+            ensure_revision_unowned(conn, target, &pr.canonical_url(), &branch, prior).await?;
         }
         Ok(())
     }
@@ -2480,6 +2557,23 @@ impl ControllerStore {
             return Err(OrderUpError::InvalidInput(
                 "This run is no longer cancellable".to_owned(),
             ));
+        }
+        // Admission rechecks the predecessor in this same writer. Whichever
+        // operation commits first owns the decision, even before a replacement
+        // records its PR URL and while its branch push is in flight.
+        if run.stage == "ready" {
+            let active = self.read.active_runs_in_stages(conn, ACTIVE_STAGES).await?;
+            if active.iter().any(|other| {
+                other.stage != "pr_open"
+                    && other.target_id == run.target_id
+                    && other.feedback_parent.is_none()
+                    && prior_ready_draft(other.task_spec.as_deref())
+                        .is_some_and(|audit| audit.prior_run_id == run.id)
+            }) {
+                return Err(OrderUpError::Conflict(
+                    "An active draft replacement owns this publication. Resolve the replacement first.".into(),
+                ));
+            }
         }
         let stamp = format_utc_seconds(now);
         if is_needs_you {
@@ -3517,6 +3611,7 @@ impl ControllerStore {
                 .as_deref()
                 .ok_or_else(|| OrderUpError::InvalidInput("Missing retained PR".into()))?,
             expected.published_branch.as_deref().unwrap_or_default(),
+            None,
         )
         .await?;
 
@@ -3657,7 +3752,7 @@ impl ControllerStore {
             .execute(&mut *conn)
             .await
             .map_err(db_err)?;
-        crate::paseo_threads::record_pr_resume(conn, expected, observer, now).await?;
+        crate::paseo_threads::record_pr_resume(conn, expected, observer, None, now).await?;
         self.record_run_event(
             conn,
             &RecordRunEventRequest {
@@ -3666,6 +3761,150 @@ impl ControllerStore {
                 summary:
                     "Rechecking the retained PR commit and requesting a fresh independent review."
                         .into(),
+                stamp: None,
+                notice: None,
+                emit_outbox: true,
+            },
+            now,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn check_readonly_review_retry(
+        &self,
+        pool: &sqlx::SqlitePool,
+        expected: &RunRow,
+        max_resumes: i64,
+    ) -> Result<()> {
+        let mut conn = pool.acquire().await.map_err(db_err)?;
+        self.readonly_review_retries_used(&mut conn, expected, max_resumes)
+            .await
+            .map(|_| ())
+    }
+
+    async fn readonly_review_retries_used(
+        &self,
+        conn: &mut SqliteConnection,
+        expected: &RunRow,
+        max_resumes: i64,
+    ) -> Result<i64> {
+        self.ensure_run_admission(conn, expected).await?;
+        Self::ensure_not_closing(conn, &expected.id).await?;
+        let current = self.read.run_by_id(conn, &expected.id).await?;
+        if current.as_ref() != Some(expected) {
+            return Err(OrderUpError::Conflict(
+                "Run changed. Refresh before resuming review.".into(),
+            ));
+        }
+        use order_up_core::{forge::PrRef, lessons::pr_review_inputs};
+        let pr = expected
+            .pr_url
+            .as_deref()
+            .and_then(PrRef::parse_github_pr)
+            .ok_or_else(|| OrderUpError::InvalidInput("Missing review PR".into()))?;
+        let is_pr_review = pr_review_inputs(expected.task_spec.as_deref()).is_some_and(|task| {
+            task.pr_number == pr.number()
+                && task.pr_url.as_deref().is_none_or(|url| {
+                    normalize_pr_url(url) == normalize_pr_url(&pr.canonical_url())
+                })
+        });
+        if !is_pr_review
+            || expected.is_cancelled()
+            || !matches!(expected.stage.as_str(), "needs_you" | "interrupted")
+            || expected.head.is_none()
+            || expected.tree.is_none()
+            || expected.base.is_none()
+        {
+            return Err(OrderUpError::InvalidInput(
+                "Only an interrupted read-only PR review run can resume review.".into(),
+            ));
+        }
+        let active = self
+            .read
+            .active_runs_in_stages(
+                conn,
+                &[
+                    "claiming",
+                    "queued",
+                    "preparing",
+                    "review_queued",
+                    "reviewing",
+                ],
+            )
+            .await?;
+        let active_duplicate = active.iter().any(|other| {
+            other.id != expected.id
+                && other.target_id == expected.target_id
+                && (other.pr_url.as_deref().is_some_and(|url| {
+                    normalize_pr_url(url) == normalize_pr_url(&pr.canonical_url())
+                }) || pr_review_inputs(other.task_spec.as_deref())
+                    .is_some_and(|task| task.pr_number == pr.number()))
+        });
+        if active_duplicate {
+            return Err(OrderUpError::Conflict(
+                "An active review already exists for this pull request.".into(),
+            ));
+        }
+        let used_resumes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM rounds WHERE run_id = ?1 AND attempt = ?2 AND kind = 'pr_review_resume'",
+        )
+        .bind(&expected.id)
+        .bind(expected.attempt)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if used_resumes >= max_resumes.max(1) {
+            return Err(OrderUpError::Conflict(format!(
+                "Read-only review resume limit reached ({used_resumes}/{max_resumes}). Inspect the session before queuing a new review."
+            )));
+        }
+        Ok(used_resumes)
+    }
+
+    /// Recover an interrupted read-only PR review run within `max_resumes` without
+    /// mutating PR state, promoting, publishing, or starting a duplicate active review.
+    pub async fn resume_readonly_pr_review(
+        &self,
+        conn: &mut SqliteConnection,
+        expected: &RunRow,
+        observer: Option<&crate::paseo_threads::ResumeObserver>,
+        max_resumes: i64,
+        now: OffsetDateTime,
+    ) -> Result<()> {
+        let used_resumes = self
+            .readonly_review_retries_used(conn, expected, max_resumes)
+            .await?;
+        let stamp = format_utc_seconds(now);
+        let round_id = self
+            .record_round(
+                conn,
+                &RecordRoundRequest {
+                    run_id: expected.id.clone(),
+                    attempt: expected.attempt,
+                    round: used_resumes + 1,
+                    kind: "pr_review_resume".into(),
+                    head: expected.head.clone(),
+                    started: stamp.clone(),
+                    finished: Some(stamp),
+                    outcome: Some("queued".into()),
+                    detail: None,
+                    reviewer_provider: None,
+                },
+            )
+            .await?;
+        crate::paseo_threads::record_pr_resume(conn, expected, observer, Some(round_id), now)
+            .await?;
+        self.record_run_event(
+            conn,
+            &RecordRunEventRequest {
+                run_id: expected.id.clone(),
+                stage: "review_queued".into(),
+                summary: format!(
+                    "Resuming interrupted read-only PR review ({}/{}) without changing PR state.",
+                    used_resumes + 1,
+                    max_resumes.max(1)
+                ),
                 stamp: None,
                 notice: None,
                 emit_outbox: true,
@@ -3693,6 +3932,7 @@ impl ControllerStore {
                 "Verified feedback repairs update the existing PR automatically.".to_owned(),
             ));
         }
+        let predecessor = self.replacement_predecessor(conn, &run).await?;
         let stamp = format_utc_seconds(now);
         if run.stage == "publication_attention" && run.head.as_deref() == Some(expected_head) {
             let changed = sqlx::query(
@@ -3718,6 +3958,21 @@ impl ControllerStore {
             return Err(OrderUpError::InvalidInput(
                 "Only the exact reviewed, tested commit can be published".to_owned(),
             ));
+        }
+        // A manual revision may already have claimed this completed draft.
+        if let (Some(url), Some(branch)) = (run.pr_url.as_deref(), run.published_branch.as_deref())
+        {
+            let mut active = self.read.active_runs_in_stages(conn, ACTIVE_STAGES).await?;
+            if let Some(prior) = predecessor {
+                active.retain(|other| other.id != prior.id);
+            }
+            if conflicting_revision_owner(&active, Some(run_id), &run.target_id, url, branch)
+                .is_some()
+            {
+                return Err(OrderUpError::Conflict(
+                    "Another active run owns this PR or branch".into(),
+                ));
+            }
         }
         sqlx::query(
             "UPDATE runs SET stage = 'publish_queued', summary = ?, updated = ? WHERE id = ?",
@@ -4077,6 +4332,43 @@ impl ControllerStore {
         Ok(())
     }
 
+    /// A missing (including cancelled) predecessor is not evidence that a
+    /// replacement is free to publish. Check the audited ID even on claim replay.
+    async fn replacement_predecessor(
+        &self,
+        conn: &mut SqliteConnection,
+        run: &RunRow,
+    ) -> Result<Option<ReplacementPredecessor>> {
+        let Some(audit) = prior_ready_draft(run.task_spec.as_deref()) else {
+            return Ok(None);
+        };
+        let changed = || OrderUpError::Conflict("Draft replacement predecessor changed".into());
+        let (pr, branch) = revision_identity(run.task_spec.as_deref())?.ok_or_else(changed)?;
+        let url = pr.canonical_url();
+        let prior = self
+            .read
+            .run_by_id(conn, &audit.prior_run_id)
+            .await?
+            .ok_or_else(changed)?;
+        if run.feedback_parent.is_some()
+            || run.is_cancelled()
+            || run.published_branch.as_deref() != Some(branch.as_str())
+            || run
+                .pr_url
+                .as_deref()
+                .is_some_and(|u| normalize_pr_url(u) != normalize_pr_url(&url))
+            || prior.stage != "ready"
+            || !matches_published_pr(&prior, &run.target_id, &url, &branch, &audit.prior_head)
+        {
+            return Err(changed());
+        }
+        Ok(Some(ReplacementPredecessor {
+            id: prior.id,
+            pr,
+            branch,
+        }))
+    }
+
     pub(crate) async fn ensure_publication_admission(
         &self,
         conn: &mut SqliteConnection,
@@ -4084,6 +4376,20 @@ impl ControllerStore {
         repository: &str,
         branch: &str,
     ) -> Result<()> {
+        if let Some(prior) = self.replacement_predecessor(conn, run).await? {
+            if prior.branch != branch
+                || !prior
+                    .pr
+                    .repo()
+                    .path()
+                    .as_str()
+                    .eq_ignore_ascii_case(repository)
+            {
+                return Err(OrderUpError::Conflict(
+                    "Draft publication destination changed".into(),
+                ));
+            }
+        }
         self.ensure_branch_admission(&run.target_id, Some(branch))?;
         let blocked: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM pending_pr_closes
@@ -4269,6 +4575,57 @@ impl ControllerStore {
         Ok(())
     }
 
+    /// Release only the ready publication named at manual intake. Keep its history
+    /// and the replacement's audit link, but leave a single open PR observer.
+    /// This runs inside the same writer transaction as the pr_open transition.
+    async fn retire_replaced_draft(
+        &self,
+        conn: &mut SqliteConnection,
+        run: &RunRow,
+        url: &str,
+        prior: ReplacementPredecessor,
+        now: OffsetDateTime,
+    ) -> Result<()> {
+        let changed = || OrderUpError::Conflict("Draft replacement publication changed".into());
+        let ReplacementPredecessor { id, pr, branch } = prior;
+        let head = run.head.as_deref().ok_or_else(changed)?;
+        if !matches!(run.stage.as_str(), "publishing" | "publication_retry")
+            || normalize_pr_url(url) != normalize_pr_url(&pr.canonical_url())
+            || !order_up_core::is_valid_git_sha1(head)
+            || head.bytes().all(|b| b == b'0')
+        {
+            return Err(changed());
+        }
+        let claimed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM publication_claims WHERE run_id = ?
+               AND head = ? AND branch = ? AND repository = ? COLLATE NOCASE)",
+        )
+        .bind(&run.id)
+        .bind(head)
+        .bind(&branch)
+        .bind(pr.repo().path().as_str())
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if !claimed {
+            return Err(changed());
+        }
+        self.record_run_event(
+            conn,
+            &RecordRunEventRequest {
+                run_id: id,
+                stage: "done".into(),
+                summary: format!("Draft updated by revision {} at `{head}`.", run.id),
+                stamp: None,
+                notice: None,
+                emit_outbox: true,
+            },
+            now,
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn complete_publication(
         &self,
         conn: &mut SqliteConnection,
@@ -4280,10 +4637,15 @@ impl ControllerStore {
         self.ensure_pr_admission(Some(&req.pr_url))?;
         Self::ensure_not_closing(conn, &req.run_id).await?;
         // Validate run existence before mutating `runs` or `publication_claims`.
-        self.read
+        let run = self
+            .read
             .run_by_id(conn, &req.run_id)
             .await?
             .ok_or_else(|| OrderUpError::NotFound(format!("run `{}` not found", req.run_id)))?;
+        if let Some(prior) = self.replacement_predecessor(conn, &run).await? {
+            self.retire_replaced_draft(conn, &run, &req.pr_url, prior, now)
+                .await?;
+        }
         let url_write = PrUrlWrite::begin(conn, &req.run_id).await?;
         let updated = sqlx::query("UPDATE runs SET pr_url = ? WHERE id = ?")
             .bind(&req.pr_url)
@@ -8496,6 +8858,37 @@ impl ControllerStore {
         .map_err(db_err)?;
         if !has_table {
             return Ok(id);
+        }
+
+        // The original primary review observation is immutable. Check on the
+        // sole writer, not only in the recovering reader. Other roles (notably
+        // incremental coding telemetry) still update their own observations.
+        if req.id.is_some() {
+            if let Some(old) = self
+                .read
+                .session_usage_by_id(conn, &id)
+                .await?
+                .filter(|row| row.role == "review" || req.role == "review")
+            {
+                if old.run_id != run_id
+                    || old.attempt != req.attempt
+                    || old.target_id != target_id
+                    || old.role != req.role
+                    || old.provider != provider
+                    || old.model != model
+                    || old.input_tokens != req.input_tokens
+                    || old.output_tokens != req.output_tokens
+                    || old.cached_tokens != req.cached_tokens
+                    || old.cache_write_tokens != req.cache_write_tokens
+                    || old.total_tokens != total_tokens
+                    || old.cost_usd != cost_usd
+                {
+                    return Err(OrderUpError::Conflict(
+                        "Conflicting review session usage".into(),
+                    ));
+                }
+                return Ok(id);
+            }
         }
 
         sqlx::query(

@@ -481,6 +481,16 @@ impl OrderUpReadDb {
         res
     }
 
+    pub async fn session_usage_by_id(
+        &self,
+        id: &str,
+    ) -> Result<Option<order_up_core::usage::SessionUsageRecord>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = self.store.session_usage_by_id(snap.conn(), id).await;
+        snap.rollback().await;
+        res
+    }
+
     /// Reads per-session token usage rows inside a read-only SQLite snapshot.
     pub async fn list_session_usage(
         &self,
