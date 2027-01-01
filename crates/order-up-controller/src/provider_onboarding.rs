@@ -234,7 +234,7 @@ fn match_usage_for_provider(
             ),
         },
         CredentialOwner::Operator => match base {
-            "maple" | "openrouter" | "codex" | "antigravity" | "claude" | "copilot" => {
+            "maple" | "openrouter" | "codex" | "antigravity" | "claude" | "copilot" | "grok" => {
                 UsageState::NeedsAuthorization {
                     reason: "Sign in to connect usage reporting for this provider.".to_owned(),
                 }
@@ -661,6 +661,15 @@ fn build_probe_command(
         "claude" | "antigravity" | "gemini" => {
             CommandSpec::new(launcher, vec!["-p".into(), PROBE_PROMPT.into()])
         }
+        "grok" => CommandSpec::new(
+            launcher,
+            vec![
+                "-p".into(),
+                PROBE_PROMPT.into(),
+                "--output-format".into(),
+                "plain".into(),
+            ],
+        ),
         "opencode" => {
             let probe_model = model.ok_or_else(|| {
                 OrderUpError::InvalidInput(
@@ -1710,5 +1719,23 @@ mod tests {
             );
             assert!(!format!("{expired_from_connected:?}").contains(SENTINEL));
         }
+    }
+
+    #[test]
+    fn grok_probe_command_and_operator_usage_state() {
+        let cook_id = ProviderInstanceId::parse("kitchen-grok").unwrap();
+        let spec = build_probe_command(&cook_id, "grok", Some("grok-4.6")).unwrap();
+        assert_eq!(spec.program, "order-up-cook-grok");
+        assert_eq!(
+            spec.args,
+            vec!["-p", PROBE_PROMPT, "--output-format", "plain"]
+        );
+
+        let operator_id = ProviderInstanceId::parse("grok").unwrap();
+        let usage = match_usage_for_provider(&operator_id, &[], false, None);
+        assert!(
+            matches!(usage, UsageState::NeedsAuthorization { .. }),
+            "expected operator grok to report NeedsAuthorization when usage is missing, got {usage:?}"
+        );
     }
 }

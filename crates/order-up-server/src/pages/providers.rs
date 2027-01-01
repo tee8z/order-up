@@ -80,12 +80,14 @@ fn provider_family_badge(provider: &str, info: Option<&Value>, is_catalog: bool)
         Some("openai") => Some("OpenAI".to_owned()),
         Some("google") => Some("Google · Gemini".to_owned()),
         Some("moonshotai") => Some("Moonshot AI".to_owned()),
+        Some("x-ai") | Some("xai") => Some("xAI".to_owned()),
         Some(_) => fam.map(ToOwned::to_owned),
         None if adapter.eq_ignore_ascii_case("antigravity")
             || adapter.eq_ignore_ascii_case("gemini") =>
         {
             Some("Google · Gemini".to_owned())
         }
+        None if adapter.eq_ignore_ascii_case("grok") => Some("xAI".to_owned()),
         None => None,
     }
 }

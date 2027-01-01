@@ -44,7 +44,7 @@ pub fn canonical_model_family(raw: &str) -> Option<String> {
         "google" | "gemini" => "google",
         "moonshot" | "moonshotai" | "moonshot-ai" => "moonshotai",
         "z-ai" | "zai" | "zhipu" | "zhipuai" | "zhipu-ai" => "zai",
-        "x-ai" | "xai" => "x-ai",
+        "x-ai" | "xai" | "grok" => "x-ai",
         "meta" | "meta-llama" => "meta",
         "deepseek" | "deepseek-ai" => "deepseek",
         "qwen" | "alibaba" => "qwen",
@@ -173,6 +173,7 @@ pub fn infer_model_family(provider: &str, model: &str, stored_family: Option<&st
         "codex" | "openai" => return "openai".to_owned(),
         "claude" | "anthropic" => return "anthropic".to_owned(),
         "gemini" | "google" => return "google".to_owned(),
+        "grok" | "xai" | "x-ai" => return "x-ai".to_owned(),
         _ => {}
     }
 

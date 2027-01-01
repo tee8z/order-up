@@ -18,7 +18,7 @@
       pkgs = nixpkgs.legacyPackages.${system};
       unfreeAgents = import nixpkgs-agents {
         inherit system;
-        config.allowUnfreePredicate = package: builtins.elem (lib.getName package) [ "claude-code" "antigravity-cli" ];
+        config.allowUnfreePredicate = package: builtins.elem (lib.getName package) [ "claude-code" "antigravity-cli" "grok-build" ];
       };
       providers = {
         codex = nixpkgs-agents.legacyPackages.${system}.codex;
@@ -27,6 +27,7 @@
       extraProviders = {
         antigravity = unfreeAgents.antigravity-cli;
         opencode = nixpkgs-agents.legacyPackages.${system}.opencode;
+        grok = unfreeAgents.grok-build;
       };
       # The lab builder's daemon: upstream's package with its postinstall
       # patches, which its Nix build skips (getpaseo/paseo#7673).

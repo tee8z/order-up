@@ -1,7 +1,7 @@
 { lib }:
 let
   legacyPolicy = builtins.fromTOML (builtins.readFile ../kitchen/agents.toml);
-  adapters = [ "codex" "claude" "antigravity" "opencode" "gemini" ];
+  adapters = [ "codex" "claude" "antigravity" "opencode" "gemini" "grok" ];
 
   defaultProxyHosts = {
     codex = [ "chatgpt.com" "auth.openai.com" ];
@@ -16,6 +16,12 @@ let
     ];
     opencode = [ "openrouter.ai" ];
     gemini = [ "generativelanguage.googleapis.com" ];
+    grok = [
+      "auth.x.ai"
+      "accounts.x.ai"
+      "api.x.ai"
+      "cli-chat-proxy.grok.com"
+    ];
   };
 
   defaultCredentialFile = name: adapter:
@@ -26,6 +32,7 @@ let
   cliFamily = {
     codex = "openai";
     claude = "anthropic";
+    grok = "x-ai";
   };
 
   executableName = {
@@ -34,11 +41,13 @@ let
     antigravity = "agy";
     opencode = "opencode";
     gemini = "gemini";
+    grok = "grok";
   };
 
   defaultLabel = name:
     if name == "codex" then "Kitchen Codex"
     else if name == "claude" then "Kitchen Claude"
+    else if name == "grok" then "Kitchen Grok"
     else "Kitchen ${name}";
 
   effectiveProviders = config:

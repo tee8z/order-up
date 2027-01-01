@@ -83,7 +83,7 @@ let
         type = lib.types.enum providersLib.adapters;
         description = ''
           Reviewed agent CLI adapter that sandboxes and launches this provider:
-          `codex`, `claude`, `antigravity`, `opencode`, or `gemini`.
+          `codex`, `claude`, `antigravity`, `opencode`, `gemini`, or `grok`.
         '';
       };
       package = lib.mkOption {
@@ -761,7 +761,7 @@ in
       description = ''
         Model providers configured by the runner of order up. Each entry selects
         a reviewed agent CLI adapter (`codex`, `claude`, `antigravity`, `opencode`,
-        or `gemini`), pins its models and model families, and lists the proxy
+        `gemini`, or `grok`), pins its models and model families, and lists the proxy
         hosts it may reach. When empty, the legacy `services.order-up-cook`
         options (`codex`, `claude`, `enabledProviders`) apply.
       '';

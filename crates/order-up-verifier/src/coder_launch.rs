@@ -1502,6 +1502,26 @@ pub fn run_coder_launch(
                     }
                 }
             }
+            "grok" => {
+                let state_guest = home.join(".grok");
+                args.extend([
+                    "--bind-fd".into(),
+                    state_fd.to_string(),
+                    state_guest.to_string_lossy().into_owned(),
+                    "--ro-bind".into(),
+                    spec.managed_config.clone(),
+                    "/etc/grok/managed_config.toml".into(),
+                ]);
+                env.insert(
+                    "GROK_HOME".into(),
+                    state_guest.to_string_lossy().into_owned(),
+                );
+                if let Some(ref cred) = spec.credential_file {
+                    if let Some(key) = secret_file(home, cred, provider)? {
+                        env.insert("XAI_API_KEY".into(), key);
+                    }
+                }
+            }
             other => bail!("Unknown provider adapter: {other}"),
         }
     }
@@ -1719,7 +1739,7 @@ mod tests {
 
     #[test]
     fn network_mode_uses_private_netns_for_non_opencode_adapters() {
-        for adapter in ["codex", "claude", "antigravity", "gemini"] {
+        for adapter in ["codex", "claude", "antigravity", "gemini", "grok"] {
             assert_eq!(
                 NetworkMode::for_adapter(adapter, "http://127.0.0.1:841").unwrap(),
                 NetworkMode::PrivateNetProxy(PrivateNetProxyConfig {
