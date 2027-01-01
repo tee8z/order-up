@@ -830,7 +830,7 @@ export function ProvidersView({
             1 · PROVIDER
           </Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-            {["maple", "codex", "antigravity", "openrouter", "gemini", "claude"].map((slug) => (
+            {["maple", "codex", "antigravity", "openrouter", "gemini", "grok", "claude"].map((slug) => (
               <ActionChip
                 key={slug}
                 label={normalizedProviderDisplayName(slug, null)}

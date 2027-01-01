@@ -64,6 +64,17 @@ let
       command = [ "/run/current-system/sw/bin/order-up-cook-${name}" "--acp" ];
       options = { auto_accept = true; };
     }
+    else if spec.adapter == "grok" then base // {
+      extends = "acp";
+      command = [
+        "/run/current-system/sw/bin/order-up-cook-${name}"
+        "agent"
+        "--always-approve"
+        "--no-leader"
+        "stdio"
+      ];
+      options = { auto_accept = true; };
+    }
     else throw "Unknown order up provider adapter: ${spec.adapter}";
 
   providersManifest = lib.mapAttrs' (name: spec:

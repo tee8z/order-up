@@ -45,6 +45,29 @@ test("isGeminiProvider and providerFamilyLabel surface Google Gemini clearly", (
   assert.equal(providerFamilyLabel("anthropic", "claude"), "Anthropic");
   assert.equal(providerFamilyLabel("openai", "codex"), "OpenAI");
   assert.equal(providerFamilyLabel("moonshotai", "opencode"), "Moonshot AI");
+  assert.equal(providerFamilyLabel("x-ai", "grok"), "xAI");
+  assert.equal(providerFamilyLabel("xai", "grok"), "xAI");
+  assert.equal(providerDisplayName("kitchen-grok"), "Grok");
+
+  const grokCookPlan = providerOnboardingPlan({
+    providerSlug: "kitchen-grok",
+    hostMode: "local_builder",
+    uses: ["autonomous_coding"],
+  });
+  assert.equal(grokCookPlan.targetProviderId, "kitchen-grok");
+  assert.equal(grokCookPlan.mechanism, "device_code");
+  assert.equal(grokCookPlan.desktopCommand, "order-up-cook-login grok");
+  assert.equal(grokCookPlan.allowVerifyAfterSave, true);
+
+  const grokInteractivePlan = providerOnboardingPlan({
+    providerSlug: "grok",
+    hostMode: "local_builder",
+    uses: ["interactive_sessions", "usage_reporting"],
+  });
+  assert.equal(grokInteractivePlan.targetProviderId, "grok");
+  assert.equal(grokInteractivePlan.mechanism, "device_code");
+  assert.equal(grokInteractivePlan.desktopCommand, "paseo-grok-login");
+  assert.equal(grokInteractivePlan.allowVerifyAfterSave, false);
 });
 
 test("formatProviderModel preserves both provider and model without redundancy", () => {
@@ -234,6 +257,10 @@ test("Stage 5 onboarding plans, five-dimension badges, and honest usage formatte
   assert.equal(mapleCoding.mode, "inline_secret");
   assert.equal(mapleCoding.targetProviderId, "kitchen-maple");
   assert.equal(mapleCoding.allowVerifyAfterSave, true);
+
+  // Grok adapter resolves xAI family even without an explicit family field.
+  assert.equal(providerFamilyLabel(null, "grok"), "xAI");
+  assert.equal(providerFamilyLabel("xai", "grok"), "xAI");
 
   // Ghost Kitchen remote mode delegates to Ghost Kitchen Setup.
   const remotePlan = providerOnboardingPlan({

@@ -668,6 +668,8 @@ pub fn infer_vendor_family(
         "openai".to_owned()
     } else if hay.contains("gemini") || hay.contains("google") || hay.contains("antigravity") {
         "google".to_owned()
+    } else if hay.contains("grok") || hay.contains("xai") || hay.contains("x-ai") {
+        "x-ai".to_owned()
     } else {
         provider_id.to_ascii_lowercase()
     }
@@ -2383,6 +2385,7 @@ impl AgentPolicy {
             match self.adapter_name(provider) {
                 "codex" => return Some("openai".to_owned()),
                 "claude" => return Some("anthropic".to_owned()),
+                "grok" => return Some("x-ai".to_owned()),
                 _ => {}
             }
             if let Some(fam) = spec.model_families.get(model) {
@@ -2418,6 +2421,7 @@ impl AgentPolicy {
         match provider.strip_prefix(ISOLATED_PREFIX).unwrap_or(provider) {
             "codex" => Some("openai".to_owned()),
             "claude" => Some("anthropic".to_owned()),
+            "grok" => Some("x-ai".to_owned()),
             _ => None,
         }
     }
@@ -2478,7 +2482,9 @@ impl AgentPolicy {
         let adapter = self.adapter_name(provider);
         if required == AgentRole::Coder {
             Ok(match adapter {
-                "paseo-buzz" => "",
+                // Grok Build ACP (`grok agent stdio`) exposes `models` and `configOptions`
+                // without ACP `modes`; isolated cooks run with `--always-approve`.
+                "paseo-buzz" | "grok" => "",
                 "claude" => "bypassPermissions",
                 "codex" => "workspace-write",
                 "opencode" => "build",
@@ -2494,7 +2500,7 @@ impl AgentPolicy {
             })
         } else {
             Ok(match adapter {
-                "paseo-buzz" => "",
+                "paseo-buzz" | "grok" => "",
                 "claude" => "plan",
                 "codex" => "read-only",
                 "opencode" => "plan",
@@ -3708,6 +3714,47 @@ review_model = "gemini-2.5-pro"
         assert_eq!(
             policy.mode_for_role("kitchen-gemini", "review").unwrap(),
             "plan"
+        );
+
+        // Grok Build ACP is modeless (no ACP modes) and resolves to x-ai family.
+        let grok_dir = tempfile::tempdir().unwrap();
+        let grok_path = grok_dir.path().join("agents.toml");
+        std::fs::write(
+            &grok_path,
+            r#"
+version = 2
+cooldown_hours = 4
+enrolled = ["kitchen-grok"]
+[defaults]
+coder = ["kitchen-grok"]
+[providers.kitchen-grok]
+adapter = "grok"
+family = "x-ai"
+models = ["grok-4.6", "grok-4.5"]
+review_model = "grok-4.6"
+"#,
+        )
+        .unwrap();
+        let grok_policy = AgentPolicy::load_from_path(&grok_path).expect("grok v2 policy");
+        assert_eq!(
+            grok_policy
+                .mode_for_role("kitchen-grok", "implement")
+                .unwrap(),
+            ""
+        );
+        assert_eq!(
+            grok_policy.mode_for_role("kitchen-grok", "review").unwrap(),
+            ""
+        );
+        assert_eq!(
+            grok_policy
+                .model_family_for("kitchen-grok", "grok-4.6")
+                .as_deref(),
+            Some("x-ai")
+        );
+        assert_eq!(
+            infer_vendor_family("grok", "Grok", &BTreeMap::new()),
+            "x-ai"
         );
 
         // Per-model families distinguish Claude vs Gemini models served through Antigravity.

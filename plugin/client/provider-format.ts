@@ -19,6 +19,8 @@ const KNOWN_FAMILY_NAMES: Readonly<Record<string, string>> = {
   maple: "Maple",
   moonshotai: "Moonshot AI",
   openai: "OpenAI",
+  "x-ai": "xAI",
+  xai: "xAI",
 };
 
 export function providerModelSummary(
@@ -99,6 +101,9 @@ export function providerFamilyLabel(
     return hasGeminiModel || normAdapter === "antigravity" || normAdapter === "gemini"
       ? "Google · Gemini"
       : "Google";
+  }
+  if (norm === "xai" || norm === "x-ai" || (normAdapter === "grok" && !norm)) {
+    return "xAI";
   }
   if (!norm) return null;
   return KNOWN_FAMILY_NAMES[norm] ?? family!.trim();
@@ -635,6 +640,21 @@ export function providerOnboardingPlan(options: {
       desktopCommand: wantsCoding
         ? "order-up-cook-login antigravity"
         : "paseo provider login antigravity",
+      allowVerifyAfterSave: wantsCoding,
+    };
+  }
+
+  if (slug === "grok") {
+    return {
+      mode: "desktop_cli",
+      targetProviderId: wantsCoding ? "kitchen-grok" : "grok",
+      mechanism: "device_code",
+      title: "Grok native device authorization",
+      detail:
+        "Signs in via Grok Build's native device code flow while keeping the session in Grok's own credential store.",
+      desktopCommand: wantsCoding
+        ? "order-up-cook-login grok"
+        : "paseo-grok-login",
       allowVerifyAfterSave: wantsCoding,
     };
   }

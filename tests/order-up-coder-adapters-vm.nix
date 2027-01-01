@@ -1,4 +1,4 @@
-{ pkgs, kitchenModule, daemon, antigravity, opencode }:
+{ pkgs, kitchenModule, daemon, antigravity, opencode, grok }:
 let
   agyHandshake = pkgs.writeText "agy-acp-handshake.py" ''
     import json, subprocess, sys
@@ -25,6 +25,35 @@ let
         # Offline VM has no Google OAuth token; session/new must return a clean ACP auth error (no keyring crash).
         assert "error" in sess, sess
         print("agy real acp ok:", methods)
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+  '';
+
+  grokHandshake = pkgs.writeText "grok-acp-handshake.py" ''
+    import json, subprocess, sys
+    proc = subprocess.Popen(
+        ["order-up-cook-grok-real", "agent", "--always-approve", "--no-leader", "stdio"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    def rpc(id_, method, params):
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": id_, "method": method, "params": params}) + "\n")
+        proc.stdin.flush()
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                raise RuntimeError("grok agent stdio exited: " + proc.stderr.read())
+            msg = json.loads(line)
+            if msg.get("id") == id_:
+                return msg
+    try:
+        init = rpc(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        methods = [m["id"] for m in init["result"].get("authMethods", [])]
+        assert "grok.com" in methods, init
+        sess = rpc(2, "session/new", {"cwd": sys.argv[1], "mcpServers": []})
+        # Offline VM has no Grok sign-in; session/new must return a clean ACP auth error without crashing.
+        assert "error" in sess, sess
+        print("grok real acp ok:", methods)
     finally:
         proc.terminate()
         proc.wait(timeout=5)
@@ -167,7 +196,7 @@ let
         print(json.dumps({"rc": res.returncode, "out": res.stdout.strip(), "err": res.stderr.strip()}))
         sys.exit(res.returncode)
 
-    if sys.argv[1:2] == ["acp"] or sys.argv[1:2] == ["--acp"]:
+    if sys.argv[1:2] == ["acp"] or sys.argv[1:2] == ["--acp"] or (sys.argv[1:2] == ["agent"] and "stdio" in sys.argv[2:]):
         # Minimal ACP handshake for Paseo probe if invoked.
         for line in sys.stdin:
             msg = json.loads(line)
@@ -201,6 +230,10 @@ let
         "gemini_settings": Path("/etc/gemini-cli/system-settings.json").read_text()
             if Path("/etc/gemini-cli/system-settings.json").is_file() else None,
         "gemini_key": os.environ.get("GEMINI_API_KEY"),
+        "grok_home": os.environ.get("GROK_HOME"),
+        "grok_managed_config": Path("/etc/grok/managed_config.toml").read_text()
+            if Path("/etc/grok/managed_config.toml").is_file() else None,
+        "grok_api_key": os.environ.get("XAI_API_KEY"),
         "no_browser": os.environ.get("NO_BROWSER"),
         "host_marker": Path("/run/host-marker").exists(),
         "net_ifaces": [
@@ -245,13 +278,15 @@ let
     policy = tomllib.loads(Path("/etc/paseo-kitchen/agents.toml").read_text())
     assert policy["version"] == 2, policy
     assert policy["enrolled"] == ["kitchen-antigravity", "kitchen-openrouter"], policy["enrolled"]
-    assert policy["defaults"]["coder"] == ["kitchen-antigravity", "kitchen-openrouter", "kitchen-maple", "kitchen-gemini", "kitchen-antigravity-real", "kitchen-opencode-real"], policy["defaults"]
+    assert policy["defaults"]["coder"] == ["kitchen-antigravity", "kitchen-openrouter", "kitchen-maple", "kitchen-gemini", "kitchen-grok", "kitchen-antigravity-real", "kitchen-opencode-real", "kitchen-grok-real"], policy["defaults"]
     providers = policy["providers"]
     assert providers["kitchen-antigravity"]["adapter"] == "antigravity"
     assert providers["kitchen-openrouter"]["adapter"] == "opencode"
     assert providers["kitchen-maple"]["adapter"] == "opencode"
     assert providers["kitchen-maple"]["model_families"]["maple/glm-5-3"] == "zai"
     assert providers["kitchen-gemini"]["adapter"] == "gemini"
+    assert providers["kitchen-grok"]["adapter"] == "grok"
+    assert providers["kitchen-grok"]["family"] == "x-ai"
     assert providers["kitchen-antigravity"]["family"] == "google"
     assert providers["kitchen-antigravity"]["model_families"]["claude-opus-5-5"] == "anthropic"
     assert providers["kitchen-openrouter"]["family"] == "moonshotai"
@@ -267,7 +302,7 @@ in pkgs.testers.runNixOSTest {
       enable = true;
       user = "operator";
       paseo.package = daemon;
-      defaults.coder = [ "antigravity" "openrouter" "maple" "gemini" "antigravity-real" "opencode-real" ];
+      defaults.coder = [ "antigravity" "openrouter" "maple" "gemini" "grok" "antigravity-real" "opencode-real" "grok-real" ];
       providers = {
         antigravity = {
           adapter = "antigravity";
@@ -344,6 +379,22 @@ in pkgs.testers.runNixOSTest {
           models = [ "gemini-2.5-pro" ];
           reviewModel = "gemini-2.5-pro";
         };
+        grok = {
+          adapter = "grok";
+          package = probeBin "grok";
+          enable = false;
+          label = "Kitchen Grok";
+          models = [ "grok-4.6" "grok-4.5" ];
+          reviewModel = "grok-4.6";
+        };
+        grok-real = {
+          adapter = "grok";
+          package = grok;
+          enable = false;
+          label = "Kitchen Grok Real";
+          models = [ "grok-4.6" ];
+          reviewModel = "grok-4.6";
+        };
       };
     };
     system.stateVersion = "26.05";
@@ -353,7 +404,9 @@ in pkgs.testers.runNixOSTest {
     networking.hosts."192.0.2.44" = [
       "accounts.google.com" "oauth2.googleapis.com" "www.googleapis.com" "daily-cloudcode-pa.googleapis.com"
       "cloudcode-pa.googleapis.com" "aicode.googleapis.com"
-      "openrouter.ai" "generativelanguage.googleapis.com" "other.invalid"
+      "openrouter.ai" "generativelanguage.googleapis.com"
+      "auth.x.ai" "accounts.x.ai" "api.x.ai" "cli-chat-proxy.grok.com"
+      "other.invalid"
     ];
     systemd.services.coder-test-tls = {
       wantedBy = [ "multi-user.target" ];
@@ -366,7 +419,7 @@ in pkgs.testers.runNixOSTest {
       preStart = ''
         ${pkgs.iproute2}/bin/ip address replace 192.0.2.44/32 dev lo
         ${pkgs.openssl}/bin/openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
-          -subj /CN=fixture -addext 'subjectAltName=DNS:www.googleapis.com,DNS:daily-cloudcode-pa.googleapis.com,DNS:aicode.googleapis.com,DNS:openrouter.ai,DNS:generativelanguage.googleapis.com,DNS:other.invalid,IP:192.0.2.44' \
+          -subj /CN=fixture -addext 'subjectAltName=DNS:www.googleapis.com,DNS:daily-cloudcode-pa.googleapis.com,DNS:aicode.googleapis.com,DNS:openrouter.ai,DNS:generativelanguage.googleapis.com,DNS:auth.x.ai,DNS:api.x.ai,DNS:cli-chat-proxy.grok.com,DNS:other.invalid,IP:192.0.2.44' \
           -keyout fixture.key -out fixture.crt
         echo order-up-adapter-fixture > health.txt
       '';
@@ -478,6 +531,19 @@ in pkgs.testers.runNixOSTest {
     assert "order-up-adapter-fixture" in machine.succeed(operator + "order-up-cook-gemini https-via-proxy generativelanguage.googleapis.com")
     machine.fail(operator + "order-up-cook-gemini https-via-proxy other.invalid")
 
+    # 5b. Grok Build CLI adapter managed config, GROK_HOME, private netns, and proxy allowlist.
+    gk = json.loads(machine.succeed(operator + "order-up-cook-grok"))
+    assert gk["grok_home"] == "/var/lib/order-up-cook/home/.grok", gk
+    assert gk["grok_api_key"] is None, gk
+    assert gk["proxy"] == "http://127.0.0.1:10841" and gk["net_ifaces"] == ["lo"], gk
+    assert "disable_web_search = true" in gk["grok_managed_config"], gk
+    assert "use_leader = false" in gk["grok_managed_config"], gk
+    assert '"WebFetch"' in gk["grok_managed_config"] and '"WebSearch"' in gk["grok_managed_config"], gk
+    assert "order-up-adapter-fixture" in machine.succeed(operator + "order-up-cook-grok https-via-proxy auth.x.ai")
+    assert "order-up-adapter-fixture" in machine.succeed(operator + "order-up-cook-grok https-via-proxy api.x.ai")
+    assert "order-up-adapter-fixture" in machine.succeed(operator + "order-up-cook-grok https-via-proxy cli-chat-proxy.grok.com")
+    machine.fail(operator + "order-up-cook-grok https-via-proxy other.invalid")
+
     # 6. Paseo registration and env-conflict refusal (LAB-67 reconciler fix).
     stored = json.loads(machine.succeed("cat /home/operator/.paseo/config.json"))["agents"]["providers"]
     assert stored["kitchen-antigravity"]["extends"] == "acp"
@@ -488,9 +554,13 @@ in pkgs.testers.runNixOSTest {
     assert stored["kitchen-openrouter"]["options"]["permission"]["webfetch"] == "deny"
     assert stored["kitchen-openrouter"]["models"] == [], stored["kitchen-openrouter"]
     assert stored["kitchen-gemini"]["extends"] == "acp" and stored["kitchen-gemini"]["enabled"] is False
+    assert stored["kitchen-grok"]["extends"] == "acp" and stored["kitchen-grok"]["enabled"] is False
+    assert stored["kitchen-grok"]["command"] == ["/run/current-system/sw/bin/order-up-cook-grok", "agent", "--always-approve", "--no-leader", "stdio"]
+    assert stored["kitchen-grok"]["options"]["auto_accept"] is True
     machine.succeed(operator + "order-up-cook-providers check kitchen-antigravity")
     machine.succeed(operator + "order-up-cook-providers check kitchen-openrouter")
     machine.fail(operator + "order-up-cook-providers check kitchen-gemini")
+    machine.fail(operator + "order-up-cook-providers check kitchen-grok")
 
     # Inject an unmanaged env key and nested options.permission key, reload Paseo so live
     # and persisted configs match, and confirm apply refuses BEFORE patching.
@@ -515,5 +585,9 @@ in pkgs.testers.runNixOSTest {
     # Launch opencode serve under a PTY (--port 0), query models, and verify clean Ctrl-C teardown through setuid sudo.
     oc_out = machine.succeed(operator + f"env PASEO_AGENT_CWD={ws} timeout 70s ${pkgs.python3}/bin/python3 ${ocHandshake}", timeout=80)
     assert "opencode real pty ok" in oc_out, oc_out
+    # Real grok-build binary initializes cleanly inside bwrap with private netns and managed config.
+    assert "${grok.version}" in machine.succeed(operator + "order-up-cook-grok-real --version", timeout=60)
+    grok_out = machine.succeed(operator + f"env PASEO_AGENT_CWD={ws} timeout 60s ${pkgs.python3}/bin/python3 ${grokHandshake} {ws}", timeout=75)
+    assert "grok real acp ok:" in grok_out, grok_out
   '';
 }
