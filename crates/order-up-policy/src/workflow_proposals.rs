@@ -1,16 +1,22 @@
-//! Independent complete diff validation and fail-closed trusted policy review
-//! for owner-authorized workflow draft proposals.
+//! Independent complete diff validation and fail-closed structural YAML policy
+//! review for owner-authorized workflow draft proposals.
 //!
-//! Never executes repository code. Inspects Git tree/blob objects directly and
-//! fails closed on malformed YAML, unsafe triggers, cloud identity, custom or
-//! self-hosted runners, unpinned or privileged actions, reusable workflows,
-//! deployment environments, write permissions, secrets, or path drift.
+//! Never executes repository code. Inspects Git tree/blob objects directly,
+//! parses workflow YAML structurally with `yaml-rust2`, and fails closed on
+//! malformed or unsupported YAML syntax (anchors, aliases, merge keys,
+//! duplicate mapping keys, tabs, multi-document streams), unsafe triggers,
+//! cloud identity, non-allowlisted runners, unpinned or privileged actions,
+//! reusable workflows, deployment environments, write permissions, secrets,
+//! script injection, or path drift.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use yaml_rust2::parser::{Event as YamlEvent, MarkedEventReceiver, Parser as YamlParser};
+use yaml_rust2::scanner::Marker;
+use yaml_rust2::{Yaml, YamlLoader};
 
 use order_up_adapters::command::{run_checked, CommandRunner, CommandSpec};
 use order_up_core::workflow_proposals::{
@@ -41,6 +47,18 @@ const ALLOWED_RUNNERS: &[&str] = &[
 /// Read-only permission scopes permitted in workflow proposals.
 const ALLOWED_READ_SCOPES: &[&str] = &["contents", "checks", "statuses", "pull-requests"];
 
+/// Allowed top-level workflow keys.
+const ALLOWED_TOP_LEVEL_KEYS: &[&str] = &[
+    "name",
+    "run-name",
+    "on",
+    "permissions",
+    "env",
+    "defaults",
+    "concurrency",
+    "jobs",
+];
+
 /// Known cloud identity / OIDC / credential-minting action prefixes (lowercase).
 const BLOCKED_CLOUD_IDENTITY_ACTIONS: &[&str] = &[
     "aws-actions/configure-aws-credentials",
@@ -63,7 +81,7 @@ const BLOCKED_PRIVILEGED_ACTIONS: &[&str] = &[
     "stefanzweifel/git-auto-commit-action",
 ];
 
-/// Untrusted GitHub context expressions forbidden in `run:` scripts.
+/// Untrusted GitHub context expressions forbidden in workflow expressions.
 const UNTRUSTED_CONTEXT_EXPRESSIONS: &[&str] = &[
     "github.event.pull_request.title",
     "github.event.pull_request.body",
@@ -211,11 +229,6 @@ impl VerifiedWorkflowCandidate {
 
 /// Performs independent complete diff validation and trusted policy review for
 /// a workflow proposal candidate against `base` in `repo`.
-///
-/// Recomputes `patch_sha256`, applies the exact retained patch to `base` in an
-/// isolated temporary Git index to verify `candidate_tree`, verifies every
-/// changed path and file mode (`100644` `A`/`M` only), checks `.github` case
-/// collisions, and runs [`review_workflow_yaml`] on every workflow file.
 #[allow(clippy::too_many_arguments)]
 pub async fn validate_workflow_candidate_diff(
     runner: &dyn CommandRunner,
@@ -264,7 +277,6 @@ pub async fn validate_workflow_candidate_diff(
         return Err(violations);
     }
 
-    // Reconstruct the tree from `base` + `retained_patch` in an isolated temporary index.
     let tmp = match tempfile::tempdir() {
         Ok(dir) => dir,
         Err(err) => {
@@ -351,7 +363,6 @@ pub async fn validate_workflow_candidate_diff(
         }]);
     }
 
-    // Complete diff-tree validation against `base` -> `candidate_tree`.
     let raw_diff = match run_checked(
         runner,
         CommandSpec::new(
@@ -441,7 +452,6 @@ pub async fn validate_workflow_candidate_diff(
             continue;
         }
 
-        // Only regular 100644 file additions (`A`) or in-place modifications (`M`).
         let mode_ok = match status {
             "A" => {
                 old_mode == Some(GitFileMode::Absent)
@@ -480,14 +490,12 @@ pub async fn validate_workflow_candidate_diff(
         }
     }
 
-    // Check case collisions under `.github` and `.github/workflows`.
     if let Err(mut collision_violations) =
         check_workflow_case_collisions(runner, &repo_str, candidate_tree, &workflow_blobs).await
     {
         violations.append(&mut collision_violations);
     }
 
-    // Read and policy-review every workflow blob in `candidate_tree`.
     for (wf_path, blob_oid) in &workflow_blobs {
         let size_out = run_checked(
             runner,
@@ -637,19 +645,139 @@ async fn check_workflow_case_collisions(
     }
 }
 
-/// Fail-closed trusted policy review of a single `.github/workflows/*.y(a)ml` file.
-///
-/// Reviews:
-/// - YAML structural safety (UTF-8, no NUL, <= 1 MiB, no tabs/anchors/aliases/merge keys/duplicate keys)
-/// - Triggers (`pull_request`, `workflow_dispatch`, and strictly branch-pinned read-only `push` only;
-///   blocks `pull_request_target`, `workflow_run`, `issue_comment`, unrestricted `push`, etc.)
-/// - Cloud identity (`id-token: write`, AWS/GCP/Azure OIDC actions, `role-to-assume`, etc.)
-/// - Runners (standard GitHub-hosted allowlist only; blocks `self-hosted` and dynamic expressions)
-/// - Actions (strict 40-hex commit SHA pinning; blocks tags/branches/docker/local/privileged actions)
-/// - Reusable workflows (blocks job-level `uses:`)
-/// - Environments (blocks `environment:`)
-/// - Permissions (requires explicit read-only permissions; blocks any `: write`, `write-all`, `read-all`)
-/// - Secrets & script injection (blocks `${{ secrets.* }}` and untrusted PR/issue context interpolation)
+/// Event-level YAML structural guard rejecting anchors, aliases, merge keys,
+/// multi-document streams, duplicate mapping keys, and non-scalar mapping keys.
+struct StrictYamlSyntaxGuard {
+    path: String,
+    documents: usize,
+    /// Stack of containers; `Some((expecting_key, seen_keys))` for mappings, `None` for sequences.
+    containers: Vec<Option<(bool, BTreeSet<String>)>>,
+    violations: Vec<WorkflowPolicyViolation>,
+}
+
+impl StrictYamlSyntaxGuard {
+    fn new(path: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            documents: 0,
+            containers: Vec::new(),
+            violations: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, reason: String) {
+        self.violations
+            .push(WorkflowPolicyViolation::MalformedWorkflow {
+                path: self.path.clone(),
+                reason,
+            });
+    }
+
+    fn on_value_start(&mut self, is_scalar_key: Option<&str>, marker: Marker) {
+        let mut err_msg = None;
+        if let Some(Some((expecting_key, seen))) = self.containers.last_mut() {
+            if *expecting_key {
+                match is_scalar_key {
+                    Some(k) => {
+                        if k == "<<" {
+                            err_msg = Some(format!(
+                                "line {}: YAML merge key `<<` is forbidden",
+                                marker.line()
+                            ));
+                        } else if !seen.insert(k.to_owned()) {
+                            err_msg = Some(format!(
+                                "line {}: duplicate YAML mapping key `{k}`",
+                                marker.line()
+                            ));
+                        }
+                    }
+                    None => {
+                        err_msg = Some(format!(
+                            "line {}: non-scalar YAML mapping key is forbidden",
+                            marker.line()
+                        ));
+                    }
+                }
+                *expecting_key = false;
+            } else {
+                *expecting_key = true;
+            }
+        }
+        if let Some(msg) = err_msg {
+            self.record(msg);
+        }
+    }
+}
+
+impl MarkedEventReceiver for StrictYamlSyntaxGuard {
+    fn on_event(&mut self, ev: YamlEvent, mark: Marker) {
+        match ev {
+            YamlEvent::DocumentStart => {
+                self.documents += 1;
+                if self.documents > 1 {
+                    self.record(format!(
+                        "line {}: multi-document YAML is forbidden",
+                        mark.line()
+                    ));
+                }
+            }
+            YamlEvent::Alias(_) => {
+                self.record(format!("line {}: YAML aliases are forbidden", mark.line()));
+                self.on_value_start(None, mark);
+            }
+            YamlEvent::Scalar(val, _style, anchor_id, tag) => {
+                if anchor_id != 0 {
+                    self.record(format!("line {}: YAML anchors are forbidden", mark.line()));
+                }
+                if tag.is_some() {
+                    self.record(format!(
+                        "line {}: explicit YAML tags are forbidden",
+                        mark.line()
+                    ));
+                }
+                self.on_value_start(Some(&val), mark);
+            }
+            YamlEvent::SequenceStart(anchor_id, tag) => {
+                if anchor_id != 0 {
+                    self.record(format!("line {}: YAML anchors are forbidden", mark.line()));
+                }
+                if tag.is_some() {
+                    self.record(format!(
+                        "line {}: explicit YAML tags are forbidden",
+                        mark.line()
+                    ));
+                }
+                self.on_value_start(None, mark);
+                self.containers.push(None);
+            }
+            YamlEvent::SequenceEnd => {
+                self.containers.pop();
+            }
+            YamlEvent::MappingStart(anchor_id, tag) => {
+                if anchor_id != 0 {
+                    self.record(format!("line {}: YAML anchors are forbidden", mark.line()));
+                }
+                if tag.is_some() {
+                    self.record(format!(
+                        "line {}: explicit YAML tags are forbidden",
+                        mark.line()
+                    ));
+                }
+                self.on_value_start(None, mark);
+                self.containers.push(Some((true, BTreeSet::new())));
+            }
+            YamlEvent::MappingEnd => {
+                self.containers.pop();
+            }
+            YamlEvent::StreamStart
+            | YamlEvent::StreamEnd
+            | YamlEvent::DocumentEnd
+            | YamlEvent::Nothing => {}
+        }
+    }
+}
+
+/// Fail-closed structural YAML policy review of a single `.github/workflows/*.y(a)ml` file.
 pub fn review_workflow_yaml(path: &str, bytes: &[u8]) -> Result<(), Vec<WorkflowPolicyViolation>> {
     let mut violations = Vec::new();
     if bytes.is_empty() || bytes.len() > MAX_WORKFLOW_BYTES {
@@ -696,147 +824,79 @@ pub fn review_workflow_yaml(path: &str, bytes: &[u8]) -> Result<(), Vec<Workflow
         }
     }
 
-    // Parse lines with strict YAML safety checks.
-    let lines: Vec<&str> = text.lines().collect();
-    let mut in_block_scalar_indent: Option<usize> = None;
-    let mut doc_started = false;
-
-    let mut has_fatal_syntax = false;
-    for (idx, raw_line) in lines.iter().enumerate() {
-        let line_no = idx + 1;
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if let Some(base_indent) = in_block_scalar_indent {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let indent = line.bytes().take_while(|&b| b == b' ').count();
-            if indent > base_indent {
-                continue;
-            }
-            in_block_scalar_indent = None;
-        }
-        if line.starts_with('\t') || line.trim_start_matches(' ').starts_with('\t') {
-            has_fatal_syntax = true;
-            violations.push(WorkflowPolicyViolation::MalformedWorkflow {
-                path: path.to_owned(),
-                reason: format!("line {line_no}: tab indentation is forbidden"),
-            });
-            continue;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed == "---" {
-            if doc_started {
-                has_fatal_syntax = true;
-                violations.push(WorkflowPolicyViolation::MalformedWorkflow {
-                    path: path.to_owned(),
-                    reason: format!("line {line_no}: multi-document YAML is forbidden"),
-                });
-            }
-            doc_started = true;
-            continue;
-        }
-        if trimmed == "..." {
-            has_fatal_syntax = true;
-            violations.push(WorkflowPolicyViolation::MalformedWorkflow {
-                path: path.to_owned(),
-                reason: format!("line {line_no}: YAML document end marker is forbidden"),
-            });
-            continue;
-        }
-        doc_started = true;
-
-        let code = strip_inline_comment(line);
-        let code_trimmed = code.trim();
-        if code_trimmed.starts_with("<<:") || contains_yaml_anchor_or_alias(code_trimmed) {
-            has_fatal_syntax = true;
-            violations.push(WorkflowPolicyViolation::MalformedWorkflow {
-                path: path.to_owned(),
-                reason: format!(
-                    "line {line_no}: YAML anchors, aliases, and merge keys are forbidden"
-                ),
-            });
-        }
-        if ends_with_block_scalar(code_trimmed) {
-            let indent = line.bytes().take_while(|&b| b == b' ').count();
-            in_block_scalar_indent = Some(indent);
-        }
-    }
-
-    if has_fatal_syntax {
+    // Event-level strict YAML syntax check (rejects anchors, aliases, merge keys,
+    // tags, multi-doc streams, duplicate keys, and parse errors).
+    let mut guard = StrictYamlSyntaxGuard::new(path);
+    let mut parser = YamlParser::new_from_str(text);
+    if let Err(err) = parser.load(&mut guard, true) {
+        violations.push(WorkflowPolicyViolation::MalformedWorkflow {
+            path: path.to_owned(),
+            reason: format!("YAML parse error: {err}"),
+        });
         return Err(violations);
     }
+    violations.append(&mut guard.violations);
 
-    // Structural walk of top-level keys, triggers, permissions, jobs, runners, and steps.
-    let mut top_keys: BTreeSet<String> = BTreeSet::new();
+    // Structural AST load via `yaml-rust2`.
+    let docs = match YamlLoader::load_from_str(text) {
+        Ok(docs) => docs,
+        Err(err) => {
+            violations.push(WorkflowPolicyViolation::MalformedWorkflow {
+                path: path.to_owned(),
+                reason: format!("YAML AST error: {err}"),
+            });
+            return Err(violations);
+        }
+    };
+    if docs.len() != 1 {
+        violations.push(WorkflowPolicyViolation::MalformedWorkflow {
+            path: path.to_owned(),
+            reason: format!("expected exactly 1 YAML document, found {}", docs.len()),
+        });
+        return Err(violations);
+    }
+    let Some(root) = docs[0].as_hash() else {
+        violations.push(WorkflowPolicyViolation::MalformedWorkflow {
+            path: path.to_owned(),
+            reason: "workflow root must be a YAML mapping".to_owned(),
+        });
+        return Err(violations);
+    };
+
     let mut has_on = false;
     let mut has_jobs = false;
     let mut has_top_permissions = false;
 
-    let mut i = 0usize;
-    while i < lines.len() {
-        let line = lines[i].strip_suffix('\r').unwrap_or(lines[i]);
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "---" {
-            i += 1;
-            continue;
-        }
-        let indent = leading_spaces(line);
-        if indent != 0 {
+    for (k, v) in root {
+        let Some(key) = yaml_key_str(k) else {
             violations.push(WorkflowPolicyViolation::MalformedWorkflow {
                 path: path.to_owned(),
-                reason: format!("line {}: unexpected indentation at top level", i + 1),
+                reason: "non-string top-level workflow key".to_owned(),
             });
-            i += 1;
-            continue;
-        }
-        let code = strip_inline_comment(line).trim();
-        let Some((key, rest)) = split_yaml_kv(code) else {
-            violations.push(WorkflowPolicyViolation::MalformedWorkflow {
-                path: path.to_owned(),
-                reason: format!("line {}: expected top-level key: value", i + 1),
-            });
-            i += 1;
             continue;
         };
-        let key_norm = unquote(key);
-        if !top_keys.insert(key_norm.clone()) {
+        if !ALLOWED_TOP_LEVEL_KEYS.contains(&key) {
             violations.push(WorkflowPolicyViolation::MalformedWorkflow {
                 path: path.to_owned(),
-                reason: format!("duplicate top-level key `{key_norm}`"),
+                reason: format!("unsupported top-level workflow key `{key}`"),
             });
+            continue;
         }
-        let block_end = find_block_end(&lines, i + 1, 0);
-        match key_norm.as_str() {
-            "name" | "run-name" | "concurrency" | "defaults" | "env" => {}
+        match key {
             "on" => {
                 has_on = true;
-                review_triggers(path, rest, &lines[i + 1..block_end], &mut violations);
+                review_triggers_ast(path, v, &mut violations);
             }
             "permissions" => {
                 has_top_permissions = true;
-                review_permissions(path, rest, &lines[i + 1..block_end], &mut violations);
+                review_permissions_ast(path, v, &mut violations);
             }
             "jobs" => {
                 has_jobs = true;
-                review_jobs(
-                    path,
-                    &lines[i + 1..block_end],
-                    has_top_permissions,
-                    &mut violations,
-                );
+                review_jobs_ast(path, v, has_top_permissions, &mut violations);
             }
-            other => {
-                violations.push(WorkflowPolicyViolation::MalformedWorkflow {
-                    path: path.to_owned(),
-                    reason: format!("unsupported top-level workflow key `{other}`"),
-                });
-            }
+            _ => {}
         }
-        i = block_end;
     }
 
     if !has_on {
@@ -859,132 +919,100 @@ pub fn review_workflow_yaml(path: &str, bytes: &[u8]) -> Result<(), Vec<Workflow
     }
 }
 
-fn review_triggers(
-    path: &str,
-    inline_rest: &str,
-    block_lines: &[&str],
-    violations: &mut Vec<WorkflowPolicyViolation>,
-) {
-    let rest = inline_rest.trim();
-    if !rest.is_empty() {
-        if rest.starts_with('[') && rest.ends_with(']') {
-            let inner = &rest[1..rest.len() - 1];
-            let items: Vec<String> = inner
-                .split(',')
-                .map(|s| unquote(s.trim()))
-                .filter(|s| !s.is_empty())
-                .collect();
-            if items.is_empty() {
+fn yaml_key_str(y: &Yaml) -> Option<&str> {
+    match y {
+        Yaml::String(s) => Some(s.as_str()),
+        // YAML 1.1 parsers may parse unquoted `on` as bool `true`; GitHub Actions
+        // uses `on:` as a key. `yaml-rust2` parses `on` as String, so keep strict.
+        _ => None,
+    }
+}
+
+fn review_triggers_ast(path: &str, node: &Yaml, violations: &mut Vec<WorkflowPolicyViolation>) {
+    match node {
+        Yaml::String(s) => validate_trigger_ast(path, s, None, violations),
+        Yaml::Array(arr) => {
+            if arr.is_empty() {
                 violations.push(WorkflowPolicyViolation::MalformedWorkflow {
                     path: path.to_owned(),
                     reason: "empty `on:` trigger list".to_owned(),
                 });
                 return;
             }
-            for trigger in items {
-                validate_trigger_name(path, &trigger, &[], violations);
+            for item in arr {
+                match item.as_str() {
+                    Some(name) => validate_trigger_ast(path, name, None, violations),
+                    None => violations.push(WorkflowPolicyViolation::MalformedWorkflow {
+                        path: path.to_owned(),
+                        reason: "non-string trigger entry in `on:` list".to_owned(),
+                    }),
+                }
             }
-        } else {
-            let trigger = unquote(rest);
-            validate_trigger_name(path, &trigger, &[], violations);
         }
-        return;
-    }
-
-    let Some(base_indent) = first_content_indent(block_lines) else {
-        violations.push(WorkflowPolicyViolation::MalformedWorkflow {
-            path: path.to_owned(),
-            reason: "empty `on:` trigger block".to_owned(),
-        });
-        return;
-    };
-
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut i = 0usize;
-    while i < block_lines.len() {
-        let line = block_lines[i].strip_suffix('\r').unwrap_or(block_lines[i]);
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            i += 1;
-            continue;
-        }
-        let indent = leading_spaces(line);
-        if indent != base_indent {
-            i += 1;
-            continue;
-        }
-        let code = strip_inline_comment(line).trim();
-        if let Some(item) = code.strip_prefix("- ") {
-            let trigger = unquote(item.trim());
-            if !seen.insert(trigger.clone()) {
+        Yaml::Hash(map) => {
+            if map.is_empty() {
                 violations.push(WorkflowPolicyViolation::MalformedWorkflow {
                     path: path.to_owned(),
-                    reason: format!("duplicate trigger `{trigger}`"),
+                    reason: "empty `on:` trigger mapping".to_owned(),
                 });
+                return;
             }
-            validate_trigger_name(path, &trigger, &[], violations);
-            i += 1;
-            continue;
+            for (k, v) in map {
+                let Some(trigger) = yaml_key_str(k) else {
+                    violations.push(WorkflowPolicyViolation::MalformedWorkflow {
+                        path: path.to_owned(),
+                        reason: "non-string trigger key in `on:`".to_owned(),
+                    });
+                    continue;
+                };
+                validate_trigger_ast(path, trigger, Some(v), violations);
+            }
         }
-        let Some((k, _)) = split_yaml_kv(code) else {
-            violations.push(WorkflowPolicyViolation::MalformedWorkflow {
-                path: path.to_owned(),
-                reason: format!("invalid `on:` trigger entry `{code}`"),
-            });
-            i += 1;
-            continue;
-        };
-        let trigger = unquote(k);
-        if !seen.insert(trigger.clone()) {
-            violations.push(WorkflowPolicyViolation::MalformedWorkflow {
-                path: path.to_owned(),
-                reason: format!("duplicate trigger `{trigger}`"),
-            });
-        }
-        let end = find_block_end(block_lines, i + 1, base_indent);
-        validate_trigger_name(path, &trigger, &block_lines[i + 1..end], violations);
-        i = end;
+        _ => violations.push(WorkflowPolicyViolation::MalformedWorkflow {
+            path: path.to_owned(),
+            reason: "`on:` must be a string, list, or mapping".to_owned(),
+        }),
     }
 }
 
-fn validate_trigger_name(
+fn validate_trigger_ast(
     path: &str,
     trigger: &str,
-    sub_lines: &[&str],
+    config: Option<&Yaml>,
     violations: &mut Vec<WorkflowPolicyViolation>,
 ) {
     match trigger {
         "pull_request" | "workflow_dispatch" => {}
         "push" => {
-            // Block unrestricted `push:` (e.g. `on: push` or `push:` without explicit
-            // non-wildcard `branches:`) so pushing a draft branch or tag cannot execute
-            // unsafe push workflows before human review.
             let mut has_branches = false;
-            let mut has_forbidden_push_filter = false;
-            for raw in sub_lines {
-                let code = strip_inline_comment(raw).trim();
-                if code.is_empty() {
-                    continue;
-                }
-                if let Some((k, v)) = split_yaml_kv(code) {
-                    let key = unquote(k);
-                    if matches!(key.as_str(), "tags" | "tags-ignore" | "branches-ignore") {
-                        has_forbidden_push_filter = true;
+            let mut has_forbidden = false;
+            if let Some(Yaml::Hash(map)) = config {
+                for (k, v) in map {
+                    let Some(key) = yaml_key_str(k) else {
+                        has_forbidden = true;
+                        continue;
+                    };
+                    if matches!(key, "tags" | "tags-ignore" | "branches-ignore") {
+                        has_forbidden = true;
                     }
                     if key == "branches" {
-                        has_branches = true;
-                        if v.contains('*') || v.contains('?') {
-                            has_forbidden_push_filter = true;
+                        if let Some(arr) = v.as_vec() {
+                            if !arr.is_empty() {
+                                has_branches = true;
+                            }
+                            for item in arr {
+                                match item.as_str() {
+                                    Some(b) if !b.contains('*') && !b.contains('?') => {}
+                                    _ => has_forbidden = true,
+                                }
+                            }
+                        } else {
+                            has_forbidden = true;
                         }
-                    }
-                } else if let Some(item) = code.strip_prefix("- ") {
-                    let val = unquote(item.trim());
-                    if val.contains('*') || val.contains('?') {
-                        has_forbidden_push_filter = true;
                     }
                 }
             }
-            if !has_branches || has_forbidden_push_filter {
+            if !has_branches || has_forbidden {
                 violations.push(WorkflowPolicyViolation::UnsafeTrigger {
                     path: path.to_owned(),
                     trigger: "push".to_owned(),
@@ -1020,345 +1048,253 @@ fn validate_trigger_name(
     }
 }
 
-fn review_permissions(
-    path: &str,
-    inline_rest: &str,
-    block_lines: &[&str],
-    violations: &mut Vec<WorkflowPolicyViolation>,
-) {
-    let rest = inline_rest.trim();
-    if !rest.is_empty() {
-        let val = unquote(rest);
-        if val == "{}" {
-            return;
+fn review_permissions_ast(path: &str, node: &Yaml, violations: &mut Vec<WorkflowPolicyViolation>) {
+    match node {
+        Yaml::Hash(map) => {
+            for (k, v) in map {
+                let (Some(scope), Some(level)) = (yaml_key_str(k), v.as_str()) else {
+                    violations.push(WorkflowPolicyViolation::UnsafePermissions {
+                        path: path.to_owned(),
+                        detail: "permissions entries must be string scope: level pairs".to_owned(),
+                    });
+                    continue;
+                };
+                if scope == "id-token" && level != "none" {
+                    violations.push(WorkflowPolicyViolation::CloudIdentity {
+                        path: path.to_owned(),
+                        detail: format!("`id-token: {level}` permission is forbidden"),
+                    });
+                    continue;
+                }
+                match level {
+                    "none" => {}
+                    "read" if ALLOWED_READ_SCOPES.contains(&scope) => {}
+                    _ => {
+                        violations.push(WorkflowPolicyViolation::UnsafePermissions {
+                            path: path.to_owned(),
+                            detail: format!("permission `{scope}: {level}` is not allowed"),
+                        });
+                    }
+                }
+            }
         }
-        violations.push(WorkflowPolicyViolation::UnsafePermissions {
-            path: path.to_owned(),
-            detail: format!(
-                "shorthand `permissions: {val}` is forbidden; declare explicit read-only scopes or `{{}}`"
-            ),
-        });
-        return;
-    }
-
-    let Some(base_indent) = first_content_indent(block_lines) else {
-        violations.push(WorkflowPolicyViolation::UnsafePermissions {
-            path: path.to_owned(),
-            detail: "empty `permissions:` block".to_owned(),
-        });
-        return;
-    };
-
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    for raw in block_lines {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if leading_spaces(line) != base_indent {
-            violations.push(WorkflowPolicyViolation::MalformedWorkflow {
-                path: path.to_owned(),
-                reason: "invalid indentation inside `permissions:` block".to_owned(),
-            });
-            continue;
-        }
-        let code = strip_inline_comment(line).trim();
-        let Some((k, v)) = split_yaml_kv(code) else {
+        Yaml::String(s) => {
             violations.push(WorkflowPolicyViolation::UnsafePermissions {
                 path: path.to_owned(),
-                detail: format!("invalid permissions entry `{code}`"),
-            });
-            continue;
-        };
-        let scope = unquote(k);
-        let level = unquote(v.trim());
-        if !seen.insert(scope.clone()) {
-            violations.push(WorkflowPolicyViolation::MalformedWorkflow {
-                path: path.to_owned(),
-                reason: format!("duplicate permission scope `{scope}`"),
+                detail: format!(
+                    "shorthand `permissions: {s}` is forbidden; declare explicit read-only scopes or `{{}}`"
+                ),
             });
         }
-        if scope == "id-token" && level != "none" {
-            violations.push(WorkflowPolicyViolation::CloudIdentity {
+        _ => {
+            violations.push(WorkflowPolicyViolation::UnsafePermissions {
                 path: path.to_owned(),
-                detail: format!("`id-token: {level}` permission is forbidden"),
+                detail: "invalid `permissions:` value".to_owned(),
             });
-            continue;
-        }
-        match level.as_str() {
-            "none" => {}
-            "read" if ALLOWED_READ_SCOPES.contains(&scope.as_str()) => {}
-            _ => {
-                violations.push(WorkflowPolicyViolation::UnsafePermissions {
-                    path: path.to_owned(),
-                    detail: format!("permission `{scope}: {level}` is not allowed"),
-                });
-            }
         }
     }
 }
 
-fn review_jobs(
+fn review_jobs_ast(
     path: &str,
-    block_lines: &[&str],
+    node: &Yaml,
     has_top_permissions: bool,
     violations: &mut Vec<WorkflowPolicyViolation>,
 ) {
-    let Some(job_indent) = first_content_indent(block_lines) else {
+    let Some(jobs) = node.as_hash() else {
+        violations.push(WorkflowPolicyViolation::MalformedWorkflow {
+            path: path.to_owned(),
+            reason: "`jobs:` must be a YAML mapping".to_owned(),
+        });
+        return;
+    };
+    if jobs.is_empty() {
         violations.push(WorkflowPolicyViolation::MalformedWorkflow {
             path: path.to_owned(),
             reason: "empty `jobs:` block".to_owned(),
         });
         return;
-    };
-
-    let mut seen_jobs: BTreeSet<String> = BTreeSet::new();
-    let mut i = 0usize;
-    while i < block_lines.len() {
-        let line = block_lines[i].strip_suffix('\r').unwrap_or(block_lines[i]);
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            i += 1;
-            continue;
-        }
-        if leading_spaces(line) != job_indent {
-            i += 1;
-            continue;
-        }
-        let code = strip_inline_comment(line).trim();
-        let Some((job_id, _)) = split_yaml_kv(code) else {
-            violations.push(WorkflowPolicyViolation::MalformedWorkflow {
-                path: path.to_owned(),
-                reason: format!("invalid job definition `{code}`"),
-            });
-            i += 1;
-            continue;
-        };
-        let job_name = unquote(job_id);
-        if !seen_jobs.insert(job_name.clone()) {
-            violations.push(WorkflowPolicyViolation::MalformedWorkflow {
-                path: path.to_owned(),
-                reason: format!("duplicate job `{job_name}`"),
-            });
-        }
-        let end = find_block_end(block_lines, i + 1, job_indent);
-        review_single_job(
-            path,
-            &job_name,
-            &block_lines[i + 1..end],
-            has_top_permissions,
-            violations,
-        );
-        i = end;
     }
-}
 
-fn review_single_job(
-    path: &str,
-    job_name: &str,
-    job_lines: &[&str],
-    has_top_permissions: bool,
-    violations: &mut Vec<WorkflowPolicyViolation>,
-) {
-    let Some(prop_indent) = first_content_indent(job_lines) else {
-        violations.push(WorkflowPolicyViolation::MalformedWorkflow {
-            path: path.to_owned(),
-            reason: format!("job `{job_name}` is empty"),
-        });
-        return;
-    };
-
-    let mut seen_props: BTreeSet<String> = BTreeSet::new();
-    let mut has_job_permissions = false;
-    let mut has_runs_on = false;
-    let mut has_uses = false;
-
-    let mut i = 0usize;
-    while i < job_lines.len() {
-        let line = job_lines[i].strip_suffix('\r').unwrap_or(job_lines[i]);
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            i += 1;
-            continue;
-        }
-        if leading_spaces(line) != prop_indent {
-            i += 1;
-            continue;
-        }
-        let code = strip_inline_comment(line).trim();
-        let Some((k, rest)) = split_yaml_kv(code) else {
-            i += 1;
-            continue;
-        };
-        let key = unquote(k);
-        if !seen_props.insert(key.clone()) {
+    for (job_key, job_val) in jobs {
+        let Some(job_name) = yaml_key_str(job_key) else {
             violations.push(WorkflowPolicyViolation::MalformedWorkflow {
                 path: path.to_owned(),
-                reason: format!("duplicate key `{key}` in job `{job_name}`"),
+                reason: "non-string job ID".to_owned(),
             });
-        }
-        let end = find_block_end(job_lines, i + 1, prop_indent);
-        match key.as_str() {
-            "uses" => {
-                has_uses = true;
-                violations.push(WorkflowPolicyViolation::ReusableWorkflow {
+            continue;
+        };
+        let Some(job) = job_val.as_hash() else {
+            violations.push(WorkflowPolicyViolation::MalformedWorkflow {
+                path: path.to_owned(),
+                reason: format!("job `{job_name}` must be a YAML mapping"),
+            });
+            continue;
+        };
+
+        let mut has_job_permissions = false;
+        let mut has_runs_on = false;
+        let mut has_uses = false;
+
+        for (pk, pv) in job {
+            let Some(prop) = yaml_key_str(pk) else {
+                violations.push(WorkflowPolicyViolation::MalformedWorkflow {
                     path: path.to_owned(),
-                    reference: unquote(rest.trim()),
+                    reason: format!("non-string key in job `{job_name}`"),
                 });
-            }
-            "environment" => {
-                let env_name = if rest.trim().is_empty() {
-                    job_name.to_owned()
-                } else {
-                    unquote(rest.trim())
-                };
-                violations.push(WorkflowPolicyViolation::DeploymentEnvironment {
-                    path: path.to_owned(),
-                    environment: env_name,
-                });
-            }
-            "secrets" => {
-                violations.push(WorkflowPolicyViolation::SecretOrInjection {
-                    path: path.to_owned(),
-                    detail: format!("job `{job_name}` declares `secrets:`"),
-                });
-            }
-            "permissions" => {
-                has_job_permissions = true;
-                review_permissions(path, rest, &job_lines[i + 1..end], violations);
-            }
-            "runs-on" => {
-                has_runs_on = true;
-                review_runs_on(path, rest, &job_lines[i + 1..end], violations);
-            }
-            "container" | "services" => {
-                for sub in &job_lines[i + 1..end] {
-                    if strip_inline_comment(sub).trim().starts_with("credentials:") {
-                        violations.push(WorkflowPolicyViolation::SecretOrInjection {
-                            path: path.to_owned(),
-                            detail: format!("job `{job_name}` `{key}` declares credentials"),
-                        });
-                    }
+                continue;
+            };
+            match prop {
+                "uses" => {
+                    has_uses = true;
+                    violations.push(WorkflowPolicyViolation::ReusableWorkflow {
+                        path: path.to_owned(),
+                        reference: pv.as_str().unwrap_or("<non-string>").to_owned(),
+                    });
                 }
+                "environment" => {
+                    let env_name = pv
+                        .as_str()
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| job_name.to_owned());
+                    violations.push(WorkflowPolicyViolation::DeploymentEnvironment {
+                        path: path.to_owned(),
+                        environment: env_name,
+                    });
+                }
+                "secrets" => {
+                    violations.push(WorkflowPolicyViolation::SecretOrInjection {
+                        path: path.to_owned(),
+                        detail: format!("job `{job_name}` declares `secrets:`"),
+                    });
+                }
+                "permissions" => {
+                    has_job_permissions = true;
+                    review_permissions_ast(path, pv, violations);
+                }
+                "runs-on" => {
+                    has_runs_on = true;
+                    review_runs_on_ast(path, pv, violations);
+                }
+                "container" | "services" if contains_credentials_key(pv) => {
+                    violations.push(WorkflowPolicyViolation::SecretOrInjection {
+                        path: path.to_owned(),
+                        detail: format!("job `{job_name}` `{prop}` declares credentials"),
+                    });
+                }
+                "steps" => review_steps_ast(path, job_name, pv, violations),
+                _ => {}
             }
-            "steps" => {
-                review_steps(path, &job_lines[i + 1..end], violations);
-            }
-            _ => {}
         }
-        i = end;
-    }
 
-    if !has_top_permissions && !has_job_permissions {
-        violations.push(WorkflowPolicyViolation::UnsafePermissions {
-            path: path.to_owned(),
-            detail: format!("job `{job_name}` has no explicit read-only `permissions:` block"),
-        });
-    }
-    if !has_runs_on && !has_uses {
-        violations.push(WorkflowPolicyViolation::UnsafeRunner {
-            path: path.to_owned(),
-            runner: format!("<missing runs-on in job `{job_name}`>"),
-        });
+        if !has_top_permissions && !has_job_permissions {
+            violations.push(WorkflowPolicyViolation::UnsafePermissions {
+                path: path.to_owned(),
+                detail: format!("job `{job_name}` has no explicit read-only `permissions:` block"),
+            });
+        }
+        if !has_runs_on && !has_uses {
+            violations.push(WorkflowPolicyViolation::UnsafeRunner {
+                path: path.to_owned(),
+                runner: format!("<missing runs-on in job `{job_name}`>"),
+            });
+        }
     }
 }
 
-fn review_runs_on(
-    path: &str,
-    inline_rest: &str,
-    block_lines: &[&str],
-    violations: &mut Vec<WorkflowPolicyViolation>,
-) {
-    let rest = inline_rest.trim();
-    if !rest.is_empty() {
-        if rest.starts_with('[') && rest.ends_with(']') {
-            let inner = &rest[1..rest.len() - 1];
-            let labels: Vec<String> = inner
-                .split(',')
-                .map(|s| unquote(s.trim()))
-                .filter(|s| !s.is_empty())
-                .collect();
-            if labels.len() != 1 || !ALLOWED_RUNNERS.contains(&labels[0].as_str()) {
-                violations.push(WorkflowPolicyViolation::UnsafeRunner {
-                    path: path.to_owned(),
-                    runner: rest.to_owned(),
-                });
-            }
-        } else {
-            let label = unquote(rest);
+fn contains_credentials_key(node: &Yaml) -> bool {
+    match node {
+        Yaml::Hash(map) => map
+            .iter()
+            .any(|(k, v)| yaml_key_str(k) == Some("credentials") || contains_credentials_key(v)),
+        Yaml::Array(arr) => arr.iter().any(contains_credentials_key),
+        _ => false,
+    }
+}
+
+fn review_runs_on_ast(path: &str, node: &Yaml, violations: &mut Vec<WorkflowPolicyViolation>) {
+    match node {
+        Yaml::String(label) => {
             if !ALLOWED_RUNNERS.contains(&label.as_str()) {
                 violations.push(WorkflowPolicyViolation::UnsafeRunner {
                     path: path.to_owned(),
-                    runner: label,
+                    runner: label.clone(),
                 });
             }
         }
-        return;
-    }
-
-    let mut labels = Vec::new();
-    for raw in block_lines {
-        let code = strip_inline_comment(raw).trim();
-        if code.is_empty() {
-            continue;
+        Yaml::Array(arr) => {
+            let labels: Vec<&str> = arr.iter().filter_map(Yaml::as_str).collect();
+            if labels.len() != 1 || arr.len() != 1 || !ALLOWED_RUNNERS.contains(&labels[0]) {
+                violations.push(WorkflowPolicyViolation::UnsafeRunner {
+                    path: path.to_owned(),
+                    runner: format!("{labels:?}"),
+                });
+            }
         }
-        if let Some(item) = code.strip_prefix("- ") {
-            labels.push(unquote(item.trim()));
-        } else {
-            // Mapping form (`group:`, `labels:`) is disallowed.
+        _ => {
             violations.push(WorkflowPolicyViolation::UnsafeRunner {
                 path: path.to_owned(),
-                runner: code.to_owned(),
+                runner: "<non-standard runner object>".to_owned(),
             });
-            return;
         }
-    }
-    if labels.len() != 1 || !ALLOWED_RUNNERS.contains(&labels[0].as_str()) {
-        violations.push(WorkflowPolicyViolation::UnsafeRunner {
-            path: path.to_owned(),
-            runner: labels.join(", "),
-        });
     }
 }
 
-fn review_steps(path: &str, step_lines: &[&str], violations: &mut Vec<WorkflowPolicyViolation>) {
-    let mut in_block_scalar_indent: Option<usize> = None;
-    for raw in step_lines {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let indent = leading_spaces(line);
-        if let Some(base) = in_block_scalar_indent {
-            if line.trim().is_empty() || indent > base {
-                continue;
-            }
-            in_block_scalar_indent = None;
-        }
-        let code = strip_inline_comment(line).trim();
-        if code.is_empty() {
-            continue;
-        }
-        let normalized = code.strip_prefix("- ").unwrap_or(code).trim();
-        if ends_with_block_scalar(normalized) {
-            in_block_scalar_indent = Some(indent);
-        }
-        let Some((k, rest)) = split_yaml_kv(normalized) else {
+fn review_steps_ast(
+    path: &str,
+    job_name: &str,
+    node: &Yaml,
+    violations: &mut Vec<WorkflowPolicyViolation>,
+) {
+    let Some(steps) = node.as_vec() else {
+        violations.push(WorkflowPolicyViolation::MalformedWorkflow {
+            path: path.to_owned(),
+            reason: format!("`steps:` in job `{job_name}` must be a YAML sequence"),
+        });
+        return;
+    };
+    for step in steps {
+        let Some(map) = step.as_hash() else {
+            violations.push(WorkflowPolicyViolation::MalformedWorkflow {
+                path: path.to_owned(),
+                reason: format!("step in job `{job_name}` must be a YAML mapping"),
+            });
             continue;
         };
-        let key = unquote(k);
-        let val = unquote(rest.trim());
-        match key.as_str() {
-            "uses" => review_action_uses(path, &val, violations),
-            "role-to-assume"
-            | "workload_identity_provider"
-            | "service_account"
-            | "aws-access-key-id"
-            | "aws-secret-access-key" => {
-                violations.push(WorkflowPolicyViolation::CloudIdentity {
-                    path: path.to_owned(),
-                    detail: format!("step input `{key}` references cloud identity credentials"),
-                });
+        for (sk, sv) in map {
+            let Some(key) = yaml_key_str(sk) else {
+                continue;
+            };
+            match key {
+                "uses" => {
+                    let action = sv.as_str().unwrap_or("<non-string>");
+                    review_action_uses(path, action, violations);
+                }
+                "with" => {
+                    if let Some(with_map) = sv.as_hash() {
+                        for (wk, _) in with_map {
+                            if let Some(wkey) = yaml_key_str(wk) {
+                                if matches!(
+                                    wkey,
+                                    "role-to-assume"
+                                        | "workload_identity_provider"
+                                        | "service_account"
+                                        | "aws-access-key-id"
+                                        | "aws-secret-access-key"
+                                ) {
+                                    violations.push(WorkflowPolicyViolation::CloudIdentity {
+                                        path: path.to_owned(),
+                                        detail: format!(
+                                            "step input `{wkey}` references cloud identity credentials"
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 }
@@ -1431,119 +1367,12 @@ fn review_action_uses(path: &str, action: &str, violations: &mut Vec<WorkflowPol
     }
 }
 
-fn leading_spaces(line: &str) -> usize {
-    line.bytes().take_while(|&b| b == b' ').count()
-}
-
-fn first_content_indent(lines: &[&str]) -> Option<usize> {
-    for raw in lines {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        return Some(leading_spaces(line));
-    }
-    None
-}
-
-fn find_block_end(lines: &[&str], start: usize, parent_indent: usize) -> usize {
-    let mut i = start;
-    while i < lines.len() {
-        let line = lines[i].strip_suffix('\r').unwrap_or(lines[i]);
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            i += 1;
-            continue;
-        }
-        if leading_spaces(line) <= parent_indent {
-            break;
-        }
-        i += 1;
-    }
-    i
-}
-
-fn strip_inline_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let bytes = line.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        match b {
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b'#' if !in_single
-                && !in_double
-                && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) =>
-            {
-                return &line[..idx];
-            }
-            _ => {}
-        }
-    }
-    line
-}
-
-fn split_yaml_kv(code: &str) -> Option<(&str, &str)> {
-    let mut in_single = false;
-    let mut in_double = false;
-    let bytes = code.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        match b {
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b':' if !in_single
-                && !in_double
-                && (idx + 1 == bytes.len() || bytes[idx + 1].is_ascii_whitespace()) =>
-            {
-                let key = code[..idx].trim();
-                let rest = code[idx + 1..].trim();
-                if key.is_empty() {
-                    return None;
-                }
-                return Some((key, rest));
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn unquote(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        trimmed[1..trimmed.len() - 1].to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-fn ends_with_block_scalar(code: &str) -> bool {
-    let Some((_, rest)) = split_yaml_kv(code.strip_prefix("- ").unwrap_or(code).trim()) else {
-        return false;
-    };
-    matches!(rest, "|" | "|-" | "|+" | ">" | ">-" | ">+")
-}
-
-fn contains_yaml_anchor_or_alias(code: &str) -> bool {
-    let Some((_, rest)) = split_yaml_kv(code.strip_prefix("- ").unwrap_or(code).trim()) else {
-        return false;
-    };
-    let v = rest.trim();
-    (v.starts_with('&') || v.starts_with('*'))
-        && v.len() > 1
-        && v.as_bytes()[1].is_ascii_alphanumeric()
-}
-
 fn has_secrets_expression(lower_text: &str) -> bool {
     let mut rest = lower_text;
     while let Some(start) = rest.find("${{") {
         let after = &rest[start + 3..];
         let Some(end) = after.find("}}") else {
-            return true; // Unclosed expression: fail closed.
+            return true;
         };
         let expr = &after[..end];
         if expr.contains("secrets.") || expr.contains("secrets[") {
@@ -1602,6 +1431,51 @@ jobs:
     }
 
     #[test]
+    fn structural_yaml_rejects_anchors_aliases_merge_keys_duplicate_keys_and_multidoc() {
+        let anchored = r#"name: Anchored
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - &checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - *checkout
+"#;
+        let errs =
+            review_workflow_yaml(".github/workflows/a.yml", anchored.as_bytes()).unwrap_err();
+        assert!(errs
+            .iter()
+            .any(|e| matches!(e, WorkflowPolicyViolation::MalformedWorkflow { .. })));
+
+        let dup_keys = r#"name: Dup
+on: pull_request
+permissions:
+  contents: read
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+"#;
+        let errs =
+            review_workflow_yaml(".github/workflows/d.yml", dup_keys.as_bytes()).unwrap_err();
+        assert!(errs
+            .iter()
+            .any(|e| matches!(e, WorkflowPolicyViolation::MalformedWorkflow { reason, .. } if reason.contains("duplicate"))));
+
+        let multidoc = format!("{SAFE_WORKFLOW}\n---\nname: Second\n");
+        let errs =
+            review_workflow_yaml(".github/workflows/m.yml", multidoc.as_bytes()).unwrap_err();
+        assert!(errs
+            .iter()
+            .any(|e| matches!(e, WorkflowPolicyViolation::MalformedWorkflow { .. })));
+    }
+
+    #[test]
     fn blocks_unsafe_triggers_and_unrestricted_push() {
         for bad_trigger in [
             "on: pull_request_target\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n",
@@ -1622,7 +1496,6 @@ jobs:
 
     #[test]
     fn blocks_cloud_identity_self_hosted_unpinned_reusable_env_write_perms_and_secrets() {
-        // Cloud identity: id-token: write + aws OIDC action
         let oidc = SAFE_WORKFLOW.replace("contents: read", "contents: read\n  id-token: write");
         let errs = review_workflow_yaml(".github/workflows/oidc.yml", oidc.as_bytes()).unwrap_err();
         assert!(errs
@@ -1638,14 +1511,12 @@ jobs:
             .iter()
             .any(|e| matches!(e, WorkflowPolicyViolation::CloudIdentity { .. })));
 
-        // Self-hosted runner
         let sh = SAFE_WORKFLOW.replace("ubuntu-latest", "self-hosted");
         let errs = review_workflow_yaml(".github/workflows/sh.yml", sh.as_bytes()).unwrap_err();
         assert!(errs
             .iter()
             .any(|e| matches!(e, WorkflowPolicyViolation::UnsafeRunner { .. })));
 
-        // Unpinned action (@v4)
         let unpinned = SAFE_WORKFLOW.replace(
             "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
             "actions/checkout@v4",
@@ -1657,7 +1528,6 @@ jobs:
             WorkflowPolicyViolation::UnpinnedOrPrivilegedAction { .. }
         )));
 
-        // Privileged action (even if SHA-pinned)
         let priv_act = SAFE_WORKFLOW.replace(
             "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
             "actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea",
@@ -1669,7 +1539,6 @@ jobs:
             WorkflowPolicyViolation::UnpinnedOrPrivilegedAction { .. }
         )));
 
-        // Reusable workflow
         let reusable = r#"name: Reuse
 on:
   pull_request:
@@ -1685,7 +1554,6 @@ jobs:
             .iter()
             .any(|e| matches!(e, WorkflowPolicyViolation::ReusableWorkflow { .. })));
 
-        // Deployment environment
         let env_wf = SAFE_WORKFLOW.replace(
             "runs-on: ubuntu-latest",
             "runs-on: ubuntu-latest\n    environment: production",
@@ -1696,7 +1564,6 @@ jobs:
             .iter()
             .any(|e| matches!(e, WorkflowPolicyViolation::DeploymentEnvironment { .. })));
 
-        // Write permissions
         let write_perm = SAFE_WORKFLOW.replace("contents: read", "contents: write");
         let errs =
             review_workflow_yaml(".github/workflows/w.yml", write_perm.as_bytes()).unwrap_err();
@@ -1704,7 +1571,6 @@ jobs:
             .iter()
             .any(|e| matches!(e, WorkflowPolicyViolation::UnsafePermissions { .. })));
 
-        // Secrets & PR title injection
         let secret_wf = SAFE_WORKFLOW.replace(
             "cargo test --locked --workspace",
             "echo ${{ secrets.DEPLOY_KEY }}",
@@ -1722,6 +1588,97 @@ jobs:
         let errs =
             review_workflow_yaml(".github/workflows/inj.yml", inject_wf.as_bytes()).unwrap_err();
         assert!(errs
+            .iter()
+            .any(|e| matches!(e, WorkflowPolicyViolation::SecretOrInjection { .. })));
+    }
+
+    #[test]
+    fn representative_ghost_kitchen_ci_and_images_workflow_shapes() {
+        // Proposable shape: read-only PR + main-branch push CI check with pinned SHA actions
+        // and standard GitHub-hosted runner (no anchors, no secrets, no OIDC, no dynamic runners).
+        let proposable_ci = r#"name: ghost-kitchen read-only check
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - name: Run offline tests
+        run: python3 voltage/images/buzz-agent/test-workflow-proposals.py
+"#;
+        assert_eq!(
+            review_workflow_yaml(".github/workflows/gk-check.yml", proposable_ci.as_bytes()),
+            Ok(())
+        );
+
+        // Blocked shape 1: Ghost Kitchen ci.yml uses YAML anchors (`&hermit`), dynamic runner
+        // expression (`vars.GHOST_KITCHEN_RUST_TEST_RUNNER`), and sccache secrets.
+        let gk_ci_shape = r#"name: ghost-kitchen CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ${{ vars.GHOST_KITCHEN_RUST_TEST_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - &hermit
+        uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616
+      - name: Build
+        env:
+          SCCACHE_WEBDAV_PASSWORD: ${{ secrets.SCCACHE_WEBDAV_PASSWORD }}
+        run: cargo clippy --workspace
+"#;
+        let ci_errs = review_workflow_yaml(".github/workflows/ci.yml", gk_ci_shape.as_bytes())
+            .expect_err("ci.yml with anchors, dynamic runner, and secrets must remain blocked");
+        assert!(ci_errs
+            .iter()
+            .any(|e| matches!(e, WorkflowPolicyViolation::MalformedWorkflow { .. })));
+        assert!(ci_errs
+            .iter()
+            .any(|e| matches!(e, WorkflowPolicyViolation::UnsafeRunner { .. })));
+        assert!(ci_errs
+            .iter()
+            .any(|e| matches!(e, WorkflowPolicyViolation::SecretOrInjection { .. })));
+
+        // Blocked shape 2: Ghost Kitchen images.yml uses cloud OIDC (`id-token: write`,
+        // `aws-actions/configure-aws-credentials`) and repository secrets.
+        let gk_images_shape = r#"name: Ghost Kitchen images
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+      - uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: ${{ secrets.STAGING_ECR_ROLE_ARN }}
+"#;
+        let img_errs =
+            review_workflow_yaml(".github/workflows/images.yml", gk_images_shape.as_bytes())
+                .expect_err("images.yml with OIDC and cloud secrets must remain blocked");
+        assert!(img_errs
+            .iter()
+            .any(|e| matches!(e, WorkflowPolicyViolation::CloudIdentity { .. })));
+        assert!(img_errs
             .iter()
             .any(|e| matches!(e, WorkflowPolicyViolation::SecretOrInjection { .. })));
     }

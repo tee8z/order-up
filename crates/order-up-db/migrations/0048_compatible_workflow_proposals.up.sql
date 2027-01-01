@@ -31,6 +31,7 @@ CREATE TABLE workflow_proposals (
     expires_at INTEGER NOT NULL,
     verified_at INTEGER,
     approved_event_id TEXT,
+    approved_event_json TEXT,
     approved_at INTEGER,
     published_head TEXT,
     published_pr_url TEXT,

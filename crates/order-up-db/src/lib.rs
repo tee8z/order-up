@@ -138,7 +138,9 @@ pub use unlaunched_coder_cleanup::{
     AwaitingSessionLookup, CheckoutCheckOutcome, CoderLookupObservation, ContradictoryCleanupHold,
     SessionCheckOutcome, UnlaunchedCookCandidate, UnlaunchedOverLimitCleanupProof,
 };
-pub use workflow_proposals::{ConsumeApprovalEventOutcome, CreateWorkflowProposalRequest};
+pub use workflow_proposals::{
+    ConsumeApprovalEventOutcome, CreateWorkflowProposalRequest, RestrictedWorkflowProposalBundle,
+};
 pub use write_db::{OrderUpWriteDb, OrderWriteError, DEFAULT_WRITE_CAPACITY};
 pub use write_store::{
     AmendRouteOutcome, AmendRouteRequest, AmendmentAction, BackfillRunsOutcome, BeginSplitOutcome,

@@ -8,8 +8,12 @@ rust-version = "1.89"
 description = "Pure domain types, route/station derivation, and read-model projections for order up"
 publish = false
 
+[features]
+test-support = []
+
 [dependencies]
 hex.workspace = true
+k256.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

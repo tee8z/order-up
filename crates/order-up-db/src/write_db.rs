@@ -3801,12 +3801,14 @@ impl OrderUpWriteDb {
         .await?)
     }
 
-    /// Atomically consumes a unique owner-signed event ID once for replay protection.
+    /// Atomically consumes a unique owner-signed event ID once for replay protection
+    /// and stores the original signed event JSON for independent trusted publisher verification.
     #[sole_writer::write(conn, _now)]
     pub async fn consume_workflow_approval_event(
         &self,
         proposal_id: String,
         event_id: String,
+        event_json: String,
         owner_pubkey: String,
         expires_at: u64,
         consumed_at: u64,
@@ -3816,6 +3818,7 @@ impl OrderUpWriteDb {
             conn,
             &proposal_id,
             &event_id,
+            &event_json,
             &owner_pubkey,
             expires_at,
             consumed_at,
@@ -3866,6 +3869,51 @@ impl OrderUpWriteDb {
         )
         .await?;
         Ok(())
+    }
+
+    /// Records an ambiguous publisher outcome (`publish_uncertain`) while retaining
+    /// durable consumption and recoverability.
+    #[sole_writer::write(conn, _now)]
+    pub async fn record_workflow_proposal_ambiguous_publish(
+        &self,
+        proposal_id: String,
+        failure_kind: order_up_core::workflow_proposals::WorkflowProposalFailureKind,
+        summary: String,
+        partial_published_head: Option<String>,
+        recorded_at: u64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::record_workflow_proposal_ambiguous_publish(
+            conn,
+            &proposal_id,
+            failure_kind,
+            &summary,
+            partial_published_head.as_deref(),
+            recorded_at,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Reconciles an ambiguous or partially pushed workflow proposal once the remote
+    /// draft PR and signed head are confirmed externally (never replays or re-pushes).
+    #[sole_writer::write(conn, _now)]
+    pub async fn reconcile_workflow_proposal_publication(
+        &self,
+        proposal_id: String,
+        observed_head: String,
+        observed_pr_url: String,
+        reconciled_at: u64,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        Ok(
+            crate::workflow_proposals::reconcile_workflow_proposal_publication(
+                conn,
+                &proposal_id,
+                &observed_head,
+                &observed_pr_url,
+                reconciled_at,
+            )
+            .await?,
+        )
     }
 
     /// Appends one audit entry for a workflow proposal.

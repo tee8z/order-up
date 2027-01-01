@@ -2118,18 +2118,29 @@ impl OrderUpReadDb {
         res
     }
 
-    /// Reads one workflow proposal and its retained patch bytes (observer role).
-    pub async fn get_workflow_proposal(
+    /// Reads sanitized workflow proposal metadata ONLY (observer role; never returns patch bytes).
+    pub async fn get_workflow_proposal_metadata(
         &self,
         proposal_id: &str,
-    ) -> Result<
-        Option<(
-            order_up_core::workflow_proposals::WorkflowProposalRecord,
-            Vec<u8>,
-        )>,
-    > {
+    ) -> Result<Option<order_up_core::workflow_proposals::WorkflowProposalRecord>> {
         let mut snap = self.acquire_snapshot().await?;
-        let res = crate::workflow_proposals::get_workflow_proposal(snap.conn(), proposal_id).await;
+        let res =
+            crate::workflow_proposals::get_workflow_proposal_metadata(snap.conn(), proposal_id)
+                .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads the restricted workflow proposal bundle including private patch bytes and
+    /// original signed event JSON (verifier and trusted publisher roles only).
+    pub async fn get_workflow_proposal_restricted(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<crate::workflow_proposals::RestrictedWorkflowProposalBundle>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::workflow_proposals::get_workflow_proposal_restricted(snap.conn(), proposal_id)
+                .await;
         snap.rollback().await;
         res
     }

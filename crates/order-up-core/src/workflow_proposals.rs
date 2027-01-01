@@ -165,6 +165,7 @@ pub enum WorkflowProposalState {
     Verified,
     Approved,
     Published,
+    PublishUncertain,
     Failed,
     Expired,
 }
@@ -176,6 +177,7 @@ impl WorkflowProposalState {
             Self::Verified => "verified",
             Self::Approved => "approved",
             Self::Published => "published",
+            Self::PublishUncertain => "publish_uncertain",
             Self::Failed => "failed",
             Self::Expired => "expired",
         }
@@ -187,6 +189,7 @@ impl WorkflowProposalState {
             "verified" => Some(Self::Verified),
             "approved" => Some(Self::Approved),
             "published" => Some(Self::Published),
+            "publish_uncertain" => Some(Self::PublishUncertain),
             "failed" => Some(Self::Failed),
             "expired" => Some(Self::Expired),
             _ => None,
@@ -641,7 +644,8 @@ impl ConsumedWorkflowDraftApproval {
     }
 }
 
-/// Signs a v1 payload with a raw 32-byte secret key (for offline tests & fixtures).
+/// Signs a v1 payload with a raw 32-byte secret key (strictly test-only).
+#[cfg(any(test, feature = "test-support"))]
 pub fn sign_v1_event_with_secret(
     secret_key: &[u8; 32],
     payload: &SignedWorkflowDraftPayloadV1,
@@ -659,7 +663,8 @@ pub fn sign_v1_event_with_secret(
     )
 }
 
-/// Signs a v2 payload with a raw 32-byte secret key (for offline tests & fixtures).
+/// Signs a v2 payload with a raw 32-byte secret key (strictly test-only).
+#[cfg(any(test, feature = "test-support"))]
 pub fn sign_v2_event_with_secret(
     secret_key: &[u8; 32],
     payload: &SignedWorkflowDraftPayloadV2,
@@ -677,6 +682,7 @@ pub fn sign_v2_event_with_secret(
     )
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn sign_event_raw(
     secret_key: &[u8; 32],
     purpose: &str,
@@ -1070,6 +1076,62 @@ pub struct WorkflowProposalRecord {
     pub published_pr_url: Option<String>,
     pub last_failure_kind: Option<WorkflowProposalFailureKind>,
     pub last_failure_summary: Option<String>,
+}
+
+/// Sanitized observer view of a workflow proposal.
+///
+/// Intentionally excludes raw patch bytes, private signing material, and raw
+/// approval payloads so observers can review scope, digests, and state only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowProposalMetadata {
+    pub proposal_id: String,
+    pub target_id: String,
+    pub repository: String,
+    pub base_ref: String,
+    pub base: String,
+    pub branch: String,
+    pub paths: Vec<String>,
+    pub candidate: WorkflowCandidateRef,
+    pub state: WorkflowProposalState,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub verified_at: Option<u64>,
+    pub approved_event_id: Option<String>,
+    pub approved_at: Option<u64>,
+    pub published_head: Option<String>,
+    pub published_pr_url: Option<String>,
+    pub last_failure_kind: Option<WorkflowProposalFailureKind>,
+    pub last_failure_summary: Option<String>,
+    pub draft_only: bool,
+    pub merge_mode: String,
+}
+
+impl WorkflowProposalRecord {
+    /// Projects this persisted record into a sanitized observer-only view.
+    pub fn sanitized_metadata(&self) -> WorkflowProposalMetadata {
+        WorkflowProposalMetadata {
+            proposal_id: self.proposal_id.clone(),
+            target_id: self.target_id.clone(),
+            repository: self.repository.clone(),
+            base_ref: self.base_ref.clone(),
+            base: self.base.clone(),
+            branch: self.branch.clone(),
+            paths: self.paths.clone(),
+            candidate: self.candidate.clone(),
+            state: self.state,
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            verified_at: self.verified_at,
+            approved_event_id: self.approved_event_id.clone(),
+            approved_at: self.approved_at,
+            published_head: self.published_head.clone(),
+            published_pr_url: self.published_pr_url.clone(),
+            last_failure_kind: self.last_failure_kind,
+            last_failure_summary: self.last_failure_summary.clone(),
+            draft_only: true,
+            merge_mode: MERGE_MODE.to_owned(),
+        }
+    }
 }
 
 /// One append-only audit entry for a workflow proposal.
@@ -1524,5 +1586,64 @@ mod tests {
         let expected_json = format!("{}\n", serde_json::to_string_pretty(&event).unwrap());
         let actual_json = include_str!("../../../docs/fixtures/workflow-draft-v2.golden.json");
         assert_eq!(actual_json, expected_json);
+    }
+
+    #[test]
+    fn ghost_kitchen_311_golden_v2_fixture_verifies_unchanged() {
+        #[derive(Deserialize)]
+        struct GkExpectedLaunch {
+            developer: String,
+            owner: String,
+            agent: String,
+            channel_id: Uuid,
+            thread_root: String,
+            repository: String,
+            scope: ScopeIds,
+        }
+        #[derive(Deserialize)]
+        struct GkGoldenFixture {
+            event: NostrWorkflowDraftEvent,
+            expected_launch: GkExpectedLaunch,
+            payload: SignedWorkflowDraftPayloadV2,
+            now: u64,
+        }
+
+        let raw = include_str!("../tests/fixtures/workflow_draft_v2.golden.json");
+        let fixture: GkGoldenFixture =
+            serde_json::from_str(raw).expect("parse Ghost Kitchen #311 golden fixture");
+        let expected = ExpectedWorkflowDraftV2 {
+            developer: &fixture.expected_launch.developer,
+            owner_pubkey: &fixture.expected_launch.owner,
+            agent_pubkey: &fixture.expected_launch.agent,
+            channel_id: fixture.expected_launch.channel_id,
+            thread_root: &fixture.expected_launch.thread_root,
+            scope: &fixture.expected_launch.scope,
+            repository: &fixture.expected_launch.repository,
+            base_ref: &fixture.payload.base_ref,
+            base: &fixture.payload.base,
+            branch: &fixture.payload.branch,
+            paths: &fixture.payload.paths,
+            candidate_tree: &fixture.payload.candidate_tree,
+            patch_sha256: &fixture.payload.patch_sha256,
+            proposal_created_at: fixture.now,
+            max_expires: Some(fixture.payload.expires),
+            now: fixture.now,
+        };
+        let verified = verify_v2_event(&fixture.event, &expected)
+            .expect("Ghost Kitchen #311 golden v2 fixture must verify cryptographically");
+        assert_eq!(verified.event_id(), fixture.event.id);
+        let VerifiedWorkflowDraftPayload::V2(norm) = verified.payload() else {
+            panic!("expected v2 normalized payload");
+        };
+        assert!(norm.draft_only);
+        assert_eq!(norm.merge_mode, MERGE_MODE);
+        assert_eq!(norm.repository, "voltagecloud/ghost-kitchen");
+        assert_eq!(
+            norm.paths,
+            vec![
+                ".github/workflows/ci.yml".to_owned(),
+                "voltage/images/buzz-agent/test-job-git-workflow.py".to_owned()
+            ]
+        );
     }
 }

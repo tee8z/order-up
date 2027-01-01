@@ -33,6 +33,15 @@ pub struct CreateWorkflowProposalRequest {
     pub expires_at: u64,
 }
 
+/// Restricted persistence bundle accessible ONLY to the verifier and
+/// trusted publisher roles (never returned to observers).
+#[derive(Debug, Clone)]
+pub struct RestrictedWorkflowProposalBundle {
+    pub record: WorkflowProposalRecord,
+    pub retained_patch: Vec<u8>,
+    pub approved_event_json: Option<String>,
+}
+
 /// Outcome of attempting to durably consume a verified approval event ID once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConsumeApprovalEventOutcome {
@@ -154,6 +163,7 @@ pub async fn consume_workflow_approval_event(
     conn: &mut SqliteConnection,
     proposal_id: &str,
     event_id: &str,
+    event_json: &str,
     owner_pubkey: &str,
     expires_at: u64,
     consumed_at: u64,
@@ -202,11 +212,12 @@ pub async fn consume_workflow_approval_event(
 
     sqlx::query(
         "UPDATE workflow_proposals
-         SET state = ?, approved_event_id = ?, approved_at = ?
+         SET state = ?, approved_event_id = ?, approved_event_json = ?, approved_at = ?
          WHERE proposal_id = ?",
     )
     .bind(WorkflowProposalState::Approved.as_str())
     .bind(event_id)
+    .bind(event_json)
     .bind(consumed_at as i64)
     .bind(proposal_id)
     .execute(&mut *conn)
@@ -311,6 +322,98 @@ pub async fn record_workflow_proposal_failure(
     Ok(())
 }
 
+/// Records an ambiguous publisher outcome (`publish_uncertain`) while keeping
+/// the single-use approval durably consumed and preserving candidate + pushed head
+/// for safe reconciliation.
+pub async fn record_workflow_proposal_ambiguous_publish(
+    conn: &mut SqliteConnection,
+    proposal_id: &str,
+    failure_kind: WorkflowProposalFailureKind,
+    summary: &str,
+    partial_published_head: Option<&str>,
+    recorded_at: u64,
+) -> Result<()> {
+    let clipped = clip_summary(summary);
+    sqlx::query(
+        "UPDATE workflow_proposals
+         SET state = ?,
+             published_head = COALESCE(?, published_head),
+             last_failure_kind = ?,
+             last_failure_summary = ?
+         WHERE proposal_id = ?",
+    )
+    .bind(WorkflowProposalState::PublishUncertain.as_str())
+    .bind(partial_published_head)
+    .bind(failure_kind.as_str())
+    .bind(&clipped)
+    .bind(proposal_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+
+    append_audit_entry(
+        conn,
+        proposal_id,
+        "publish_uncertain",
+        WorkflowProposalActorRole::Publisher,
+        Some(failure_kind),
+        &clipped,
+        recorded_at,
+    )
+    .await?;
+    Ok(())
+}
+
+/// Reconciles an ambiguous or partially pushed workflow proposal once the
+/// observed remote draft PR and signed head commit are confirmed externally.
+/// Never replays approval consumption or re-triggers a push.
+pub async fn reconcile_workflow_proposal_publication(
+    conn: &mut SqliteConnection,
+    proposal_id: &str,
+    observed_head: &str,
+    observed_pr_url: &str,
+    reconciled_at: u64,
+) -> Result<bool> {
+    let updated = sqlx::query(
+        "UPDATE workflow_proposals
+         SET state = ?,
+             published_head = ?,
+             published_pr_url = ?,
+             last_failure_kind = NULL,
+             last_failure_summary = NULL
+         WHERE proposal_id = ?
+           AND approved_event_id IS NOT NULL
+           AND state IN ('publish_uncertain', 'failed')",
+    )
+    .bind(WorkflowProposalState::Published.as_str())
+    .bind(observed_head)
+    .bind(observed_pr_url)
+    .bind(proposal_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?
+    .rows_affected();
+
+    if updated == 0 {
+        return Ok(false);
+    }
+
+    append_audit_entry(
+        conn,
+        proposal_id,
+        "publication_reconciled",
+        WorkflowProposalActorRole::Controller,
+        None,
+        &format!(
+            "Reconciled ambiguous publication to draft PR {observed_pr_url} at `{}` without re-push or replay",
+            &observed_head[..observed_head.len().min(12)]
+        ),
+        reconciled_at,
+    )
+    .await?;
+    Ok(true)
+}
+
 /// Appends one entry to `workflow_proposal_audit`.
 pub async fn append_audit_entry(
     conn: &mut SqliteConnection,
@@ -339,19 +442,46 @@ pub async fn append_audit_entry(
     Ok(())
 }
 
-/// Reads a workflow proposal record and its exact retained patch bytes.
-pub async fn get_workflow_proposal(
+/// Reads sanitized workflow proposal metadata ONLY (never selects `retained_patch`
+/// or raw approval event JSON). Safe for Observer role queries.
+pub async fn get_workflow_proposal_metadata(
     conn: &mut SqliteConnection,
     proposal_id: &str,
-) -> Result<Option<(WorkflowProposalRecord, Vec<u8>)>> {
+) -> Result<Option<WorkflowProposalRecord>> {
+    let row = sqlx::query(
+        "SELECT
+            proposal_id, target_id, developer, owner_pubkey, agent_pubkey,
+            channel_id, thread_root, kitchen, run_id, session, attempt, project,
+            repository, base_ref, base, branch, paths_json,
+            candidate_ref, candidate_tree, patch_sha256,
+            state, created_at, expires_at, verified_at, approved_event_id, approved_at,
+            published_head, published_pr_url, last_failure_kind, last_failure_summary
+         FROM workflow_proposals
+         WHERE proposal_id = ?",
+    )
+    .bind(proposal_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+
+    row.as_ref().map(decode_proposal_record).transpose()
+}
+
+/// Reads the full restricted bundle (including private `retained_patch` bytes
+/// and original signed `approved_event_json`). Restricted to Verifier and
+/// Trusted Publisher roles only.
+pub async fn get_workflow_proposal_restricted(
+    conn: &mut SqliteConnection,
+    proposal_id: &str,
+) -> Result<Option<RestrictedWorkflowProposalBundle>> {
     let row = sqlx::query(
         "SELECT
             proposal_id, target_id, developer, owner_pubkey, agent_pubkey,
             channel_id, thread_root, kitchen, run_id, session, attempt, project,
             repository, base_ref, base, branch, paths_json,
             candidate_ref, candidate_tree, patch_sha256, retained_patch,
-            state, created_at, expires_at, verified_at, approved_event_id, approved_at,
-            published_head, published_pr_url, last_failure_kind, last_failure_summary
+            state, created_at, expires_at, verified_at, approved_event_id, approved_event_json,
+            approved_at, published_head, published_pr_url, last_failure_kind, last_failure_summary
          FROM workflow_proposals
          WHERE proposal_id = ?",
     )
@@ -363,6 +493,17 @@ pub async fn get_workflow_proposal(
     let Some(row) = row else {
         return Ok(None);
     };
+    let record = decode_proposal_record(&row)?;
+    let retained_patch: Vec<u8> = row.get("retained_patch");
+    let approved_event_json: Option<String> = row.get("approved_event_json");
+    Ok(Some(RestrictedWorkflowProposalBundle {
+        record,
+        retained_patch,
+        approved_event_json,
+    }))
+}
+
+fn decode_proposal_record(row: &sqlx::sqlite::SqliteRow) -> Result<WorkflowProposalRecord> {
     let channel_raw: String = row.get("channel_id");
     let channel_id = Uuid::parse_str(&channel_raw)
         .map_err(|e| OrderUpError::InvalidData(format!("invalid proposal channel_id: {e}")))?;
@@ -382,9 +523,8 @@ pub async fn get_workflow_proposal(
         ),
         None => None,
     };
-    let retained_patch: Vec<u8> = row.get("retained_patch");
 
-    let record = WorkflowProposalRecord {
+    Ok(WorkflowProposalRecord {
         proposal_id: row.get("proposal_id"),
         target_id: row.get("target_id"),
         developer: row.get("developer"),
@@ -423,8 +563,7 @@ pub async fn get_workflow_proposal(
         published_pr_url: row.get("published_pr_url"),
         last_failure_kind,
         last_failure_summary: row.get("last_failure_summary"),
-    };
-    Ok(Some((record, retained_patch)))
+    })
 }
 
 /// Lists all audit entries for one workflow proposal in chronological order.

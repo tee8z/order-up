@@ -3576,6 +3576,183 @@ pub async fn start_provider_onboarding(
     }
 }
 
+fn workflow_proposal_error_response(
+    err: order_up_controller::workflow_proposals::WorkflowProposalCoordinatorError,
+) -> Response {
+    use order_up_controller::workflow_proposals::WorkflowProposalCoordinatorError;
+    let (status, code, proposal_id, pushed_head) = match &err {
+        WorkflowProposalCoordinatorError::Policy { proposal_id, .. } => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "policy_rejected",
+            proposal_id.clone(),
+            None,
+        ),
+        WorkflowProposalCoordinatorError::Permission { proposal_id, .. } => (
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            proposal_id.clone(),
+            None,
+        ),
+        WorkflowProposalCoordinatorError::Sign { proposal_id, .. } => (
+            StatusCode::BAD_GATEWAY,
+            "sign_failed",
+            Some(proposal_id.clone()),
+            None,
+        ),
+        WorkflowProposalCoordinatorError::Push { proposal_id, .. } => (
+            StatusCode::BAD_GATEWAY,
+            "push_failed",
+            Some(proposal_id.clone()),
+            None,
+        ),
+        WorkflowProposalCoordinatorError::PullRequest {
+            proposal_id,
+            pushed_head,
+            ..
+        } => (
+            StatusCode::BAD_GATEWAY,
+            "pr_failed",
+            Some(proposal_id.clone()),
+            pushed_head.clone(),
+        ),
+        WorkflowProposalCoordinatorError::Ambiguous {
+            proposal_id,
+            pushed_head,
+            ..
+        } => (
+            StatusCode::GATEWAY_TIMEOUT,
+            "publish_uncertain",
+            Some(proposal_id.clone()),
+            pushed_head.clone(),
+        ),
+        WorkflowProposalCoordinatorError::Storage(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "storage_error",
+            None,
+            None,
+        ),
+    };
+    (
+        status,
+        Json(serde_json::json!({
+            "error": err.to_string(),
+            "code": code,
+            "proposal_id": proposal_id,
+            "pushed_head": pushed_head,
+        })),
+    )
+        .into_response()
+}
+
+fn workflow_now_unix(state: &AppState) -> u64 {
+    state
+        .fixed_now
+        .unwrap_or_else(time::OffsetDateTime::now_utc)
+        .unix_timestamp()
+        .max(0) as u64
+}
+
+/// `POST /api/v1/workflow-proposals` — submits and verifies an isolated workflow
+/// proposal against authoritative controller run/target/base/branch state.
+pub async fn submit_workflow_proposal(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(body): Json<order_up_controller::workflow_proposals::SubmitWorkflowProposalRequest>,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return controller_unavailable_response();
+    };
+    match controller
+        .submit_workflow_proposal(body, workflow_now_unix(&state))
+        .await
+    {
+        Ok(meta) => (StatusCode::CREATED, Json(meta)).into_response(),
+        Err(err) => workflow_proposal_error_response(err),
+    }
+}
+
+/// `GET /api/v1/workflow-proposals/{id}` — returns sanitized observer metadata
+/// and audit entries ONLY (never raw patch bytes).
+pub async fn get_workflow_proposal(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return controller_unavailable_response();
+    };
+    match controller.get_workflow_proposal_detail(&id).await {
+        Ok(Some(detail)) => json_ok(detail),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "workflow proposal not found"})),
+        )
+            .into_response(),
+        Err(err) => workflow_proposal_error_response(err),
+    }
+}
+
+/// `POST /api/v1/workflow-proposals/{id}/approve` — verifies and durably consumes
+/// an authentic owner-signed `kind: 24212` v2 approval event once.
+pub async fn approve_workflow_proposal(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<order_up_controller::workflow_proposals::ApproveWorkflowProposalRequest>,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return controller_unavailable_response();
+    };
+    match controller
+        .approve_workflow_proposal(&id, body, workflow_now_unix(&state))
+        .await
+    {
+        Ok(meta) => json_ok(meta),
+        Err(err) => workflow_proposal_error_response(err),
+    }
+}
+
+/// `POST /api/v1/workflow-proposals/{id}/handoff` — rechecks complete binding
+/// and hands off an approved workflow proposal to the separate authenticated
+/// trusted publisher peer (never falls back to worker launchers).
+pub async fn handoff_workflow_proposal(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<order_up_controller::workflow_proposals::HandoffWorkflowProposalRequest>,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return controller_unavailable_response();
+    };
+    match controller
+        .handoff_workflow_proposal(&id, body, workflow_now_unix(&state))
+        .await
+    {
+        Ok(published) => json_ok(published),
+        Err(err) => workflow_proposal_error_response(err),
+    }
+}
+
+/// `POST /api/v1/workflow-proposals/{id}/reconcile` — reconciles an ambiguous
+/// publish outcome without re-pushing or replaying approval consumption.
+pub async fn reconcile_workflow_proposal(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<order_up_controller::workflow_proposals::ReconcileWorkflowProposalRequest>,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return controller_unavailable_response();
+    };
+    match controller
+        .reconcile_workflow_proposal(&id, body, workflow_now_unix(&state))
+        .await
+    {
+        Ok(meta) => json_ok(meta),
+        Err(err) => workflow_proposal_error_response(err),
+    }
+}
+
 /// `GET /api/v1/providers/onboarding/{session_id}` — inspects an onboarding session
 /// strictly bound to the authenticated operator.
 pub async fn get_provider_onboarding(

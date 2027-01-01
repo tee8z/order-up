@@ -266,6 +266,26 @@ pub fn router(state: AppState) -> Router {
             post(api::cancel_provider_onboarding),
         )
         .route("/api/v1/operations/{id}", get(api::operation_status))
+        .route(
+            "/api/v1/workflow-proposals",
+            post(api::submit_workflow_proposal),
+        )
+        .route(
+            "/api/v1/workflow-proposals/{id}",
+            get(api::get_workflow_proposal),
+        )
+        .route(
+            "/api/v1/workflow-proposals/{id}/approve",
+            post(api::approve_workflow_proposal),
+        )
+        .route(
+            "/api/v1/workflow-proposals/{id}/handoff",
+            post(api::handoff_workflow_proposal),
+        )
+        .route(
+            "/api/v1/workflow-proposals/{id}/reconcile",
+            post(api::reconcile_workflow_proposal),
+        )
         // Outer middleware order: count -> Host allow-list (421) -> write/CSRF guard (405/403)
         .layer(middleware::from_fn_with_state(
             state.clone(),

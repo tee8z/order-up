@@ -1216,6 +1216,292 @@ impl Controller {
             .await
     }
 
+    fn workflow_proposal_coordinator(
+        &self,
+    ) -> crate::workflow_proposals::WorkflowProposalCoordinator {
+        crate::workflow_proposals::WorkflowProposalCoordinator::new(
+            self.deps.config.workflow_proposals.clone(),
+            (*self.deps.db).clone(),
+        )
+    }
+
+    /// Submit and independently verify a workflow proposal against authoritative
+    /// controller run, target, base commit, and managed branch state.
+    pub async fn submit_workflow_proposal(
+        &self,
+        req: crate::workflow_proposals::SubmitWorkflowProposalRequest,
+        now: u64,
+    ) -> std::result::Result<
+        order_up_core::workflow_proposals::WorkflowProposalMetadata,
+        crate::workflow_proposals::WorkflowProposalCoordinatorError,
+    > {
+        use crate::workflow_proposals::{
+            AuthoritativeProposalInput, WorkflowProposalCoordinatorError,
+        };
+        let run = self
+            .deps
+            .db
+            .read_handle()
+            .run_by_id(&req.run_id)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: format!("authoritative run `{}` not found", req.run_id),
+            })?;
+        let registry = self.deps.config.load_registry();
+        let target = registry.targets.get(&run.target_id).ok_or_else(|| {
+            WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: format!("enrolled target `{}` not found", run.target_id),
+            }
+        })?;
+        let current_base = run
+            .base
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "authoritative run has no pinned base commit".to_owned(),
+            })?;
+        let repo_path = self
+            .deps
+            .config
+            .repositories
+            .get(&run.target_id)
+            .map(PathBuf::from)
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: format!(
+                    "local verification repository path for target `{}` is not configured",
+                    run.target_id
+                ),
+            })?;
+        let retained_patch = hex::decode(req.patch_hex.trim()).map_err(|_| {
+            WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "proposal patch_hex is not valid hex".to_owned(),
+            }
+        })?;
+        let coordinator = self.workflow_proposal_coordinator();
+        let proposal = coordinator
+            .propose_for_authoritative_run(
+                &run,
+                target,
+                current_base,
+                AuthoritativeProposalInput {
+                    kitchen_id: req.kitchen_id,
+                    session_id: req.session_id,
+                    agent_pubkey: req.agent_pubkey,
+                    channel_id: req.channel_id,
+                    thread_root: req.thread_root,
+                    paths: req.paths,
+                    candidate_tree: req.candidate_tree,
+                    retained_patch,
+                    expires_at: req.expires_at,
+                },
+                now,
+            )
+            .await?;
+        let _verified = coordinator
+            .verify_proposal(
+                self.deps.runner.as_ref(),
+                &repo_path,
+                target,
+                &proposal.proposal_id,
+                now,
+            )
+            .await?;
+        coordinator
+            .observer()
+            .get_proposal(&proposal.proposal_id)
+            .await?
+            .ok_or_else(|| {
+                WorkflowProposalCoordinatorError::Storage(
+                    "verified workflow proposal missing on readback".to_owned(),
+                )
+            })
+    }
+
+    /// Read sanitized workflow proposal metadata and audit entries (observer role;
+    /// never exposes raw patch bytes).
+    pub async fn get_workflow_proposal_detail(
+        &self,
+        proposal_id: &str,
+    ) -> std::result::Result<
+        Option<crate::workflow_proposals::WorkflowProposalDetailResponse>,
+        crate::workflow_proposals::WorkflowProposalCoordinatorError,
+    > {
+        let observer = self.workflow_proposal_coordinator().observer();
+        let Some(proposal) = observer.get_proposal(proposal_id).await? else {
+            return Ok(None);
+        };
+        let audit = observer.list_audit(proposal_id).await?;
+        Ok(Some(
+            crate::workflow_proposals::WorkflowProposalDetailResponse { proposal, audit },
+        ))
+    }
+
+    /// Verify and durably consume a fresh authentic owner-signed `kind: 24212`
+    /// v2 approval event for an existing workflow proposal.
+    pub async fn approve_workflow_proposal(
+        &self,
+        proposal_id: &str,
+        req: crate::workflow_proposals::ApproveWorkflowProposalRequest,
+        now: u64,
+    ) -> std::result::Result<
+        order_up_core::workflow_proposals::WorkflowProposalMetadata,
+        crate::workflow_proposals::WorkflowProposalCoordinatorError,
+    > {
+        use crate::workflow_proposals::WorkflowProposalCoordinatorError;
+        let coordinator = self.workflow_proposal_coordinator();
+        let meta = coordinator
+            .observer()
+            .get_proposal(proposal_id)
+            .await?
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: "workflow proposal not found".to_owned(),
+            })?;
+        let registry = self.deps.config.load_registry();
+        let target = registry.targets.get(&meta.target_id).ok_or_else(|| {
+            WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: format!("enrolled target `{}` not found", meta.target_id),
+            }
+        })?;
+        let _consumed = coordinator
+            .verify_and_consume_owner_approval(target, proposal_id, Some(&req.event), now)
+            .await?;
+        coordinator
+            .observer()
+            .get_proposal(proposal_id)
+            .await?
+            .ok_or_else(|| {
+                WorkflowProposalCoordinatorError::Storage(
+                    "approved workflow proposal missing on readback".to_owned(),
+                )
+            })
+    }
+
+    /// Recheck complete authoritative binding and hand off an approved workflow
+    /// proposal to the separate authenticated trusted publisher peer (never falls
+    /// back to worker launchers).
+    pub async fn handoff_workflow_proposal(
+        &self,
+        proposal_id: &str,
+        req: crate::workflow_proposals::HandoffWorkflowProposalRequest,
+        now: u64,
+    ) -> std::result::Result<
+        crate::workflow_proposals::PublishedWorkflowDraft,
+        crate::workflow_proposals::WorkflowProposalCoordinatorError,
+    > {
+        use crate::workflow_proposals::WorkflowProposalCoordinatorError;
+        let publisher = self
+            .deps
+            .config
+            .workflow_proposals
+            .build_http_publisher()
+            .map_err(|reason| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason,
+            })?;
+        let coordinator = self.workflow_proposal_coordinator();
+        let record = self
+            .deps
+            .db
+            .read_handle()
+            .get_workflow_proposal_metadata(proposal_id)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: "workflow proposal not found".to_owned(),
+            })?;
+        let run = self
+            .deps
+            .db
+            .read_handle()
+            .run_by_id(&record.scope.run)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: format!("authoritative run `{}` not found", record.scope.run),
+            })?;
+        if run.is_cancelled() {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: "cannot hand off workflow proposal for a cancelled run".to_owned(),
+            });
+        }
+        let current_base = run
+            .base
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: "authoritative run missing base commit".to_owned(),
+            })?;
+        let registry = self.deps.config.load_registry();
+        let target = registry.targets.get(&record.target_id).ok_or_else(|| {
+            WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: format!("enrolled target `{}` not found", record.target_id),
+            }
+        })?;
+        let repo_path = self
+            .deps
+            .config
+            .repositories
+            .get(&record.target_id)
+            .map(PathBuf::from)
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: format!(
+                    "local verification repository path for target `{}` is not configured",
+                    record.target_id
+                ),
+            })?;
+        coordinator
+            .handoff_approved_proposal(
+                self.deps.runner.as_ref(),
+                &repo_path,
+                &publisher,
+                target,
+                current_base,
+                proposal_id,
+                req.commit_message,
+                req.pr_title,
+                req.pr_body,
+                now,
+            )
+            .await
+    }
+
+    /// Reconcile an ambiguous workflow proposal publication outcome without
+    /// re-pushing or replaying consumed approval events.
+    pub async fn reconcile_workflow_proposal(
+        &self,
+        proposal_id: &str,
+        req: crate::workflow_proposals::ReconcileWorkflowProposalRequest,
+        now: u64,
+    ) -> std::result::Result<
+        order_up_core::workflow_proposals::WorkflowProposalMetadata,
+        crate::workflow_proposals::WorkflowProposalCoordinatorError,
+    > {
+        self.workflow_proposal_coordinator()
+            .reconcile_ambiguous_publication(
+                proposal_id,
+                &req.observed_head,
+                &req.observed_pr_url,
+                now,
+            )
+            .await
+    }
+
     /// Submit onboarding credentials or retry verification on a saved-credential session.
     pub async fn submit_provider_onboarding(
         &self,

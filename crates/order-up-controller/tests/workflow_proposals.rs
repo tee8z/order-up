@@ -265,6 +265,8 @@ fn enabled_config() -> WorkflowProposalControllerConfig {
         enabled: true,
         developer: Some("tee8z".into()),
         enrolled_owner_pubkey: Some(owner_pubkey_hex()),
+        publisher_url: None,
+        publisher_token_file: None,
     }
 }
 
@@ -395,16 +397,21 @@ async fn positive_mocked_end_to_end_flow_and_existing_workflow_edit() {
     assert!(published.draft_only);
     assert_eq!(published.merge_mode, MERGE_MODE);
 
-    // Observer verifies final state, audit trail, and draft-only/manual-merge guard.
+    // Observer verifies final sanitized metadata (NO patch bytes) and audit trail.
     let observer = coordinator.observer();
-    let (stored, stored_patch) = observer
+    let stored = observer
         .get_proposal(&proposal.proposal_id)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(stored.state, WorkflowProposalState::Published);
     assert_eq!(stored.published_pr_url.as_deref(), Some(pr_url));
-    assert_eq!(stored_patch, retained_patch);
+    // Restricted bundle retains the private patch for verifier/publisher recovery.
+    let restricted = coordinator
+        .load_restricted_bundle_for_verifier_or_publisher(&proposal.proposal_id)
+        .await
+        .unwrap();
+    assert_eq!(restricted.retained_patch, retained_patch);
     assert!(observer
         .is_workflow_proposal_pr_or_run(Some(&run), None)
         .await
@@ -760,8 +767,8 @@ jobs:
         }
         other => panic!("expected Policy error, got {other:?}"),
     }
-    // Candidate remains recoverable after policy failure.
-    let (stored, stored_patch) = coordinator
+    // Candidate remains recoverable via restricted bundle after policy failure, while observer sees metadata only.
+    let stored = coordinator
         .observer()
         .get_proposal(&bad_prop.proposal_id)
         .await
@@ -771,7 +778,11 @@ jobs:
         stored.last_failure_kind,
         Some(WorkflowProposalFailureKind::Policy)
     );
-    assert_eq!(stored_patch, bad_patch);
+    let restricted = coordinator
+        .load_restricted_bundle_for_verifier_or_publisher(&bad_prop.proposal_id)
+        .await
+        .unwrap();
+    assert_eq!(restricted.retained_patch, bad_patch);
 
     // Changed base / destination / content drift rejected at approval gate.
     let mut drifted = bad_prop.clone();
@@ -1008,7 +1019,7 @@ async fn enforces_default_off_ordinary_restrictions_and_typed_publisher_failure_
             .unwrap_err();
         assert_eq!(pub_err.failure_kind(), Some(expected_kind));
 
-        let (stored, retained) = coord
+        let stored = coord
             .observer()
             .get_proposal(&prop.proposal_id)
             .await
@@ -1018,8 +1029,117 @@ async fn enforces_default_off_ordinary_restrictions_and_typed_publisher_failure_
         assert_eq!(stored.last_failure_kind, Some(expected_kind));
         assert_eq!(stored.published_head.as_deref(), expected_head);
         assert_eq!(stored.candidate.candidate_tree, tree);
-        assert_eq!(retained, patch);
+        let restricted = coord
+            .load_restricted_bundle_for_verifier_or_publisher(&prop.proposal_id)
+            .await
+            .unwrap();
+        assert_eq!(restricted.retained_patch, patch);
     }
+
+    // Ambiguous publish outcome enters `PublishUncertain`, keeps approval durably consumed,
+    // and recovers cleanly via `reconcile_ambiguous_publication` without replay or re-push.
+    let amb_prop = coord
+        .propose_candidate(
+            &enabled_target,
+            WorkerProposalSubmission {
+                target_id: "order-up".into(),
+                agent_pubkey: agent_pubkey_hex(),
+                channel_id: Uuid::from_bytes([0x33; 16]),
+                thread_root: "44".repeat(32),
+                scope: scope.clone(),
+                repository: "tee8z/order-up".into(),
+                base_ref: "main".into(),
+                base: base.clone(),
+                branch: expected_branch_for_run(&run),
+                paths: vec![".github/workflows/ci.yml".into()],
+                candidate_tree: tree.clone(),
+                retained_patch: patch.clone(),
+                expires_at: now + 1800,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let verified = coord
+        .verify_proposal(
+            &runner,
+            repo_dir.path(),
+            &enabled_target,
+            &amb_prop.proposal_id,
+            now + 2,
+        )
+        .await
+        .unwrap();
+    let amb_ev = build_v2_event(&OWNER_SECRET, &amb_prop, now + 9, now + 1800, [0x55; 32]);
+    let consumed = coord
+        .verify_and_consume_owner_approval(
+            &enabled_target,
+            &amb_prop.proposal_id,
+            Some(&amb_ev),
+            now + 10,
+        )
+        .await
+        .unwrap();
+    let amb_publisher = MockPublisher::failing(PublisherFailure::Ambiguous {
+        detail: "peer timed out after push".into(),
+        pushed_head: Some(pushed_sha.clone()),
+    });
+    let amb_err = coord
+        .publish_signed_draft(
+            &amb_publisher,
+            &enabled_target,
+            &amb_prop.proposal_id,
+            verified,
+            consumed,
+            "ci: ambiguous".into(),
+            "ci: ambiguous".into(),
+            "body".into(),
+            now + 11,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        amb_err,
+        WorkflowProposalCoordinatorError::Ambiguous { .. }
+    ));
+    let uncertain = coord
+        .observer()
+        .get_proposal(&amb_prop.proposal_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(uncertain.state, WorkflowProposalState::PublishUncertain);
+    assert_eq!(
+        uncertain.published_head.as_deref(),
+        Some(pushed_sha.as_str())
+    );
+
+    // Replaying the same approval event remains durably blocked.
+    assert!(coord
+        .verify_and_consume_owner_approval(
+            &enabled_target,
+            &amb_prop.proposal_id,
+            Some(&amb_ev),
+            now + 12,
+        )
+        .await
+        .is_err());
+
+    // Operator reconciles observed remote PR URL and head without re-pushing.
+    let reconciled = coord
+        .reconcile_ambiguous_publication(
+            &amb_prop.proposal_id,
+            &pushed_sha,
+            "https://github.com/tee8z/order-up/pull/1001",
+            now + 15,
+        )
+        .await
+        .expect("reconcile ambiguous publish");
+    assert_eq!(reconciled.state, WorkflowProposalState::Published);
+    assert_eq!(
+        reconciled.published_pr_url.as_deref(),
+        Some("https://github.com/tee8z/order-up/pull/1001")
+    );
 
     shutdown.cancel();
     let _ = handle.await;

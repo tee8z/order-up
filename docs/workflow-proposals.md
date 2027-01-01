@@ -11,11 +11,14 @@ configuration must opt in explicitly before any proposal can proceed.
 Workflow proposals separate authority across four distinct roles:
 
 - **Worker**: produces an isolated candidate patch and tree metadata. Workers
-  never hold publish tokens, grants, or approval authority.
-- **Observer**: inspects proposals and audit entries read-only through
-  `OrderUpReadDb`.
-- **Verifier**: runs independent complete diff validation and trusted YAML
-  policy review without executing repository code.
+  never supply repository, base, branch, owner, tokens, grants, or approval
+  authority.
+- **Observer**: inspects sanitized proposal metadata and audit entries read-only
+  through `WorkflowProposalObserver`. Observers never receive raw patch bytes or
+  raw approval payloads.
+- **Verifier**: retrieves retained patch bytes through restricted access and
+  runs independent complete diff validation plus structural YAML policy review
+  without executing repository code.
 - **Signed Draft Publisher**: requires both a `VerifiedWorkflowCandidate` proof
   and a `ConsumedWorkflowDraftApproval` proof to sign, push, and open a draft
   pull request.
@@ -29,9 +32,9 @@ published pull request enforces `draft_only = true` and
 Order Up preserves Ghost Kitchen `#281` `buzz:workflow-draft:v1` verification
 semantics and adds `buzz:workflow-draft:v2` for controller-managed proposals.
 
-Both versions use ephemeral Nostr event kind `24212` with BIP-340 Schnorr
-signatures over the canonical NIP-01 event ID. Events are never sent to or
-stored on a Buzz relay.
+Production verification uses RustCrypto `k256` BIP-340 Schnorr verification over
+the canonical NIP-01 event ID. Fixture signing helpers are gated strictly to
+`test` and `test-support` builds.
 
 Required event tags (exact allowlist, no duplicates):
 
@@ -44,43 +47,91 @@ keys. It binds the enrolled owner, developer, agent, channel, thread root,
 `paths`, `candidate_tree`, `patch_sha256`, `draft_only: true`, and
 `merge_mode: "human_manual"`.
 
-Approval events must satisfy all checks:
+Interoperability fixtures:
 
-1. Valid BIP-340 signature from the enrolled owner public key.
-2. Timestamp at or after proposal creation (`created_at >= proposal.created_at`).
-3. Fresh wall-clock expiry within the bounded lifetime ceiling (maximum 4 hours).
-4. Exact match on repository, base, branch, sorted unique `paths`,
-   `candidate_tree`, and `patch_sha256`.
-5. Single-use durable consumption of `event.id` in SQLite
-   (`workflow_proposal_consumed_events`).
+- Ghost Kitchen `#311` public fixture (imported unchanged):
+  `crates/order-up-core/tests/fixtures/workflow_draft_v2.golden.json`
+- Order Up controller fixture:
+  [workflow-draft-v2.golden.json](fixtures/workflow-draft-v2.golden.json)
 
-See [workflow-draft-v2.golden.json](fixtures/workflow-draft-v2.golden.json) for
-a complete cryptographically verified v2 golden event fixture.
+## Controller API and Trusted Publisher Peer Contract
 
-## Transport
+Authenticated controller endpoints (guarded by `x-order-up-local` and
+`x-order-up-token`, disabled by default):
 
-Owner-signed `kind: 24212` events travel out-of-band over authenticated
-controller-to-sandbox-manager direct HTTP requests, never through Buzz relay
-channels or untrusted worker text.
+- `POST /api/v1/workflow-proposals`: binds authoritative controller run, attempt,
+  target, base, and managed branch; retains candidate and runs verification.
+- `GET /api/v1/workflow-proposals/{id}`: returns sanitized metadata and audit
+  entries only (no patch bytes).
+- `POST /api/v1/workflow-proposals/{id}/approve`: verifies and durably consumes
+  an authentic post-proposal owner-signed `kind: 24212` v2 event once.
+- `POST /api/v1/workflow-proposals/{id}/handoff`: rechecks live binding and
+  hands off to the separate authenticated trusted publisher peer.
+- `POST /api/v1/workflow-proposals/{id}/reconcile`: reconciles an ambiguous
+  publish outcome (`publish_uncertain`) without re-pushing or replaying.
 
-For Ghost Kitchen integration (`#281` / `#282`), a separate Ghost Kitchen run
-wires `buzz:workflow-draft:v2` parsing into `buzz-sdk`, `buzz-sandbox-reaper`,
-and `buzz-job-git`. Until that integration lands, Order Up keeps the controller
-flow off by default and verified via isolated offline tests.
+The controller never sends v2 workflow approvals through the worker launcher.
+When `workflow_proposals.publisher_url` or `publisher_token_file` is absent,
+handoff fails closed with `permission_denied` and no fallback.
 
-## Policy Review and Recoverability
+### Separate Trusted Publisher Peer HTTP Contract
 
-Independent diff validation reconstructs `candidate_tree` from `base` plus the
-exact retained patch bytes in an isolated Git index. It rejects any path drift,
-blanket `.github` edits, case collisions, mode changes, or deletions.
+Endpoint: `POST <publisher_url>/v1/workflow-proposals/publish`
 
-Trusted workflow YAML review fails closed on unsafe triggers
-(`pull_request_target`, `workflow_run`, `issue_comment`, unrestricted `push`),
-cloud identity (`id-token: write`, OIDC auth actions), non-allowlisted runners,
-unpinned or privileged actions, reusable workflows, deployment environments,
-write permissions, and secret or untrusted-context expressions.
+Authentication: `Authorization: Bearer <dedicated-publisher-token>` read per
+request from `publisher_token_file`.
 
-Failures are typed as `policy`, `permission`, `sign`, `push`, or `pull_request`
-and appended to `workflow_proposal_audit`. On any failure, the controller
-retains `candidate_ref`, `candidate_tree`, `patch_sha256`, `retained_patch`,
-and any pushed commit SHA for operator recovery.
+Request JSON (`TrustedPublisherHttpRequest`):
+
+```json
+{
+  "proposal_id": "wfp-...",
+  "candidate_ref": "refs/order-up/private/workflow-proposals/wfp-...",
+  "candidate_tree": "<40 lowercase hex>",
+  "patch_sha256": "<64 lowercase hex>",
+  "patch_hex": "<hex-encoded exact retained patch bytes>",
+  "approval_event": { "id": "...", "pubkey": "...", "kind": 24212, "sig": "..." },
+  "commit_message": "ci: ...",
+  "pr_title": "ci: ...",
+  "pr_body": "...",
+  "draft_only": true,
+  "merge_mode": "human_manual"
+}
+```
+
+The peer must independently verify `approval_event`'s BIP-340 signature,
+`patch_sha256`, and `candidate_tree` from `patch_hex` before signing or pushing.
+
+Success response (`200 OK`):
+
+```json
+{
+  "head_commit": "<40 lowercase hex>",
+  "pr_url": "https://github.com/OWNER/REPO/pull/123",
+  "draft_only": true,
+  "merge_mode": "human_manual"
+}
+```
+
+Typed error responses return JSON `{"code": "...", "error": "...", "pushed_head": null}`
+with `code` in `sign_failed`, `push_failed`, `pr_failed`, or `ambiguous_outcome`.
+Transport timeouts or `503`/`504` responses transition the proposal to
+`publish_uncertain` while keeping `event.id` durably consumed.
+
+## Structural YAML Policy Review and Ghost Kitchen Workflow Shapes
+
+Workflow YAML files are parsed structurally with `yaml-rust2` and an event-level
+syntax guard. Unsupported YAML constructs (anchors, aliases, merge keys, explicit
+tags, multi-document streams, duplicate keys) fail closed.
+
+Offline checks against representative Ghost Kitchen workflows establish the exact
+policy boundary without weakening controls:
+
+- **Proposable**: read-only `pull_request`, `workflow_dispatch`, or
+  branch-pinned `push` workflows using explicit read-only `permissions`,
+  40-hex SHA-pinned non-privileged actions, and standard GitHub-hosted runners
+  (`ubuntu-latest`, `ubuntu-24.04-arm`, etc.).
+- **Blocked (must remain blocked)**: Ghost Kitchen `ci.yml` shapes using YAML
+  anchors (`&hermit`), dynamic runner expressions (`vars.*`), or `secrets.*`
+  cache credentials; and `images.yml` shapes using cloud OIDC (`id-token: write`,
+  `aws-actions/configure-aws-credentials`) or deployment secrets.
