@@ -29,6 +29,7 @@ import {createCatchupStore} from "./catchup-store";
 import {
   buildCatchupBoard,
   filterCatchupBoardModel,
+  needsApproval,
   selectReceiptBackfillAgentIds,
   type GitQueueEntry,
 } from "./catchup-view";
@@ -95,10 +96,10 @@ function AttemptCard({attempt, c, openAgent}:{attempt:Attempt;
   </View>;
 }
 
-function Detail({row, c, back, openAgent, openTask}:{row:Workstream;
+function Detail({row, hostId, c, back, openAgent, openTask}:{row:Workstream; hostId:string;
     c:Colors; back:()=>void; openAgent?:(id:string)=>void; openTask?:(issueId:number)=>void}) {
   const ask = useRpc(orderUpWorkstream);
-  const history = useQuery({queryKey:["order-up.workstream", row.issueRef],
+  const history = useQuery({queryKey:["order-up.workstream", hostId, row.issueRef],
     queryFn:() => ask({issueRef:row.issueRef!}), enabled:!!row.issueRef});
   const shown = signal(row);
   const accent = row.needsYou ? c.statusWarning : c.accent;
@@ -123,8 +124,11 @@ function Detail({row, c, back, openAgent, openTask}:{row:Workstream;
       </View>}
     </View>
     {history.isLoading && <Text style={{color:c.foregroundMuted, marginTop:10}}>Reading what happened…</Text>}
-    {history.error && <Text accessibilityRole="alert" style={{color:c.foreground, marginTop:10}}>
-      {(history.error as Error).message}</Text>}
+    {history.isError && <>
+      <Text accessibilityRole="alert" style={{color:c.foreground, marginTop:10}}>
+        Could not load task history.</Text>
+      <ActionButton c={c} label="Retry history" disabled={history.isFetching} press={() => void history.refetch()}/>
+    </>}
     {history.data === null && !history.isLoading &&
       <Text style={{color:c.foregroundMuted, marginTop:10}}>order up has not run this yet.</Text>}
     {history.data && <View style={{backgroundColor:c.surface1, borderRadius:10, padding:14, marginTop:12,
@@ -314,14 +318,36 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     refetchInterval:15000,
     retry:false,
   });
+  const approvalLocks = useRef(new Set<string>());
+  const [approvingRunIds, setApprovingRunIds] = useState<ReadonlySet<string>>(new Set());
   const approve = useMutation({
     mutationFn:(entry:{run_id:string; head:string}) => kitchen({action:"enqueue", ...entry}),
     onSuccess:() => {
       setNotice("Queued for verification in The Pass.");
-      void gitQueue.refetch();
     },
-    onError:(error:Error) => setNotice(cleanRpcError(error.message)),
+    onError:() => setNotice("Could not confirm approval. Check the queue before trying again."),
+    onSettled:async (_data, _error, entry) => {
+      try {
+        await gitQueue.refetch();
+      } finally {
+        approvalLocks.current.delete(entry.run_id);
+        setApprovingRunIds(new Set(approvalLocks.current));
+      }
+    },
   });
+  const approveHead = (runId:string, head:string) => {
+    if (approvalLocks.current.has(runId)) return;
+    // The phone may still display the deferred model from the previous queue read.
+    const eligible = gitQueue.data?.git_queue?.some(row => row.run_id === runId &&
+      row.source_head === head && row.state !== "cancelled" && row.state !== "merged" && needsApproval(row));
+    if (!eligible || gitQueue.isError) {
+      setNotice("This approval changed. Review the latest queue before trying again.");
+      return;
+    }
+    approvalLocks.current.add(runId);
+    setApprovingRunIds(new Set(approvalLocks.current));
+    approve.mutate({run_id:runId, head});
+  };
   const retry = useMutation({
     mutationFn:(runId:string) => kitchen({action:"retry", run_id:runId}),
     onSuccess:() => {
@@ -435,6 +461,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   const openHistoryByRun = (runId:string) => {
     const row = rows.find(item => (item.runId === runId || item.laneRuns.includes(runId)) && item.issueRef);
     if (row) setOpened(row);
+    else setNotice("Task history is unavailable. Refresh the board and try again.");
   };
 
   const committedPrefs = settings.status === "ready" ? settings.values : null;
@@ -577,7 +604,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     openHistoryByRun,
     openUrl,
     retry: (runId:string) => retry.mutate(runId),
-    approve: (runId:string, head:string) => approve.mutate({run_id: runId, head}),
+    approve: approveHead,
     dismissEscalation: (fp:string) => dismissEscalation.mutate(fp),
     openBuilderTab,
     openHealthTab,
@@ -595,7 +622,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
       openHistoryByRun,
       openUrl,
       retry: (runId:string) => retry.mutate(runId),
-      approve: (runId:string, head:string) => approve.mutate({run_id: runId, head}),
+      approve: approveHead,
       dismissEscalation: (fp:string) => dismissEscalation.mutate(fp),
       openBuilderTab,
       openHealthTab,
@@ -608,7 +635,6 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
   });
   const hasOpenAgent = Boolean(openAgent);
   const retryingRunId = retry.isPending ? (retry.variables ?? null) : null;
-  const approvingRunId = approve.isPending ? (approve.variables?.run_id ?? null) : null;
   const dismissingFingerprint = dismissEscalation.isPending ? (dismissEscalation.variables ?? null) : null;
   const boardCallbacks = useMemo(() => sourceActions({
     section,
@@ -627,9 +653,9 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
     onOpenHealth: project => handlersRef.current.openHealthTab(project),
     checkingKeys,
     retryingRunId,
-    approvingRunId,
+    approvingRunIds,
     dismissingFingerprint,
-  }, errors), [section, hasOpenAgent, checkingKeys, retryingRunId, approvingRunId, dismissingFingerprint, errors]);
+  }, errors), [section, hasOpenAgent, checkingKeys, retryingRunId, approvingRunIds, dismissingFingerprint, errors]);
   const hostDisplay = resolveHostDisplayAlias({
     configuredAlias:hostInfo.data?.alias,
     hostLabel:host.label,
@@ -765,7 +791,7 @@ function OrderUpBoardView(props:OrderUpScreenProps) {
           : ["Tasks", "New task"]}
         openIssue={taskOverlay.mode === "issue" ? taskOverlay.issueId : null}/>}
 
-      {!taskOverlay && opened && <Detail row={opened} c={c} back={() => setOpened(null)}
+      {!taskOverlay && opened && <Detail hostId={host.id} row={opened} c={c} back={() => setOpened(null)}
         openAgent={openAgent} openTask={openTask}/>}
 
       {!taskOverlay && !opened && activeTab === "Builder" && <BuilderLanes

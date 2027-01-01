@@ -62,7 +62,7 @@ export type CatchupBoardCallbacks = {
   readonly checkingKey?: string | null;
   readonly checkingKeys?: ReadonlySet<string> | null;
   readonly retryingRunId?: string | null;
-  readonly approvingRunId?: string | null;
+  readonly approvingRunIds?: ReadonlySet<string>;
   readonly dismissingFingerprint?: string | null;
 };
 
@@ -661,7 +661,7 @@ const CatchupCardView = memo(function CatchupCardView({
   );
   const checkDisabled = isChecking || catchupUnavailable || callbacks.viewerWritable?.(card) === false;
   const isRetrying = Boolean(card.runId && callbacks.retryingRunId === card.runId);
-  const isApproving = Boolean(card.runId && callbacks.approvingRunId === card.runId);
+  const isApproving = Boolean(card.runId && callbacks.approvingRunIds?.has(card.runId));
   const isDismissing = Boolean(
     card.watcherFingerprint && callbacks.dismissingFingerprint === card.watcherFingerprint,
   );

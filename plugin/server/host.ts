@@ -6,6 +6,7 @@ import {
 } from "../shared/host";
 import { orderUpWebUrl } from "../shared/builder-board";
 import { resolveBoardUrl } from "./builder-board";
+import { readLocalServerId } from "./paseo-threads";
 import { orderUpGet } from "./order-up-http";
 
 const SUMMARY_TIMEOUT_MS = 1_500;
@@ -99,5 +100,6 @@ export async function readHostInfo(
 }
 
 export async function hostInfoHandler(): Promise<HostInfo> {
-  return readHostInfo();
+  const [info, serverId] = await Promise.all([readHostInfo(), readLocalServerId()]);
+  return serverId ? { ...info, serverId } : info;
 }

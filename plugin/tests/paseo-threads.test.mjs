@@ -3030,6 +3030,7 @@ test("Expediter shows only the current owner's unbound questions and never inven
   assert.equal(slide.mode, "inspect");
   assert.equal(slide.conversation, null);
   assert.equal(slide.direct, null);
+  assert.equal(await call("advice", { revision: slide.revision }), null);
   assert.equal(await call("answer", { revision: slide.revision, answer: "Mobile" }), "stale");
   legacy.entry.action = "retry";
   assert.equal(await call("question"), null);

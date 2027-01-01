@@ -184,7 +184,7 @@ export function registerExpediter(server: PluginServerContext) {
       if (
         current?.slide.revision !== revision ||
         current.slide.recommendation ||
-        (current.target && current.slide.mode === "inspect")
+        current.slide.mode === "inspect"
       )
         return null;
       const cached = suggestions.get(revision);
