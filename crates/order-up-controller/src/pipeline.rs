@@ -3039,7 +3039,8 @@ impl PipelineContext {
         let limit = (policy.effective_window() as i64).clamp(16, 200);
         let events = match self
             .db
-            .list_attempt_events(&run.id, Some(run.attempt), limit)
+            .read_handle()
+            .list_worker_evidence_events(&run.id, Some(run.attempt), limit)
             .await
         {
             Ok(ev) => ev,
@@ -4881,7 +4882,8 @@ impl PipelineContext {
             {
                 let prior_events = self
                     .db
-                    .list_attempt_events(&run.id, Some(prior_cp.attempt), 60)
+                    .read_handle()
+                    .list_worker_evidence_events(&run.id, Some(prior_cp.attempt), 60)
                     .await
                     .unwrap_or_default();
                 if is_remote {
@@ -5174,7 +5176,8 @@ impl PipelineContext {
                     .unwrap_or_default();
             let prior_events = self
                 .db
-                .list_attempt_events(&run.id, None, 500)
+                .read_handle()
+                .list_worker_evidence_events(&run.id, None, 500)
                 .await
                 .unwrap_or_default();
             let (dead_ends, failure_scoped_files) =
@@ -5816,7 +5819,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         const KEY: &str = "controller:request-coder-result";
         let events = self
             .db
-            .list_attempt_events(&run.id, Some(run.attempt), 200)
+            .read_handle()
+            .list_worker_evidence_events(&run.id, Some(run.attempt), 200)
             .await?;
         if let Some(sent) = events.iter().find(|e| e.source_event_id == KEY) {
             // The daemon can still report idle briefly after accepting a queued turn.

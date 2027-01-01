@@ -307,6 +307,17 @@ Order Up runs a deterministic Workstream Expediter in `shadow` mode by default t
 Each sweep classifies open runs into an explicit `ThreadDriveState` (`driving`, `waiting_external`, `needs_owner`, `done`, or `parked`) and records cooldown-bounded shadow proposals in `settings["workstream_expediter"]`.
 Shadow mode never mutates runs, branches, or pull requests.
 
+Active mode can request bounded repairs for failing CI.
+The separate top-level controller option `expediter_stall_inspections` defaults to `false`.
+When enabled in Active mode, a sweep with no CI work can inspect one silent coding session after `stall_threshold_secs`.
+The writer rechecks the worker, attempt, session, activity, questions, holds and queue before recording a local note.
+Any change to worker events during inspection defers the note, even when a tool completes with its original timestamp.
+Inspection defers above 512 events per attempt or 4,096 rows for the run in any event or session table.
+Diagnostic notes stay visible in history without displacing evidence for loop detection, missing reports, checkpoint recovery or retry planning.
+The note and its audit record commit together. Repeated sweeps cannot duplicate an unchanged episode, even after a restart.
+Inspection sends no message, consumes no model tokens and leaves the worker deadline unchanged.
+Shadow and Off disable these inspections.
+
 Owner decisions include pending questions, confirmed publication actions and approvals available in The Pass.
 A stopped run with only a retry or inspection stays parked. A run with two ways to answer counts once.
 Multiple observations of the same GitHub PR share one external wait and reminder cooldown for the same head.

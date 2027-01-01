@@ -535,6 +535,20 @@ impl OrderUpReadDb {
         res
     }
 
+    /// Return loop and recovery evidence without displacing a row for inspection notes.
+    pub async fn list_worker_evidence_events(
+        &self,
+        run_id: &str,
+        attempt: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<crate::harness::AttemptEventRow>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::harness::list_worker_evidence_events(snap.conn(), run_id, attempt, limit).await;
+        snap.rollback().await;
+        res
+    }
+
     /// Summarizes recorded intra-attempt coder loop-guard events for Prometheus metrics.
     pub async fn summarize_loop_guard_events(
         &self,
@@ -1140,6 +1154,19 @@ impl OrderUpReadDb {
         let saved = self.store.setting_json(snap.conn(), "order_up_board").await;
         snap.rollback().await;
         Ok(StoredBoard::from_setting(saved?))
+    }
+
+    /// Bind one local diagnostic to this sweep, only when CI has no planned work.
+    pub async fn prepare_stall_inspection(
+        &self,
+        request: crate::RecordExpediterSweepRequest,
+        runs: &[order_up_core::expediter::RunDriveInput],
+        previous: &order_up_core::expediter::ExpediterState,
+    ) -> Result<crate::RecordExpediterSweepRequest> {
+        let mut snap = self.acquire_snapshot().await?;
+        let result = crate::expediter::stall::prepare(snap.conn(), request, runs, previous).await;
+        snap.rollback().await;
+        result
     }
 
     /// Collects read-only SQLite inputs for one Workstream Expediter sweep.

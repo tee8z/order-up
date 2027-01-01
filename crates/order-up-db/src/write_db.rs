@@ -3732,15 +3732,15 @@ impl OrderUpWriteDb {
         crate::pr_advance::admit_auto_revise_run(&self.controller, conn, &req, now).await
     }
 
-    /// Atomically persists a validated Shadow Workstream Expediter sweep into
+    /// Atomically persists a validated Workstream Expediter sweep into
     /// `settings["workstream_expediter"]` inside one sole-writer transaction,
     /// re-checking `execution_hold` and failing closed on corrupt ledger state.
-    #[sole_writer::write(conn, _now)]
+    #[sole_writer::write(conn, now)]
     pub async fn record_expediter_sweep(
         &self,
         req: crate::expediter::RecordExpediterSweepRequest,
     ) -> std::result::Result<crate::expediter::ExpediterSweepOutcome, OrderWriteError> {
-        crate::expediter::record_expediter_sweep(&self.controller, conn, &req).await
+        crate::expediter::record_expediter_sweep(&self.controller, conn, &req, now).await
     }
 
     /// Recheck the exact sweep, hold and binding, reserving a first launch before dispatch.
@@ -3771,6 +3771,28 @@ impl OrderUpWriteDb {
     ) -> std::result::Result<Option<order_up_core::expediter::ExpediterState>, OrderWriteError>
     {
         crate::expediter::record_expediter_actions(&self.controller, conn, &req).await
+    }
+
+    #[cfg(test)]
+    /// Atomically revalidates live SQLite run, session, hold, ledger, question,
+    /// queue/revision, and worker-progress evidence and records at most one
+    /// factual, bounded `controller/note` row into `attempt_events` for the
+    /// stall episode without mutating `runs`, `coding_sessions.deadline`,
+    /// `outbox`, `settings["workstream_expediter"]`, or cooldowns.
+    #[sole_writer::write(conn, _now)]
+    pub(crate) async fn record_expediter_stall_inspection(
+        &self,
+        req: crate::expediter::stall::RecordExpediterStallInspectionRequest,
+    ) -> std::result::Result<
+        crate::expediter::stall::ExpediterStallInspectionOutcome,
+        OrderWriteError,
+    > {
+        crate::expediter::stall::record_expediter_stall_inspection(
+            conn,
+            &req,
+            &crate::expediter::stall::EventExpectation::WriterFixture,
+        )
+        .await
     }
 
     #[sole_writer::write(conn, now)]

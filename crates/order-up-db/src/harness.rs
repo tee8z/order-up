@@ -392,39 +392,57 @@ pub async fn list_attempt_events(
     attempt: Option<i64>,
     limit: i64,
 ) -> Result<Vec<AttemptEventRow>> {
+    event_window(conn, run_id, attempt, limit, EventView::History).await
+}
+
+/// Exclude inspection notes before applying the limit. Otherwise a diagnostic
+/// can displace the only checkpoint, report, or loop evidence in the window.
+pub(crate) async fn list_worker_evidence_events(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: Option<i64>,
+    limit: i64,
+) -> Result<Vec<AttemptEventRow>> {
+    event_window(conn, run_id, attempt, limit, EventView::WorkerEvidence).await
+}
+
+enum EventView {
+    History,
+    WorkerEvidence,
+}
+
+async fn event_window(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: Option<i64>,
+    limit: i64,
+    view: EventView,
+) -> Result<Vec<AttemptEventRow>> {
     if !has_table(conn, "attempt_events").await? {
         return Ok(Vec::new());
     }
-    let limit = limit.clamp(1, 2000);
-    let rows = if let Some(att) = attempt {
-        sqlx::query(
-            "SELECT run_id, attempt, seq, ts, source, kind, tool_name, target, status, summary, digest, source_event_id
-             FROM attempt_events
-             WHERE run_id = ? AND attempt = ?
-             ORDER BY seq DESC
-             LIMIT ?",
-        )
-        .bind(run_id)
-        .bind(att)
-        .bind(limit)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(db_err)?
-    } else {
-        sqlx::query(
-            "SELECT run_id, attempt, seq, ts, source, kind, tool_name, target, status, summary, digest, source_event_id
-             FROM attempt_events
-             WHERE run_id = ?
-             ORDER BY attempt DESC, seq DESC
-             LIMIT ?",
-        )
-        .bind(run_id)
-        .bind(limit)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(db_err)?
-    };
+    let mut query = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+        "SELECT run_id, attempt, seq, ts, source, kind, tool_name, target, status, summary, digest, source_event_id
+         FROM attempt_events WHERE run_id = ",
+    );
+    query.push_bind(run_id);
+    if let Some(attempt) = attempt {
+        query.push(" AND attempt = ").push_bind(attempt);
+    }
+    if matches!(view, EventView::WorkerEvidence) {
+        query
+            .push(" AND NOT (source = 'controller' AND tool_name IS ")
+            .push_bind(order_up_core::expediter::EXPEDITER_STALL_INSPECT_TOOL_NAME)
+            .push(")");
+    }
+    query
+        .push(" ORDER BY attempt DESC, seq DESC LIMIT ")
+        .push_bind(limit.clamp(1, 2000));
+    let rows = query.build().fetch_all(&mut *conn).await.map_err(db_err)?;
+    Ok(chronological_events(rows))
+}
 
+fn chronological_events(rows: Vec<sqlx::sqlite::SqliteRow>) -> Vec<AttemptEventRow> {
     let mut out: Vec<AttemptEventRow> = rows
         .into_iter()
         .map(|r| AttemptEventRow {
@@ -443,7 +461,7 @@ pub async fn list_attempt_events(
         })
         .collect();
     out.reverse();
-    Ok(out)
+    out
 }
 
 /// Returns the latest controller recovery checkpoint event (`kind = 'checkpoint'`,
