@@ -3504,6 +3504,9 @@ impl ControllerStore {
             ));
         }
 
+        // Match the reactivation guard in record_run_event for both PR actions.
+        crate::dream_batches::check_retry(conn, expected).await?;
+
         // A retained draft is inactive until the resume commits. A sibling
         // can own it solely via its queued task, before writing its own PR URL.
         ensure_revision_unowned(

@@ -183,10 +183,11 @@ impl BuzzJobEventsConfig {
                     "job_events ingest_url is required when sandbox_manager_url is set",
                 ));
             }
-            if !self.relay_url.trim().is_empty() && !is_valid_ws_relay_url(&self.relay_url) {
+            let signed = self.signs_direct_jobs();
+            if (signed || !self.relay_url.is_empty()) && !is_valid_ws_relay_url(&self.relay_url) {
                 return Err(AdapterError::refused(
                     None,
-                    format!("Invalid job_events relay_url: {}", self.relay_url),
+                    "job_events relay_url must be a clean ws or wss endpoint",
                 ));
             }
             if !self.manager_pubkey.trim().is_empty() && !is_hex64(&self.manager_pubkey) {
@@ -195,13 +196,14 @@ impl BuzzJobEventsConfig {
                     "job_events manager_pubkey must be 64 lowercase hex characters",
                 ));
             }
-            if !self.chat_owner_pubkey.trim().is_empty() && !is_hex64(&self.chat_owner_pubkey) {
+            if (signed || !self.chat_owner_pubkey.is_empty()) && !is_hex64(&self.chat_owner_pubkey)
+            {
                 return Err(AdapterError::refused(
                     None,
                     "job_events chat_owner_pubkey must be 64 lowercase hex characters",
                 ));
             }
-            if !self.namespace.trim().is_empty() && !is_valid_k8s_namespace(&self.namespace) {
+            if (signed || !self.namespace.is_empty()) && !is_valid_k8s_namespace(&self.namespace) {
                 return Err(AdapterError::refused(
                     None,
                     format!(
@@ -3212,6 +3214,12 @@ impl Paseo for BuzzRelayClient {
     }
 
     async fn launch_structured_review(&self, req: &LaunchReviewRequest) -> AdapterResult<Value> {
+        if self.config.job_events.is_some() {
+            return Err(AdapterError::refused(
+                None,
+                "Buzz relay cannot launch a read-only review with job events",
+            ));
+        }
         let agent = self.agent_for_provider(&req.provider)?;
         let header = format!(
             "order up independent review `{title}` (run `{run}`, session `{session}`, commit `{head}`, model `{model}`).\n",
@@ -4877,8 +4885,34 @@ mod tests {
         let mut opted_in = direct.clone();
         opted_in.key_file = PathBuf::from("/etc/order-up-job-events/controller.key");
         opted_in.state_dir = PathBuf::from("/var/lib/order-up-job-events");
-        assert!(opted_in.validate().is_ok());
         assert!(opted_in.signs_direct_jobs());
+        assert!(opted_in.validate().is_err());
+        opted_in.relay_url.clone_from(&base.relay_url);
+        opted_in
+            .chat_owner_pubkey
+            .clone_from(&base.chat_owner_pubkey);
+        opted_in.namespace.clone_from(&base.namespace);
+        assert!(opted_in.validate().is_ok());
+        for relay in [
+            "",
+            " ",
+            "wss://relay.example.com/?q=1",
+            "wss://user@relay.example.com",
+        ] {
+            let mut bad = opted_in.clone();
+            bad.relay_url = relay.into();
+            assert!(bad.validate().is_err());
+        }
+        for owner in ["", " ", "invalid", &"A".repeat(64)] {
+            let mut bad = opted_in.clone();
+            bad.chat_owner_pubkey = owner.into();
+            assert!(bad.validate().is_err());
+        }
+        for namespace in ["", " ", "Uppercase", "-bad", "bad-", &"a".repeat(64)] {
+            let mut bad = opted_in.clone();
+            bad.namespace = namespace.into();
+            assert!(bad.validate().is_err());
+        }
         let mut half = direct.clone();
         half.key_file = PathBuf::from("/etc/order-up-job-events/controller.key");
         assert!(half.validate().is_err());
@@ -4978,6 +5012,31 @@ mod tests {
         let run_id = Uuid::new_v4();
         let session = Uuid::new_v4();
         let kitchen_id = Uuid::new_v4().to_string();
+
+        let err = client
+            .launch_structured_review(&LaunchReviewRequest {
+                run_id,
+                session: Uuid::new_v4(),
+                role: "review".into(),
+                head: "c".repeat(40),
+                provider: "claude-sandbox".into(),
+                model: "claude-sonnet-4-6".into(),
+                mode: "read-only".into(),
+                cwd: tmp.path().into(),
+                prompt: "Review".into(),
+                title: "Read-only review".into(),
+                schema_path: tmp.path().join("unused.json"),
+                wait_timeout: "10s".into(),
+                extra_env: Vec::new(),
+                workspace_id: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Buzz relay cannot launch"),
+            "{err}"
+        );
+        assert!(runner.calls.lock().unwrap().is_empty());
 
         client
             .launch_coder(&LaunchCoderRequest {

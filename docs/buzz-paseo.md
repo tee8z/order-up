@@ -239,10 +239,14 @@ To eliminate the in-cluster `buzz-job-receiver` sidecar and `buzz-job-receiver b
 | `ingest_url` | Yes (for direct mode) | Direct `POST /api/v1/job-events` endpoint URL sent to the sandbox. |
 | `developer` | No | Developer identifier sent to `POST /v1/jobs/start`. Defaults to `owner`. |
 | `isolated` | No | Defaults to `true`. Instructs isolated sandboxes to use `buzz-job-git`. |
-| `key_file`, `state_dir` | No | Omit both (the default) to start direct jobs without Nostr `ScopeGrant` signing. Set both only to opt into signed launch scopes through `buzz-job-receiver issue`. |
+| `key_file`, `state_dir` | Signed launches | Set both for scope signing through `buzz-job-receiver issue`. |
+| `relay_url` | Signed launches | Use a `ws` or `wss` endpoint without credentials, query or fragment. |
+| `chat_owner_pubkey` | Signed launches | Supply the chat owner's 64-character lowercase hex public key, distinct from the producer and signer. |
+| `namespace` | Signed launches | Use the developer's Kubernetes namespace, a DNS label of up to 63 characters. |
 
-Direct mode does not need `receiver_cli_path`, `relay_url`, `manager_pubkey`, `chat_owner_pubkey`, or `namespace`.
-The manager bearer token and the scoped `ingest_token` authenticate every launch.
+Hosted read-only Git reviews require a signed direct launch. The Buzz relay cannot send review prompts when job events are enabled.
+For ordinary HTTP telemetry, omit both signing paths. The manager bearer token and scoped ingest token authenticate that flow.
+Direct launches do not require `manager_pubkey`. Signed launches use the default receiver executable unless `receiver_cli_path` overrides it.
 
 When `sandbox_manager_url` is set, Order Up executes this direct flow:
 

@@ -27000,7 +27000,34 @@ async fn exercise_resume_on_target(
             .await
             .unwrap();
         assert_eq!(b["queued"], true, "{b}");
-        for rpc in [retry, request] {
+        let status = h
+            .controller
+            .handle_rpc(json!({"action":"pr_status", "run_id":id}))
+            .await
+            .unwrap();
+        for action in ["resume_pr", "verify_pr"] {
+            assert!(
+                !status["permitted_actions"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(action)),
+                "{status}"
+            );
+            let denied = &status["denied_actions"][action];
+            assert_eq!(denied["code"], "resume_ineligible", "{status}");
+            assert!(
+                denied["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Consolidation already active"),
+                "{status}"
+            );
+        }
+        for rpc in [
+            retry,
+            request,
+            json!({"action":"verify_pr","run_id":id,"head":head}),
+        ] {
             let err = h.controller.handle_rpc(rpc).await.unwrap_err();
             assert!(
                 format!("{err:#}").contains("Consolidation already active"),

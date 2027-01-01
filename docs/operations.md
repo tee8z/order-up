@@ -26,7 +26,9 @@ An infrastructure escalation qualifies only with a recognized checkout failure a
 An isolated socket path or an ambiguous message still requires review.
 
 For hosted read-only Git review through the direct sandbox manager, configure both `job_events.key_file` and `job_events.state_dir` for scope signing.
-The controller refuses an unsigned review before reserving a sandbox. Ordinary HTTP event delivery can still use ingest credentials alone.
+Set `job_events.relay_url` to a WebSocket endpoint without credentials, query or fragment.
+Set `job_events.chat_owner_pubkey` to the chat owner's 64-character lowercase hex public key and `job_events.namespace` to the developer's Kubernetes namespace.
+The controller refuses incomplete signing settings and relay-only job-event reviews before reserving a sandbox. Ordinary HTTP event delivery can still use ingest credentials alone.
 On a person-only approval target, the draft still requires explicit promotion through `publish_pr` after fresh checks and review.
 A merge requires separate authorization.
 
