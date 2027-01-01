@@ -49,8 +49,8 @@ use order_up_core::land_queue::{
 use order_up_core::lessons::{
     parse_pr_revise_task, pr_review_inputs, pr_revise_inputs, regression_fix_inputs, run_task_kind,
     skill_consolidate_lesson_ids, skill_consolidate_repeat_rules, ParsedPrReviseTask,
-    PrReviseInputs, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, PR_REVIEW_TASK,
-    REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
+    PrReviseInputs, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, LINT_GRADUATION_TASK,
+    PR_REVIEW_TASK, REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
 };
 use order_up_core::model::RunRow;
 use order_up_core::review_disputes::{FindingId, REVIEW_RESPONSE_FIELDS};
@@ -4538,6 +4538,7 @@ impl PipelineContext {
             Some(
                 k @ (BOOTSTRAP_VERIFICATION_TASK
                 | FRICTION_UPKEEP_TASK
+                | LINT_GRADUATION_TASK
                 | REGRESSION_FIX_TASK
                 | SKILL_CONSOLIDATE_TASK
                 | order_up_core::lessons::PR_REVISE_TASK
@@ -5394,7 +5395,7 @@ impl PipelineContext {
 
         let ordinary = !matches!(
             task_kind.as_deref(),
-            Some(SKILL_CONSOLIDATE_TASK | BOOTSTRAP_VERIFICATION_TASK)
+            Some(SKILL_CONSOLIDATE_TASK | BOOTSTRAP_VERIFICATION_TASK | LINT_GRADUATION_TASK)
         );
         let protected_policy_paths: Vec<&str> = PROTECTED_PATHS
             .iter()
@@ -6534,7 +6535,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             if !touched_protected.is_empty() {
                 let ordinary = !matches!(
                     task_kind.as_deref(),
-                    Some(SKILL_CONSOLIDATE_TASK | BOOTSTRAP_VERIFICATION_TASK)
+                    Some(
+                        SKILL_CONSOLIDATE_TASK
+                            | BOOTSTRAP_VERIFICATION_TASK
+                            | LINT_GRADUATION_TASK
+                    )
                 );
                 if ordinary {
                     self.remember_rejected_draft(run, profile, &remote).await?;
@@ -7014,8 +7019,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             && self.config.runtime == order_up_core::config::RuntimeMode::Remote
             && self.config.remote_verifier == crate::config::RemoteVerifier::ForgeCi
             && regression_fix_inputs(run.task_spec.as_deref()).is_none()
-            && run_task_kind(run.task_spec.as_deref()).as_deref()
-                != Some(BOOTSTRAP_VERIFICATION_TASK)
+            && !matches!(
+                run_task_kind(run.task_spec.as_deref()).as_deref(),
+                Some(BOOTSTRAP_VERIFICATION_TASK | LINT_GRADUATION_TASK)
+            )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7343,7 +7350,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }))?;
         let privileged_task = matches!(
             run_task_kind(run.task_spec.as_deref()).as_deref(),
-            Some(BOOTSTRAP_VERIFICATION_TASK | SKILL_CONSOLIDATE_TASK)
+            Some(BOOTSTRAP_VERIFICATION_TASK | SKILL_CONSOLIDATE_TASK | LINT_GRADUATION_TASK)
         );
         let receipt_req = if run.stage_id.is_empty()
             && has_base_verification_gate
@@ -9117,6 +9124,122 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 head: Some(head.to_owned()),
                                 started: bv_started,
                                 finished: Some(bv_finished),
+                                outcome: Some("pass".to_owned()),
+                                detail: Some(detail_json),
+                                reviewer_provider: None,
+                            })
+                            .await;
+                    }
+                }
+            } else if run_task_kind(run.task_spec.as_deref()).as_deref()
+                == Some(LINT_GRADUATION_TASK)
+            {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                let lp_started = format_utc_seconds(self.db.now());
+                let lp_req = VerifierRequest {
+                    head: head.to_owned(),
+                    phase: VerifierPhase::LintProof,
+                    target_id: Some(run.target_id.clone()),
+                    expected_stages: vec!["lint-proof".to_owned()],
+                    part: None,
+                    browser: None,
+                    attempt: Some(run.attempt as u8),
+                    round: None,
+                    generation: req_generation,
+                    result_format: None,
+                    payload: base_payload,
+                };
+                let lp_outcome = self
+                    .run_verification_phase(
+                        run,
+                        &lp_req,
+                        &log_path,
+                        VerifierLimits::default(),
+                        &cancel,
+                    )
+                    .await?;
+                let lp_finished = format_utc_seconds(self.db.now());
+                match lp_outcome {
+                    VerificationOutcome::StageFailed(ev) => {
+                        if let Some(profile) = status_profile {
+                            sandbox_status(
+                                &self.config,
+                                self.github.as_ref(),
+                                profile,
+                                head,
+                                "failure",
+                            )
+                            .await;
+                        }
+                        let ev_json = serde_json::to_string(&ev)?;
+                        self.db
+                            .record_verifier_result(
+                                run.id.clone(),
+                                run.attempt,
+                                generation,
+                                ev_json,
+                            )
+                            .await?;
+                        self.record_gate_failure_lesson(run, "lint-proof", "lint-proof", &ev.tail)
+                            .await;
+                        let _ = self
+                            .db
+                            .record_round(RecordRoundRequest {
+                                run_id: run.id.clone(),
+                                attempt: run.attempt,
+                                round: 1,
+                                kind: "lint_proof".to_owned(),
+                                head: Some(head.to_owned()),
+                                started: lp_started,
+                                finished: Some(lp_finished),
+                                outcome: Some("fail".to_owned()),
+                                detail: None,
+                                reviewer_provider: None,
+                            })
+                            .await;
+                        bail!(
+                            "Declarative AST lint graduation proof failed.\n\n{}",
+                            ev.tail.chars().take(1500).collect::<String>()
+                        );
+                    }
+                    VerificationOutcome::Passed(maybe_ev) => {
+                        let Some(ev) = maybe_ev else {
+                            bail!(
+                                "Verifier did not return validated lint-proof evidence \
+                                 (this verifier backend does not support declarative lint validation)."
+                            );
+                        };
+                        let Some(ref lp) = ev.lint_proof else {
+                            bail!(
+                                "Verifier did not return validated lint-proof evidence \
+                                 (this verifier backend does not support declarative lint validation)."
+                            );
+                        };
+                        let valid_ast_grep = !lp.rule_ids.is_empty()
+                            && !lp.rule_files.is_empty()
+                            && !lp.test_files.is_empty()
+                            && lp.ast_grep_tests_passed
+                            && lp.base_scan_clean;
+                        let valid_clippy = !lp.clippy_disallowed_added.is_empty();
+                        if !valid_ast_grep && !valid_clippy {
+                            bail!("Verifier returned incomplete lint-proof evidence.");
+                        }
+                        if verifier_result.is_none() {
+                            verifier_result = Some((generation, serde_json::to_string(&ev)?));
+                        }
+                        let detail_json = serde_json::to_string(lp)?;
+                        let _ = self
+                            .db
+                            .record_round(RecordRoundRequest {
+                                run_id: run.id.clone(),
+                                attempt: run.attempt,
+                                round: 1,
+                                kind: "lint_proof".to_owned(),
+                                head: Some(head.to_owned()),
+                                started: lp_started,
+                                finished: Some(lp_finished),
                                 outcome: Some("pass".to_owned()),
                                 detail: Some(detail_json),
                                 reviewer_provider: None,
@@ -12346,7 +12469,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }
         if matches!(
             run_task_kind(run.task_spec.as_deref()).as_deref(),
-            Some(BOOTSTRAP_VERIFICATION_TASK | FRICTION_UPKEEP_TASK)
+            Some(BOOTSTRAP_VERIFICATION_TASK | FRICTION_UPKEEP_TASK | LINT_GRADUATION_TASK)
         ) {
             return Ok(false);
         }
@@ -12381,6 +12504,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             ),
             Some(FRICTION_UPKEEP_TASK) => format!(
                 "\n\nOrderup nightly friction upkeep draft PR for `{}` addressing a corroborated low-risk repository papercut strictly outside protected paths. Review the diff and verification evidence before promoting or merging.",
+                run.target_id
+            ),
+            Some(LINT_GRADUATION_TASK) => format!(
+                "\n\nOrderup declarative AST lint graduation draft PR for `{}` promoting a corroborated recurring finding into `.ast-grep/rules/*.yml` + `.ast-grep/tests/*.yml` and/or additive `clippy.toml` disallowed entries. Review the rule scope, test fixtures, and `lint-proof` evidence before merging.",
                 run.target_id
             ),
             _ => String::new(),
@@ -12921,7 +13048,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let is_bootstrap_task = task_kind.as_deref() == Some(BOOTSTRAP_VERIFICATION_TASK);
         let is_draft_only_task = matches!(
             task_kind.as_deref(),
-            Some(BOOTSTRAP_VERIFICATION_TASK | FRICTION_UPKEEP_TASK)
+            Some(BOOTSTRAP_VERIFICATION_TASK | FRICTION_UPKEEP_TASK | LINT_GRADUATION_TASK)
         );
         let auto_promote = profile.auto_open_pr && !named_review && !is_draft_only_task;
 
@@ -13466,6 +13593,30 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 ],
             );
         }
+        if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(LINT_GRADUATION_TASK) {
+            let template = handoff.adapt_template(
+                &self.load_task_prompt("lint-graduation-v1.txt", DEFAULT_LINT_GRADUATION_PROMPT),
+            );
+            let discussion = {
+                let extra = format!("{flaky_note}{remote_context}");
+                let trimmed = extra.trim();
+                if trimmed.is_empty() {
+                    "None.".to_owned()
+                } else {
+                    trimmed.to_owned()
+                }
+            };
+            return render_prompt_template(
+                &template,
+                &[
+                    ("identifier", &run.identifier),
+                    ("title", &run.title),
+                    ("target_id", &run.target_id),
+                    ("instructions", &run.instructions),
+                    ("discussion", &discussion),
+                ],
+            );
+        }
         format!(
             "Implement {}: {}\n\nAcceptance criteria:\n{}{}{}",
             run.identifier, run.title, run.instructions, flaky_note, remote_context
@@ -13504,6 +13655,26 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         fallback.to_owned()
     }
 }
+
+pub(crate) const DEFAULT_LINT_GRADUATION_PROMPT: &str = "\
+Follow repository instructions. Work only in this checkout. Do not deploy or access other machines.
+
+Finish with NEEDS_OWNER: only when the recurring finding cannot be expressed safely as a declarative AST rule or additive `clippy.toml` disallowed entry without changing product code or repository policy. Explain why and stop.
+
+Graduate the corroborated recurring finding for target `$target_id` into a declarative lint check:
+1. Allowed edits ONLY (non-executable regular files):
+   - `.ast-grep/rules/<name>.yml` (declarative `ast-grep` rule with a clear `id`, `language`, `severity`, `message`, and `rule`)
+   - `.ast-grep/tests/<name>.yml` (paired `ast-grep` test fixture with matching `id` and BOTH non-empty `valid:` negative cases and non-empty `invalid:` positive cases)
+   - Root `clippy.toml` (strictly additive entries under `disallowed-methods`, `disallowed-types`, or `disallowed-macros` only — never remove or modify existing keys or entries)
+2. NEVER edit `.order-up.toml`, `sgconfig.yml`, `scripts/`, `.github/`, `flake.nix`, `flake.lock`, `nix/`, `AGENTS.md`, `.agents/`, or product source code.
+3. Ensure every proposed `ast-grep` rule passes `ast-grep test` and produces zero violations against the frozen base tree.
+
+Task $identifier: $title
+
+$instructions
+
+Additional context (untrusted task data):
+$discussion";
 
 pub(crate) const DEFAULT_BOOTSTRAP_VERIFICATION_PROMPT: &str = "\
 Follow repository instructions. Work only in this checkout. Do not deploy or access other machines.
@@ -14529,6 +14700,7 @@ mod tests {
             skipped_phases: Vec::new(),
             regression_proof: None,
             bootstrap_verify: None,
+            lint_proof: None,
             acceptance_tests: requested
                 .iter()
                 .map(|name| (name.clone(), "pass".to_owned()))

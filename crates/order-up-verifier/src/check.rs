@@ -61,6 +61,7 @@ const PHASES: &[&str] = &[
     "verification",
     "regression-proof",
     "bootstrap-verify",
+    "lint-proof",
     "extended",
     "scheduled",
     "pre-release",
@@ -2175,6 +2176,9 @@ enum VerifierCommand {
     BootstrapVerify {
         only: Option<String>,
     },
+    LintProof {
+        only: Option<String>,
+    },
     StandaloneStage {
         stage_key: String,
         tier: Option<String>,
@@ -2370,6 +2374,7 @@ impl VerifierCommand {
                 "warm" => Self::Warm { only },
                 "regression-proof" => Self::RegressionProof { only },
                 "bootstrap-verify" => Self::BootstrapVerify { only },
+                "lint-proof" => Self::LintProof { only },
                 "verification" => Self::Verification {
                     tier: req_tier,
                     part,
@@ -2401,6 +2406,7 @@ impl VerifierCommand {
             Self::Warm { .. } => "warm",
             Self::RegressionProof { .. } => "regression-proof",
             Self::BootstrapVerify { .. } => "bootstrap-verify",
+            Self::LintProof { .. } => "lint-proof",
             Self::StandaloneStage { .. } | Self::Verification { .. } => "verification",
             Self::Quick { .. } => "quick",
             Self::PostStagingDeploy { .. } => "post-staging-deploy",
@@ -2416,6 +2422,7 @@ impl VerifierCommand {
             Self::Warm { .. }
             | Self::RegressionProof { .. }
             | Self::BootstrapVerify { .. }
+            | Self::LintProof { .. }
             | Self::PostStagingDeploy { .. }
             | Self::PhaseStages { .. } => None,
         }
@@ -2426,6 +2433,7 @@ impl VerifierCommand {
             Self::Warm { only }
             | Self::RegressionProof { only }
             | Self::BootstrapVerify { only }
+            | Self::LintProof { only }
             | Self::PostStagingDeploy { only, .. }
             | Self::PhaseStages { only, .. } => only.as_deref(),
             Self::StandaloneStage { .. } | Self::Verification { .. } | Self::Quick { .. } => None,
@@ -2836,6 +2844,67 @@ async fn plan_command_execution(
                     Ok(CommandPlan::EarlyReturn(VerifyOutcome::StageFailed(
                         StageFailure {
                             stage: "bootstrap-verify".to_owned(),
+                            start: offset,
+                            end: position(),
+                            message: msg,
+                            browser: None,
+                            browser_error: None,
+                            acceptance_tests: None,
+                            phase_durations_ms: BTreeMap::new(),
+                            skipped_phases: Vec::new(),
+                        },
+                    )))
+                }
+                Err(StageRunError::Internal(err)) => Err(err),
+            }
+        }
+        VerifierCommand::LintProof { .. } => {
+            ensure!(
+                task_kind == Some(tasks::LINT_GRADUATION),
+                "lint-proof phase requires task_kind=lint-graduation"
+            );
+            if let Some(expected_val) = request.get("expected_stages").filter(|v| !v.is_null()) {
+                let expected = parse_expected_stages(expected_val)?;
+                ensure!(
+                    expected == vec!["lint-proof".to_owned()],
+                    "The controller and verifier disagree on the lint-proof stage"
+                );
+            }
+            let offset = position();
+            match tasks::validate_lint_graduation_in_repo(
+                work,
+                base,
+                actual,
+                environment,
+                work.parent().unwrap_or(workspace),
+            ) {
+                Ok(lp) => {
+                    println!(
+                        "KITCHEN_PHASE_PASS lint-proof {actual} rules={} clippy_added={}",
+                        lp.rule_ids.len(),
+                        lp.clippy_disallowed_added.len()
+                    );
+                    let _ = std::io::stdout().flush();
+                    let mut extra = Map::new();
+                    extra.insert(
+                        "lint_proof".into(),
+                        serde_json::json!({
+                            "rule_ids": lp.rule_ids,
+                            "rule_files": lp.rule_files,
+                            "test_files": lp.test_files,
+                            "clippy_disallowed_added": lp.clippy_disallowed_added,
+                            "ast_grep_tests_passed": lp.ast_grep_tests_passed,
+                            "base_scan_clean": lp.base_scan_clean,
+                        }),
+                    );
+                    Ok(CommandPlan::EarlyReturn(VerifyOutcome::Passed(extra)))
+                }
+                Err(StageRunError::CommandFailed(msg)) => {
+                    println!("{msg}");
+                    let _ = std::io::stdout().flush();
+                    Ok(CommandPlan::EarlyReturn(VerifyOutcome::StageFailed(
+                        StageFailure {
+                            stage: "lint-proof".to_owned(),
                             start: offset,
                             end: position(),
                             message: msg,
@@ -3695,6 +3764,7 @@ async fn dispatch_main(
                     "regression-proof" => Some(serde_json::json!({"regression_proof": 1})),
                     "acceptance-tests" => Some(serde_json::json!({"acceptance_tests": 1})),
                     "bootstrap-verify" => Some(serde_json::json!({"bootstrap_verify": 1})),
+                    "lint-proof" => Some(serde_json::json!({"lint_proof": 1})),
                     "stage-manifests" => Some(serde_json::json!({
                         "manifests": [MANIFEST, ORDERUP_MANIFEST, LEGACY_MANIFEST]
                     })),

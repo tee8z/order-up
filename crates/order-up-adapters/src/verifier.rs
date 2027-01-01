@@ -570,6 +570,7 @@ pub enum VerifierPhase {
     Verification,
     RegressionProof,
     BootstrapVerify,
+    LintProof,
     Scheduled,
     PreRelease,
     PostStagingDeploy,
@@ -588,6 +589,7 @@ impl VerifierPhase {
             Self::Verification => "verification",
             Self::RegressionProof => "regression-proof",
             Self::BootstrapVerify => "bootstrap-verify",
+            Self::LintProof => "lint-proof",
             Self::Scheduled => "scheduled",
             Self::PreRelease => "pre-release",
             Self::PostStagingDeploy => "post-staging-deploy",
@@ -606,6 +608,7 @@ impl VerifierPhase {
             "verification" => Some(Self::Verification),
             "regression-proof" => Some(Self::RegressionProof),
             "bootstrap-verify" => Some(Self::BootstrapVerify),
+            "lint-proof" => Some(Self::LintProof),
             "scheduled" => Some(Self::Scheduled),
             "pre-release" => Some(Self::PreRelease),
             "post-staging-deploy" => Some(Self::PostStagingDeploy),
@@ -817,6 +820,23 @@ pub struct BootstrapVerifyEvidence {
     pub pillars: Vec<String>,
 }
 
+/// Validated declarative AST lint graduation evidence returned by `phase = "lint-proof"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LintProofEvidence {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clippy_disallowed_added: Vec<String>,
+    #[serde(default)]
+    pub ast_grep_tests_passed: bool,
+    #[serde(default)]
+    pub base_scan_clean: bool,
+}
+
 /// Validated evidence returned by a structured verifier execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerificationEvidence {
@@ -841,6 +861,8 @@ pub struct VerificationEvidence {
     pub regression_proof: Option<RegressionProofEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap_verify: Option<BootstrapVerifyEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lint_proof: Option<LintProofEvidence>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub acceptance_tests: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1258,6 +1280,62 @@ impl RawBootstrapVerify {
     }
 }
 
+/// Unvalidated declarative AST lint graduation proof nested inside [`RawControlRecord::lint_proof`].
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawLintProof {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_files: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_files: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clippy_disallowed_added: Option<Vec<String>>,
+    #[serde(default)]
+    pub ast_grep_tests_passed: bool,
+    #[serde(default)]
+    pub base_scan_clean: bool,
+}
+
+impl RawLintProof {
+    fn validate(
+        self,
+        request: &VerifierRequest,
+        exit_code: i32,
+    ) -> AdapterResult<LintProofEvidence> {
+        let err = "Invalid lint_proof in verifier result";
+        if exit_code != 0 || request.phase != VerifierPhase::LintProof {
+            return Err(AdapterError::malformed(err));
+        }
+        let rule_ids = validate_bounded_strings(self.rule_ids, 64, 256, err)?;
+        let rule_files = validate_bounded_strings(self.rule_files, 64, 512, err)?;
+        let test_files = validate_bounded_strings(self.test_files, 64, 512, err)?;
+        let clippy_disallowed_added =
+            validate_bounded_strings(self.clippy_disallowed_added, 64, 512, err)?;
+        if rule_ids.is_empty() && clippy_disallowed_added.is_empty() {
+            return Err(AdapterError::malformed(err));
+        }
+        let has_ast_grep = !rule_ids.is_empty() || !rule_files.is_empty() || !test_files.is_empty();
+        if has_ast_grep
+            && (rule_ids.is_empty()
+                || rule_files.is_empty()
+                || test_files.is_empty()
+                || !self.ast_grep_tests_passed
+                || !self.base_scan_clean)
+        {
+            return Err(AdapterError::malformed(err));
+        }
+        Ok(LintProofEvidence {
+            rule_ids,
+            rule_files,
+            test_files,
+            clippy_disallowed_added,
+            ast_grep_tests_passed: self.ast_grep_tests_passed,
+            base_scan_clean: self.base_scan_clean,
+        })
+    }
+}
+
 struct BrowserInfraFailure {
     kind: BrowserErrorKind,
 }
@@ -1422,6 +1500,12 @@ struct WireControlRecord {
         deserialize_with = "deserialize_non_null_if_present"
     )]
     bootstrap_verify: Option<RawBootstrapVerify>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_if_present"
+    )]
+    lint_proof: Option<RawLintProof>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acceptance_tests: Option<BTreeMap<String, AcceptanceTestOutcome>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1690,6 +1774,16 @@ impl WireControlRecord {
             None => None,
         };
 
+        let lint_proof = match self.lint_proof {
+            Some(lp) => Some(lp.validate(request, exit_code)?),
+            None if request.phase == VerifierPhase::LintProof && exit_code == 0 => {
+                return Err(AdapterError::malformed(
+                    "Missing lint_proof in verifier result",
+                ));
+            }
+            None => None,
+        };
+
         let acceptance_tests: BTreeMap<String, String> = match self.acceptance_tests {
             None => {
                 if exit_code == 0 && !requested_acceptance_tests.is_empty() {
@@ -1806,6 +1900,7 @@ impl WireControlRecord {
             skipped_phases,
             regression_proof,
             bootstrap_verify,
+            lint_proof,
             acceptance_tests,
             artifact_sha256,
             timings_ms,
@@ -3724,6 +3819,7 @@ impl RemoteCiVerifier {
             skipped_phases: Vec::new(),
             regression_proof: None,
             bootstrap_verify: None,
+            lint_proof: None,
             acceptance_tests: BTreeMap::new(),
             artifact_sha256: None,
             timings_ms: BTreeMap::new(),
@@ -3752,6 +3848,7 @@ impl RemoteCiVerifier {
             skipped_phases: Vec::new(),
             regression_proof: None,
             bootstrap_verify: None,
+            lint_proof: None,
             acceptance_tests: BTreeMap::new(),
             artifact_sha256: None,
             timings_ms: BTreeMap::new(),
@@ -6916,6 +7013,7 @@ esac
             (VerifierPhase::Verification, "verification", true),
             (VerifierPhase::RegressionProof, "regression-proof", true),
             (VerifierPhase::BootstrapVerify, "bootstrap-verify", false),
+            (VerifierPhase::LintProof, "lint-proof", false),
             (VerifierPhase::Scheduled, "scheduled", true),
             (VerifierPhase::PreRelease, "pre-release", true),
             (
@@ -7160,6 +7258,7 @@ esac
             skipped_phases: Some(vec!["gate/ui".into()]),
             regression_proof: None,
             bootstrap_verify: None,
+            lint_proof: None,
             acceptance_tests: None,
             artifact_sha256: Some(sha.clone()),
             timings_ms: Some(BTreeMap::from([("git_checkout_ms".into(), 19)])),
@@ -9403,5 +9502,115 @@ exit 0
         crate::command::kill_process_group(Some(sentinel_pid));
         // SAFETY: `sentinel_pid` is a direct child spawned above and not yet reaped.
         let _ = unsafe { libc::waitpid(sentinel_pid as i32, std::ptr::null_mut(), 0) };
+    }
+
+    #[test]
+    fn raw_lint_proof_validation_enforces_phase_and_evidence_completeness() {
+        let head = "a".repeat(40);
+        let req = VerifierRequest {
+            head: head.clone(),
+            phase: VerifierPhase::LintProof,
+            target_id: Some("example".into()),
+            expected_stages: vec!["lint-proof".into()],
+            part: None,
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            result_format: None,
+            payload: serde_json::Map::new(),
+        };
+
+        // 1. Valid ast-grep proof passes.
+        let valid_ast = json!({
+            "head": head,
+            "phase": "lint-proof",
+            "passed": true,
+            "lint_proof": {
+                "rule_ids": ["no-unwrap"],
+                "rule_files": [".ast-grep/rules/no-unwrap.yml"],
+                "test_files": [".ast-grep/tests/no-unwrap.yml"],
+                "ast_grep_tests_passed": true,
+                "base_scan_clean": true
+            }
+        });
+        let ev = RawControlRecord::parse_unique_json(&serde_json::to_vec(&valid_ast).unwrap())
+            .unwrap()
+            .into_evidence_without_log(&req, 0)
+            .unwrap();
+        let lp = ev.lint_proof.expect("lint_proof evidence");
+        assert_eq!(lp.rule_ids, vec!["no-unwrap"]);
+        assert!(lp.ast_grep_tests_passed && lp.base_scan_clean);
+
+        // 2. Valid clippy.toml-only proof passes.
+        let valid_clippy = json!({
+            "head": head,
+            "phase": "lint-proof",
+            "passed": true,
+            "lint_proof": {
+                "clippy_disallowed_added": ["disallowed-methods:std::env::set_var"],
+                "ast_grep_tests_passed": false,
+                "base_scan_clean": false
+            }
+        });
+        let ev_clippy =
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&valid_clippy).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req, 0)
+                .unwrap();
+        assert_eq!(
+            ev_clippy.lint_proof.unwrap().clippy_disallowed_added,
+            vec!["disallowed-methods:std::env::set_var"]
+        );
+
+        // 3. Missing lint_proof on passing LintProof phase fails closed.
+        let missing = json!({
+            "head": head,
+            "phase": "lint-proof",
+            "passed": true
+        });
+        assert!(
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&missing).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req, 0)
+                .is_err()
+        );
+
+        // 4. Incomplete ast-grep proof (base_scan_clean = false) fails closed.
+        let dirty_base = json!({
+            "head": head,
+            "phase": "lint-proof",
+            "passed": true,
+            "lint_proof": {
+                "rule_ids": ["no-unwrap"],
+                "rule_files": [".ast-grep/rules/no-unwrap.yml"],
+                "test_files": [".ast-grep/tests/no-unwrap.yml"],
+                "ast_grep_tests_passed": true,
+                "base_scan_clean": false
+            }
+        });
+        assert!(
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&dirty_base).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req, 0)
+                .is_err()
+        );
+
+        // 5. Empty lint_proof (neither rules nor clippy entries) fails closed.
+        let empty = json!({
+            "head": head,
+            "phase": "lint-proof",
+            "passed": true,
+            "lint_proof": {
+                "ast_grep_tests_passed": false,
+                "base_scan_clean": false
+            }
+        });
+        assert!(
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&empty).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req, 0)
+                .is_err()
+        );
     }
 }

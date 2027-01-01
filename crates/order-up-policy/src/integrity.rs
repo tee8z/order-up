@@ -15,7 +15,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use order_up_adapters::command::{run_checked, CommandRunner, CommandSpec};
-use order_up_core::lessons::{BOOTSTRAP_VERIFICATION_TASK, SKILL_CONSOLIDATE_TASK};
+use order_up_core::lessons::{
+    BOOTSTRAP_VERIFICATION_TASK, LINT_GRADUATION_TASK, SKILL_CONSOLIDATE_TASK,
+};
 
 pub const INTEGRITY_OVERRIDE: &str = "Kitchen: tests may be removed";
 pub const MAX_BLOB_BYTES: usize = 8 * 1024 * 1024;
@@ -512,6 +514,10 @@ pub const PROTECTED_PATHS: &[&str] = &[
     "nix/",
     "v2/nix/",
     "v2/AGENTS.md",
+    ".ast-grep/",
+    "sgconfig.yml",
+    "clippy.toml",
+    ".clippy.toml",
 ];
 
 pub fn protected_paths(paths: &[String]) -> Vec<String> {
@@ -560,6 +566,7 @@ const SKILL_CONSOLIDATE_FORBIDDEN_PREFIXES: &[&str] = &[
     "Justfile/",
     "Makefile/",
     ".gitmodules/",
+    ".ast-grep/",
 ];
 
 /// Returns true if `path` is an agent-guidance or skill file that an explicit
@@ -612,6 +619,46 @@ pub fn is_bootstrap_verification_allowed_path(path: &str) -> bool {
     false
 }
 
+fn is_safe_lint_yaml_filename(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".yml") else {
+        return false;
+    };
+    if stem.is_empty() || name.len() > 128 || name.contains('/') || stem.contains("..") {
+        return false;
+    }
+    let mut chars = stem.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Returns true if `path` is a declarative lint file that an explicit
+/// `lint-graduation` upkeep run may propose in a human-reviewed draft PR:
+/// `.ast-grep/rules/<name>.yml`, `.ast-grep/tests/<name>.yml`, or root `clippy.toml`.
+pub fn is_lint_graduation_allowed_path(path: &str) -> bool {
+    if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains('\0') {
+        return false;
+    }
+    if path
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return false;
+    }
+    if path == "clippy.toml" {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix(".ast-grep/rules/") {
+        return is_safe_lint_yaml_filename(rest);
+    }
+    if let Some(rest) = path.strip_prefix(".ast-grep/tests/") {
+        return is_safe_lint_yaml_filename(rest);
+    }
+    false
+}
+
 /// Task-scoped integrity policy governing protected paths and Git file modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntegrityTaskPolicy {
@@ -624,6 +671,9 @@ pub enum IntegrityTaskPolicy {
     /// `bootstrap-verification` task: strict allowlist (`.order-up.toml`,
     /// `.agents/skills/**`) as non-executable regular files.
     BootstrapVerification,
+    /// `lint-graduation` upkeep task: strict declarative allowlist (`.ast-grep/rules/*.yml`,
+    /// `.ast-grep/tests/*.yml`, and root `clippy.toml`) as non-executable regular files.
+    LintGraduation,
 }
 
 impl IntegrityTaskPolicy {
@@ -632,6 +682,7 @@ impl IntegrityTaskPolicy {
         match task_kind {
             Some(SKILL_CONSOLIDATE_TASK) => Self::SkillConsolidate,
             Some(BOOTSTRAP_VERIFICATION_TASK) => Self::BootstrapVerification,
+            Some(LINT_GRADUATION_TASK) => Self::LintGraduation,
             _ => Self::Ordinary {
                 allow_root_agents_md_edits,
             },
@@ -643,6 +694,7 @@ impl IntegrityTaskPolicy {
         match self {
             Self::SkillConsolidate => !is_skill_consolidate_allowed_path(path),
             Self::BootstrapVerification => !is_bootstrap_verification_allowed_path(path),
+            Self::LintGraduation => !is_lint_graduation_allowed_path(path),
             Self::Ordinary { .. } => is_protected_path(path),
         }
     }
@@ -664,6 +716,18 @@ impl IntegrityTaskPolicy {
             }
             Self::BootstrapVerification => {
                 if !is_bootstrap_verification_allowed_path(&entry.path) {
+                    Some(entry.path.clone())
+                } else if !entry.new_mode.is_absent_or_non_executable_regular() {
+                    Some(format!(
+                        "{} (disallowed mode {})",
+                        entry.path, entry.new_mode
+                    ))
+                } else {
+                    None
+                }
+            }
+            Self::LintGraduation => {
+                if !is_lint_graduation_allowed_path(&entry.path) {
                     Some(entry.path.clone())
                 } else if !entry.new_mode.is_absent_or_non_executable_regular() {
                     Some(format!(
@@ -1536,6 +1600,70 @@ mod tests {
             vec![
                 ".order-up.toml (disallowed mode 120000)",
                 ".agents/skills/verify-demo/SKILL.md (disallowed mode 100755)",
+            ]
+        );
+    }
+
+    #[test]
+    fn lint_graduation_allowlists_only_declarative_lint_files_as_regular_files() {
+        let allowed = vec![
+            ".ast-grep/rules/no-unwrap.yml".to_owned(),
+            ".ast-grep/tests/no-unwrap.yml".to_owned(),
+            "clippy.toml".to_owned(),
+        ];
+        assert!(protected_paths_for_task(&allowed, Some(LINT_GRADUATION_TASK)).is_empty());
+
+        // Ordinary tasks protect .ast-grep/, sgconfig.yml, clippy.toml, and .clippy.toml.
+        for ordinary_protected in [
+            ".ast-grep/rules/no-unwrap.yml",
+            ".ast-grep/tests/no-unwrap.yml",
+            "sgconfig.yml",
+            "clippy.toml",
+            ".clippy.toml",
+        ] {
+            assert_eq!(
+                protected_paths_for_task(&[ordinary_protected.to_owned()], Some("implement")),
+                vec![ordinary_protected.to_owned()],
+                "ordinary task must protect `{ordinary_protected}`"
+            );
+        }
+
+        for must_reject in [
+            ".order-up.toml",
+            "sgconfig.yml",
+            ".clippy.toml",
+            ".ast-grep/sgconfig.yml",
+            ".ast-grep/rules/nested/rule.yml",
+            ".ast-grep/rules/rule.yaml",
+            ".ast-grep/rules/v1..v2.yml",
+            ".ast-grep/rules/../escape.yml",
+            ".ast-grep/tests/.hidden.yml",
+            "scripts/check.sh",
+            "nix/default.nix",
+            "src/lib.rs",
+            "AGENTS.md",
+            ".agents/skills/verify-demo/SKILL.md",
+        ] {
+            assert_eq!(
+                protected_paths_for_task(&[must_reject.to_owned()], Some(LINT_GRADUATION_TASK)),
+                vec![must_reject.to_owned()],
+                "lint-graduation must reject `{must_reject}`"
+            );
+        }
+
+        let raw_bad_modes = concat!(
+            ":000000 120000 0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 A\0",
+            ".ast-grep/rules/no-unwrap.yml\0",
+            ":000000 100755 0000000000000000000000000000000000000000 2222222222222222222222222222222222222222 A\0",
+            "clippy.toml\0",
+        );
+        let entries = parse_git_diff_raw_z(raw_bad_modes).unwrap();
+        let flagged = protected_diff_entries_for_task(&entries, Some(LINT_GRADUATION_TASK));
+        assert_eq!(
+            flagged,
+            vec![
+                ".ast-grep/rules/no-unwrap.yml (disallowed mode 120000)",
+                "clippy.toml (disallowed mode 100755)",
             ]
         );
     }

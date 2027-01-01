@@ -46,8 +46,9 @@ use order_up_core::evals::{EvalKind, EvalRunRecord, EvalRunStatus, RecordEvalRun
 use order_up_core::forge::PrRef;
 use order_up_core::land_queue::{stack_parent_for_enqueue, would_create_stack_cycle};
 use order_up_core::lessons::{
-    friction_upkeep_fingerprint, rule_promotions, run_task_kind, skill_consolidate_lesson_ids,
-    ConsolidationBrief, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, PR_REVIEW_TASK,
+    friction_upkeep_fingerprint, lint_graduation_clusters, lint_graduation_rule_ref,
+    rule_promotions, run_task_kind, skill_consolidate_lesson_ids, ConsolidationBrief,
+    BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, LINT_GRADUATION_TASK, PR_REVIEW_TASK,
     PR_REVISE_TASK, REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
 };
 use order_up_core::provider_onboarding::{
@@ -526,6 +527,41 @@ pub struct DreamsTargetSweepOutcome {
     pub outcome: String,
     pub run_id: Option<String>,
     pub unconsolidated_lessons: u64,
+}
+
+/// Summary of one declarative AST lint graduation triage pass for a target.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LintGraduationTriageSummary {
+    pub target_id: String,
+    pub clusters_found: usize,
+    pub queued_runs: Vec<String>,
+    pub deduped_existing: usize,
+    pub cooling_down_failed: usize,
+    pub exhausted_failed: usize,
+    pub skipped_cap: usize,
+    pub skipped_git_queue: bool,
+}
+
+/// Cooldown after a terminal lint-graduation failure before retrying the same rule.
+const LINT_GRADUATION_FAILURE_COOLDOWN_SECS: i64 = 24 * 60 * 60;
+/// Maximum automatic retries per evidence snapshot after terminal failure (3 total attempts).
+const MAX_LINT_GRADUATION_RETRIES_PER_EVIDENCE: usize = 2;
+
+fn parse_run_timestamp_unix(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = OffsetDateTime::parse(trimmed, &time::format_description::well_known::Rfc3339) {
+        return Some(dt.unix_timestamp());
+    }
+    if trimmed.len() == 19 && trimmed.as_bytes().get(10) == Some(&b' ') {
+        let normalized = format!("{}T{}Z", &trimmed[..10], &trimmed[11..]);
+        return OffsetDateTime::parse(&normalized, &time::format_description::well_known::Rfc3339)
+            .ok()
+            .map(|dt| dt.unix_timestamp());
+    }
+    None
 }
 
 struct SkillConsolidateQueueRequest<'a> {
@@ -2142,6 +2178,20 @@ impl Controller {
                     "order-up-controller: nightly coder friction triage failed for target"
                 );
             }
+            if let Err(err) = self
+                .triage_lint_graduation_for_target(
+                    &target_id,
+                    &registry.targets[&target_id],
+                    &dreams_cfg,
+                )
+                .await
+            {
+                tracing::warn!(
+                    target = %target_id,
+                    error = %err,
+                    "order-up-controller: scheduled lint graduation triage failed for target"
+                );
+            }
             match self
                 .queue_skill_consolidate_for_target(SkillConsolidateQueueRequest {
                     trigger: order_up_db::DreamTrigger::Scheduled,
@@ -2289,6 +2339,222 @@ impl Controller {
             .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
         self.triage_coder_friction_for_target(target_id, profile, &profile.dreams)
             .await
+    }
+
+    /// Execute declarative AST lint graduation triage for a single enrolled target
+    /// (used by Dreams sweeps, deterministic tests, and on-demand inspection).
+    pub async fn run_lint_graduation_for_target_now(
+        &self,
+        target_id: &str,
+    ) -> Result<LintGraduationTriageSummary> {
+        Self::ensure_direct_queue_allowed()?;
+        let registry = self.deps.config.load_registry();
+        let profile = registry
+            .targets
+            .get(target_id)
+            .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
+        self.triage_lint_graduation_for_target(target_id, profile, &profile.dreams)
+            .await
+    }
+
+    /// Surface corroborated `deterministic_check_candidate` lesson clusters for
+    /// one target into bounded draft `lint-graduation` upkeep runs with
+    /// deduplication and age decay.
+    async fn triage_lint_graduation_for_target(
+        &self,
+        target_id: &str,
+        profile: &order_up_core::config::TargetProfile,
+        dreams_cfg: &order_up_core::config::TargetDreamsConfig,
+    ) -> Result<LintGraduationTriageSummary> {
+        let mut summary = LintGraduationTriageSummary {
+            target_id: target_id.to_owned(),
+            ..Default::default()
+        };
+        if !dreams_cfg.lint_graduation {
+            return Ok(summary);
+        }
+        if profile.uses_git_queue() {
+            summary.skipped_git_queue = true;
+            return Ok(summary);
+        }
+
+        let now = self.deps.db.now();
+        let lessons = self
+            .deps
+            .db
+            .read_handle()
+            .promotion_lessons(Some(target_id), now)
+            .await?;
+        let clusters = lint_graduation_clusters(
+            &lessons,
+            now.unix_timestamp(),
+            dreams_cfg.lint_graduation_decay_days,
+        );
+        summary.clusters_found = clusters.len();
+        if clusters.is_empty() {
+            return Ok(summary);
+        }
+
+        let active_runs = self.deps.db.runs_in_stages(ACTIVE_STAGES).await?;
+        let active_rule_refs: BTreeSet<String> = active_runs
+            .into_iter()
+            .filter(|r| r.target_id == target_id)
+            .filter_map(|r| lint_graduation_rule_ref(r.task_spec.as_deref()))
+            .collect();
+
+        let cap = dreams_cfg.lint_graduation_max_per_sweep;
+        let now_unix = now.unix_timestamp();
+        let decay_cutoff_unix = now_unix.saturating_sub(
+            i64::from(dreams_cfg.lint_graduation_decay_days.max(1)).saturating_mul(86_400),
+        );
+        let mut dispatched = 0u32;
+
+        for cluster in &clusters {
+            let rule_ref = cluster.rule_ref;
+            if active_rule_refs.contains(rule_ref) {
+                summary.deduped_existing += 1;
+                continue;
+            }
+            let rule_id = cluster.rule_id();
+            let synthetic_issue_id = synthetic_trackerless_issue_id(rule_id);
+            let prior_runs: Vec<_> = self
+                .deps
+                .db
+                .read_handle()
+                .runs_for_issue(synthetic_issue_id)
+                .await?
+                .into_iter()
+                .filter(|r| {
+                    r.target_id == target_id
+                        && run_task_kind(r.task_spec.as_deref()).as_deref()
+                            == Some(LINT_GRADUATION_TASK)
+                })
+                .collect();
+
+            let evidence_run_ids: Vec<(Uuid, String)> = (0
+                ..=MAX_LINT_GRADUATION_RETRIES_PER_EVIDENCE)
+                .map(|attempt| {
+                    let id = cluster.retry_run_id(attempt as u32);
+                    (id, id.to_string())
+                })
+                .collect();
+            let prior_ids: BTreeSet<&str> = prior_runs.iter().map(|r| r.id.as_str()).collect();
+
+            if prior_runs.iter().any(|r| {
+                ACTIVE_STAGES.contains(&r.stage.as_str())
+                    || matches!(r.stage.as_str(), "done" | "merged")
+            }) {
+                summary.deduped_existing += 1;
+                continue;
+            }
+
+            // Respect an explicit human close on a draft PR for this evidence snapshot or
+            // within the active decay window so closed proposals are not re-opened immediately.
+            let has_active_closed = prior_runs.iter().any(|r| {
+                r.stage == "closed"
+                    && (evidence_run_ids.iter().any(|(_, id)| id == &r.id)
+                        || parse_run_timestamp_unix(&r.updated)
+                            .or_else(|| parse_run_timestamp_unix(&r.created))
+                            .is_some_and(|ts| ts >= decay_cutoff_unix))
+            });
+            if has_active_closed {
+                summary.deduped_existing += 1;
+                continue;
+            }
+
+            let Some((run_uuid, _)) = evidence_run_ids
+                .iter()
+                .find(|(_, id_str)| !prior_ids.contains(id_str.as_str()))
+                .cloned()
+            else {
+                tracing::warn!(
+                    target = %target_id,
+                    rule_ref = %rule_ref,
+                    prior_attempts = evidence_run_ids.len(),
+                    "order-up-controller: lint-graduation retries exhausted for current evidence snapshot"
+                );
+                summary.exhausted_failed += 1;
+                continue;
+            };
+
+            let latest_failed_unix = prior_runs
+                .iter()
+                .filter(|r| {
+                    !ACTIVE_STAGES.contains(&r.stage.as_str())
+                        && !matches!(r.stage.as_str(), "done" | "merged" | "closed")
+                })
+                .filter_map(|r| {
+                    parse_run_timestamp_unix(&r.updated)
+                        .or_else(|| parse_run_timestamp_unix(&r.created))
+                })
+                .max();
+            if let Some(failed_ts) = latest_failed_unix {
+                if now_unix.saturating_sub(failed_ts) < LINT_GRADUATION_FAILURE_COOLDOWN_SECS {
+                    tracing::info!(
+                        target = %target_id,
+                        rule_ref = %rule_ref,
+                        "order-up-controller: lint-graduation rule in terminal-failure cooldown"
+                    );
+                    summary.cooling_down_failed += 1;
+                    continue;
+                }
+            }
+
+            if dispatched >= cap {
+                summary.skipped_cap += 1;
+                continue;
+            }
+
+            let lesson_ids: Vec<&str> = cluster.examples.iter().map(|l| l.id.as_str()).collect();
+            let title = format!("Graduate recurring lint check (`{rule_ref}`)");
+            let instructions = cluster.instructions();
+            let task_spec = serde_json::to_string(&json!({
+                "inputs": {
+                    "kind": LINT_GRADUATION_TASK,
+                    "target_id": target_id,
+                    "rule_ref": rule_ref,
+                    "lesson_ids": lesson_ids,
+                    "distinct_runs": cluster.distinct_runs,
+                }
+            }))?;
+            let ids = TrackerlessIds {
+                prefix: "LINT",
+                run: run_uuid,
+                issue: rule_id,
+            };
+            match self
+                .enqueue_trackerless_run(
+                    target_id,
+                    title,
+                    instructions,
+                    None,
+                    ids,
+                    Some("upkeep".to_owned()),
+                    Some(task_spec),
+                    format!(
+                        "Queued declarative lint graduation draft PR for `{target_id}` (`{rule_ref}` across {} runs).",
+                        cluster.distinct_runs
+                    ),
+                )
+                .await
+            {
+                Ok((outcome, _)) => {
+                    summary.queued_runs.push(outcome.run_id);
+                    dispatched += 1;
+                }
+                Err(err)
+                    if matches!(
+                        err.downcast_ref::<OrderWriteError>(),
+                        Some(OrderWriteError::Domain(OrderUpError::Conflict(_)))
+                    ) =>
+                {
+                    summary.deduped_existing += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(summary)
     }
 
     /// Prune expired uncorroborated coder friction complaints and triage corroborated
