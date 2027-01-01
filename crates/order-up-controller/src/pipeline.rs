@@ -805,6 +805,71 @@ fn format_triggered_review_checks_section(
     out
 }
 
+/// Bind the ordered definitions without copying manifest text into durable receipts.
+fn triggered_review_checks_digest(
+    checks: &[order_up_policy::stages::ReviewCheck],
+) -> Result<String> {
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(Sha256Writer(&mut hasher), checks)
+        .map_err(|_| anyhow!("Cannot record the required review checks. Retry the review."))?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Returns true only when `prior_review_detail` attests to passing (`pass` or `na`) results
+/// for the exact `triggered_review_checks` definitions (IDs, paths, check prompt, and why).
+fn prior_review_covers_triggered_checks(
+    prior_review_detail: Option<&str>,
+    triggered_review_checks: &[order_up_policy::stages::ReviewCheck],
+) -> bool {
+    if triggered_review_checks.is_empty() {
+        return true;
+    }
+    let Ok(expected_digest) = triggered_review_checks_digest(triggered_review_checks) else {
+        return false;
+    };
+    let mut raw_opt = prior_review_detail.map(str::to_owned);
+    for _ in 0..8 {
+        let Some(raw) = raw_opt else {
+            return false;
+        };
+        let Ok(detail) = serde_json::from_str::<Value>(&raw) else {
+            return false;
+        };
+        if detail.get("carried_review_from_head").is_some() {
+            raw_opt = detail
+                .get("prior_review_detail")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            continue;
+        }
+        if detail
+            .get("triggered_review_checks_sha256")
+            .and_then(Value::as_str)
+            != Some(expected_digest.as_str())
+        {
+            return false;
+        }
+        let Some(observed) = detail
+            .get("verdict")
+            .and_then(|v| v.get("review_checks"))
+            .and_then(Value::as_object)
+        else {
+            return false;
+        };
+        if observed.len() != triggered_review_checks.len() {
+            return false;
+        }
+        return triggered_review_checks.iter().all(|check| {
+            observed
+                .get(&check.id)
+                .and_then(|entry| entry.get("result"))
+                .and_then(Value::as_str)
+                .is_some_and(|res| matches!(res, "pass" | "na"))
+        });
+    }
+    false
+}
+
 /// Durable, strictly identity-bound review verdict receipt persisted before worker
 /// teardown so controller restarts or post-verdict disconnects never lose a valid review.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -9528,12 +9593,24 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .await
             .ok()
             .flatten();
-        let target = self
-            .config
-            .load_registry()
-            .targets
-            .get(&run.target_id)
-            .cloned();
+        // Review failures are copied into the run summary and the tracker outbox.
+        // Map internal diagnostics to fixed messages before they leave this boundary.
+        let registry = self.config.try_load_registry().map_err(|_| {
+            anyhow!("Cannot read the target registry for review checks. Verify its format and permissions before retrying.")
+        })?;
+        let target = if self.config.projects_file.is_some() {
+            Some(
+                registry
+                    .targets
+                    .get(&run.target_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        anyhow!("Target is not enrolled in the target registry. Restore its policy before retrying review checks.")
+                    })?,
+            )
+        } else {
+            None
+        };
         let is_skill_consolidate =
             run_task_kind(run.task_spec.as_deref()).as_deref() == Some(SKILL_CONSOLIDATE_TASK);
         let resumed_fresh_review = self.db.has_pr_resume(&run.id, run.attempt).await?;
@@ -9587,22 +9664,36 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             &current_id.changed_paths,
                             &intervening,
                         ) {
-                            let carried_detail = serde_json::to_string(&json!({
-                                "assignment_version": 1,
-                                "role": "review",
-                                "carried_review_from_head": prior_rev.head,
-                                "carried_review_from_attempt": prior_rev.attempt,
-                                "patch_id": current_id.patch_id,
-                                "prior_review_detail": prior_rev.review_detail,
-                            }))?;
-                            return Ok(PreparedReviewPlan::CarryForward(Box::new(
-                                CarriedReviewPlan {
-                                    carried_detail,
-                                    prior_head: prior_rev.head,
-                                    patch_id: current_id.patch_id.clone(),
-                                    target,
-                                },
-                            )));
+                            let (_, triggered_review_checks, _) = self
+                                .resolve_triggered_review_checks(
+                                    run,
+                                    repo,
+                                    base,
+                                    head,
+                                    target.as_ref(),
+                                )
+                                .await?;
+                            if prior_review_covers_triggered_checks(
+                                prior_rev.review_detail.as_deref(),
+                                &triggered_review_checks,
+                            ) {
+                                let carried_detail = serde_json::to_string(&json!({
+                                    "assignment_version": 1,
+                                    "role": "review",
+                                    "carried_review_from_head": prior_rev.head,
+                                    "carried_review_from_attempt": prior_rev.attempt,
+                                    "patch_id": current_id.patch_id,
+                                    "prior_review_detail": prior_rev.review_detail,
+                                }))?;
+                                return Ok(PreparedReviewPlan::CarryForward(Box::new(
+                                    CarriedReviewPlan {
+                                        carried_detail,
+                                        prior_head: prior_rev.head,
+                                        patch_id: current_id.patch_id.clone(),
+                                        target,
+                                    },
+                                )));
+                            }
                         }
                     }
                 }
@@ -9827,6 +9918,73 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }))
     }
 
+    /// Resolve base-branch `[[review_checks]]` and the subset triggered by `base..head`.
+    ///
+    /// Fails closed whenever the base-branch stage policy cannot be read or parsed,
+    /// a configured out-of-tree fallback manifest cannot be resolved or read, or
+    /// `base..head` changed paths cannot be determined while base review checks exist.
+    /// A genuinely absent manifest with no configured fallback succeeds with empty checks.
+    async fn resolve_triggered_review_checks(
+        &self,
+        run: &RunRow,
+        repo: &Path,
+        base: &str,
+        head: &str,
+        target: Option<&TargetProfile>,
+    ) -> Result<(
+        Vec<order_up_policy::stages::ReviewCheck>,
+        Vec<order_up_policy::stages::ReviewCheck>,
+        Option<Vec<String>>,
+    )> {
+        let fallback_manifest = match target {
+            Some(profile) if profile.manifest.is_some() => Some(
+                self.config
+                    .resolve_target_manifest(profile)
+                    .ok_or_else(|| {
+                        anyhow!("Cannot resolve the fallback manifest for review checks. Verify the configured relative path before retrying.")
+                    })?,
+            ),
+            _ => None,
+        };
+        let fallback_ref = fallback_manifest
+            .as_ref()
+            .map(|(l, p)| (l.as_str(), p.as_path()));
+        let policy = plan_from_repo_with_fallback(
+            self.runner.as_ref(),
+            repo,
+            base,
+            self.config.types_dir.as_deref(),
+            fallback_ref,
+        )
+        .await
+        .map_err(|_| {
+            anyhow!("Base-branch stage policy is unreadable or invalid. Check the base and fallback manifests before retrying review checks.")
+        })?;
+        if let Some(expected_hash) = run.stage_hash.as_deref() {
+            if policy.hash != expected_hash {
+                bail!("Base-branch stage policy changed after packaging. Repackage and verify before retrying review checks.");
+            }
+        }
+        let base_review_checks = policy.review_checks;
+        if base_review_checks.is_empty() {
+            return Ok((base_review_checks, Vec::new(), None));
+        }
+        let changed_paths = self
+            .git
+            .diff_name_only(repo, base, head)
+            .await
+            .map_err(|_| {
+                anyhow!("Cannot read changed paths for review checks. Verify the base and head are available in the checkout before retrying.")
+            })?;
+        let triggered_review_checks =
+            order_up_policy::stages::matching_review_checks(&base_review_checks, &changed_paths);
+        Ok((
+            base_review_checks,
+            triggered_review_checks,
+            Some(changed_paths),
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_fresh_review_body(
         &self,
@@ -9850,51 +10008,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let owner_decisions_note = format_owner_decisions_section(&plan.owner_decisions, true);
 
         // Read base-branch `[[review_checks]]` from the frozen base commit so a candidate
-        // can never weaken or delete its own review checklist.
-        let fallback_manifest = plan
-            .target
-            .as_ref()
-            .and_then(|p| self.config.resolve_target_manifest(p));
-        let fallback_ref = fallback_manifest
-            .as_ref()
-            .map(|(l, p)| (l.as_str(), p.as_path()));
-        let base_review_checks = match plan_from_repo_with_fallback(
-            self.runner.as_ref(),
-            repo,
-            base,
-            self.config.types_dir.as_deref(),
-            fallback_ref,
-        )
-        .await
-        {
-            Ok(plan) => plan.review_checks,
-            Err(err) => {
-                tracing::warn!(
-                    run_id = %run.id,
-                    target_id = %run.target_id,
-                    base,
-                    %err,
-                    "failed to read base-branch manifest for review_checks; continuing without diff-triggered review checks"
-                );
-                Vec::new()
-            }
-        };
-        let mut diff_changed_paths: Option<Vec<String>> = None;
-        let triggered_review_checks = if !base_review_checks.is_empty() {
-            let changed_paths = self
-                .git
-                .diff_name_only(repo, base, head)
-                .await
-                .unwrap_or_default();
-            let matched = order_up_policy::stages::matching_review_checks(
-                &base_review_checks,
-                &changed_paths,
-            );
-            diff_changed_paths = Some(changed_paths);
-            matched
-        } else {
-            Vec::new()
-        };
+        // can never weaken or delete its own review checklist, failing closed if either
+        // the base policy or changed paths cannot be read.
+        let (base_review_checks, triggered_review_checks, mut diff_changed_paths) = self
+            .resolve_triggered_review_checks(run, repo, base, head, plan.target.as_ref())
+            .await?;
         let triggered_check_ids: Arc<[String]> = triggered_review_checks
             .iter()
             .map(|c| c.id.clone())
@@ -11024,7 +11142,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             .is_some_and(|v| v.result == "fail");
                     order_up_db::RecordReviewCheckHit {
                         check_id: c.id.clone(),
-                        why: c.why.clone(),
+                        why: order_up_core::land_queue::scrub_secrets(&c.why),
                         triggered,
                         failed,
                     }
@@ -11284,6 +11402,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         // Only the combined outcome is an authorization receipt. Keep
         // individual observations inside it so neither pass can stand alone.
         review_detail["primary"] = primary;
+        if !triggered_review_checks.is_empty() {
+            review_detail["triggered_review_checks_sha256"] =
+                Value::String(triggered_review_checks_digest(&triggered_review_checks)?);
+        }
         if let Some(second) = second_record {
             review_detail["second_review"] = second;
         }
@@ -15566,6 +15688,75 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(prompt.contains("Handle empty input safely."));
         assert!(prompt.contains(RUST_DESIGN_GUIDANCE));
         assert!(prompt.contains("Length alone is advisory"));
+    }
+
+    #[test]
+    fn review_check_digest_binds_order_and_every_field_even_for_the_same_id() {
+        use order_up_policy::stages::ReviewCheck;
+
+        let first = ReviewCheck {
+            id: "guard".into(),
+            paths: vec!["src/**".into(), "tests/**".into()],
+            check: "Check overflow".into(),
+            why: "Arithmetic must be exact".into(),
+        };
+        let second = ReviewCheck {
+            id: "other".into(),
+            ..first.clone()
+        };
+        let checks = [first, second];
+        let digest = triggered_review_checks_digest(&checks).unwrap();
+        let detail = json!({
+            "triggered_review_checks_sha256": digest,
+            "verdict": {"review_checks": {"guard": {"result": "pass"}, "other": {"result": "na"}}}
+        })
+        .to_string();
+        assert!(prior_review_covers_triggered_checks(Some(&detail), &checks));
+        for change in 0..4 {
+            let mut changed = checks.clone();
+            match change {
+                0 => changed.swap(0, 1),
+                1 => changed[0].paths.reverse(),
+                2 => changed[0].check.push_str(" and underflow"),
+                _ => changed[0].why.push_str(" for all inputs"),
+            }
+            assert!(!prior_review_covers_triggered_checks(
+                Some(&detail),
+                &changed
+            ));
+        }
+    }
+
+    #[test]
+    fn review_check_digest_requires_matching_evidence_and_exact_passing_results() {
+        let checks = [order_up_policy::stages::ReviewCheck {
+            id: "guard".into(),
+            paths: vec!["src/**".into()],
+            check: "Check bounds".into(),
+            why: "Reject invalid inputs".into(),
+        }];
+        let digest = triggered_review_checks_digest(&checks).unwrap();
+        let covers = |detail: Value| {
+            prior_review_covers_triggered_checks(Some(&detail.to_string()), &checks)
+        };
+        let verdict = json!({"review_checks": {"guard": {"result": "pass"}}});
+        assert!(!covers(
+            json!({"verdict": verdict, "triggered_review_checks": checks})
+        ));
+        assert!(!covers(
+            json!({"verdict": verdict, "triggered_review_checks_sha256": null})
+        ));
+        for results in [
+            json!({}),
+            json!({"other": {"result": "pass"}}),
+            json!({"guard": {"result": "fail"}}),
+            json!({"guard": {"result": "pass"}, "extra": {"result": "na"}}),
+        ] {
+            assert!(!covers(json!({
+                "triggered_review_checks_sha256": digest,
+                "verdict": {"review_checks": results}
+            })));
+        }
     }
 
     #[test]

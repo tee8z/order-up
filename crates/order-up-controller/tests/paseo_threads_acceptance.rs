@@ -1121,6 +1121,18 @@ deployment = "Remote Buzz agent + GitHub PR."
     run_git(&["add", "--all"]);
     run_git(&["commit", "--quiet", "-m", "base"]);
     let base_sha = run_git(&["rev-parse", "HEAD"]);
+    // Freeze the fixture's base policy as packaging does, before the worker edits the checkout.
+    let base_policy = {
+        let ctx = controller.pipeline_context();
+        order_up_controller::stages::plan_from_repo(
+            ctx.runner.as_ref(),
+            &work_dir,
+            &base_sha,
+            ctx.config.types_dir.as_deref(),
+        )
+        .await
+        .expect("resolve the acceptance checkout's base policy")
+    };
 
     std::fs::create_dir_all(work_dir.join("src")).unwrap();
     std::fs::create_dir_all(work_dir.join("migrations")).unwrap();
@@ -1140,7 +1152,7 @@ deployment = "Remote Buzz agent + GitHub PR."
         base: Some(base_sha.clone()),
         head: Some(head_sha.clone()),
         tree: Some(tree_sha.clone()),
-        stage_hash: Some("stage-hash-1".into()),
+        stage_hash: Some(base_policy.hash),
         ..Default::default()
     })
     .await

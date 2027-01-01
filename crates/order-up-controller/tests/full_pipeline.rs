@@ -136,6 +136,8 @@ mod fanout_review;
 mod handoff;
 #[path = "full_pipeline/parallel_notify.rs"]
 mod parallel_notify;
+#[path = "full_pipeline/review_checks.rs"]
+mod review_checks;
 #[path = "full_pipeline/rollout.rs"]
 mod rollout;
 #[path = "full_pipeline/sandbox.rs"]
