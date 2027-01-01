@@ -2616,6 +2616,7 @@ impl ControllerStore {
             .await
             .map_err(db_err)?;
         let _ = crate::controller_events::revoke_tokens_for_run(conn, run_id, None, &stamp).await?;
+        crate::workflow_proposals::revoke_workflow_proposals_for_run(conn, run_id).await?;
         Ok(())
     }
 
@@ -2751,6 +2752,7 @@ impl ControllerStore {
             .await
             .map_err(db_err)?;
         let _ = crate::controller_events::revoke_tokens_for_run(conn, run_id, None, &stamp).await?;
+        crate::workflow_proposals::revoke_workflow_proposals_for_run(conn, run_id).await?;
         Ok(true)
     }
 
@@ -2832,6 +2834,7 @@ impl ControllerStore {
         .map_err(db_err)?;
         let _ = crate::paseo_threads::supersede_pending_questions(conn, run_id, "superseded", now)
             .await?;
+        crate::workflow_proposals::revoke_workflow_proposals_for_run(conn, run_id).await?;
         if setup {
             sqlx::query(
                 "INSERT INTO rounds (run_id, attempt, round, kind, started, finished, outcome)

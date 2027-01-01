@@ -8,10 +8,12 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use order_up_adapters::command::TokioCommandRunner;
 use order_up_core::config::{MergePolicy, TargetProfile, TargetWorkflowProposalsConfig};
+use order_up_core::model::RunRow;
 use order_up_core::workflow_proposals::{
     bip340, expected_branch_for_run, sha256_hex, sign_v2_event_with_secret, verify_v2_event,
     ExpectedWorkflowDraftV2, NostrWorkflowDraftEvent, ScopeIds, SignedWorkflowDraftPayloadV2,
-    WorkflowProposalFailureKind, WorkflowProposalState, MERGE_MODE, PURPOSE_V2, VERSION_V2,
+    WorkflowProposalAssignment, WorkflowProposalFailureKind, WorkflowProposalState, MERGE_MODE,
+    PURPOSE_V2, VERSION_V2,
 };
 use order_up_db::OrderUpWriteDb;
 use order_up_policy::integrity::is_protected_path;
@@ -22,10 +24,55 @@ use uuid::Uuid;
 
 use order_up_controller::workflow_proposals::{
     HttpTrustedWorkflowPublisher, ObservedForgeDraftEvidence, PublishedWorkflowDraft,
-    PublisherFailure, ReadOnlyForgeEvidence, SignedDraftPublishPermit, SignedDraftPublisher,
-    WorkerProposalSubmission, WorkflowProposalControllerConfig, WorkflowProposalCoordinator,
-    WorkflowProposalCoordinatorError,
+    PublisherFailure, ReadOnlyForgeEvidence, RemoteBaseChecker, SignedDraftPublishPermit,
+    SignedDraftPublisher, WorkerProposalSubmission, WorkflowProposalControllerConfig,
+    WorkflowProposalCoordinator, WorkflowProposalCoordinatorError,
 };
+
+struct FixedBaseChecker(String);
+
+#[async_trait]
+impl RemoteBaseChecker for FixedBaseChecker {
+    async fn current_remote_base(
+        &self,
+        _repository: &str,
+        _base_ref: &str,
+    ) -> Result<String, String> {
+        Ok(self.0.clone())
+    }
+}
+
+fn synthetic_run_row(run_id: &str, target_id: &str, base: &str) -> RunRow {
+    RunRow {
+        id: run_id.to_owned(),
+        issue_id: 1,
+        identifier: "OU-1".to_owned(),
+        title: "Workflow proposal test".to_owned(),
+        instructions: String::new(),
+        fingerprint: "fp".to_owned(),
+        stage: "coding".to_owned(),
+        attempt: 1,
+        created: "2027-01-01T00:00:00Z".to_owned(),
+        updated: "2027-01-01T00:00:00Z".to_owned(),
+        head: None,
+        tree: None,
+        agent_id: None,
+        summary: String::new(),
+        pr_url: None,
+        cancel: 0,
+        base: Some(base.to_owned()),
+        target_id: target_id.to_owned(),
+        profile_hash: "ph".to_owned(),
+        stage_id: String::new(),
+        stage_hash: None,
+        stage_spec: None,
+        task_spec: None,
+        feedback_parent: None,
+        published_head: None,
+        published_branch: None,
+        order_id: None,
+    }
+}
 
 const OWNER_SECRET: [u8; 32] = [0x11; 32];
 const AGENT_SECRET: [u8; 32] = [0x22; 32];
@@ -268,6 +315,7 @@ fn enabled_config() -> WorkflowProposalControllerConfig {
         enrolled_owner_pubkey: Some(owner_pubkey_hex()),
         publisher_url: None,
         publisher_token_file: None,
+        private_artifact_dir: None,
     }
 }
 
@@ -380,13 +428,37 @@ async fn positive_mocked_end_to_end_flow_and_existing_workflow_edit() {
     let published_head = "f".repeat(40);
     let pr_url = "https://github.com/tee8z/order-up/pull/999";
     let publisher = MockPublisher::succeeding(&published_head, pr_url);
+    let run_row = synthetic_run_row(&run, "order-up", &base);
+    coordinator
+        .register_assignment(WorkflowProposalAssignment {
+            run_id: run.clone(),
+            attempt: "1".into(),
+            target_id: "order-up".into(),
+            kitchen_id: "kitchen-1".into(),
+            session_id: "session-1".into(),
+            agent_pubkey: agent_pubkey_hex(),
+            channel_id: Uuid::from_bytes([0x33; 16]),
+            thread_root: "44".repeat(32),
+            repository: "tee8z/order-up".into(),
+            base_ref: "main".into(),
+            base: base.clone(),
+            branch: expected_branch_for_run(&run),
+            allowed_paths: paths.clone(),
+            expires_at: now + 1800,
+            active: true,
+        })
+        .await
+        .expect("register assignment");
+    let base_checker = FixedBaseChecker(base.clone());
     let published = coordinator
-        .publish_signed_draft(
+        .handoff_approved_proposal(
+            &runner,
+            repo_dir.path(),
             &publisher,
+            &base_checker,
+            &run_row,
             &target,
             &proposal.proposal_id,
-            verified,
-            consumed,
             "ci: update workflow".into(),
             "ci: update workflow".into(),
             "Draft only".into(),
@@ -978,7 +1050,7 @@ async fn enforces_default_off_ordinary_restrictions_and_typed_publisher_failure_
             )
             .await
             .unwrap();
-        let verified = coord
+        let _verified = coord
             .verify_proposal(
                 &runner,
                 repo_dir.path(),
@@ -995,7 +1067,7 @@ async fn enforces_default_off_ordinary_restrictions_and_typed_publisher_failure_
             now + 1800,
             [0x40 + idx; 32],
         );
-        let consumed = coord
+        let _consumed = coord
             .verify_and_consume_owner_approval(
                 &enabled_target,
                 &prop.proposal_id,
@@ -1004,18 +1076,42 @@ async fn enforces_default_off_ordinary_restrictions_and_typed_publisher_failure_
             )
             .await
             .unwrap();
+        let run_row = synthetic_run_row(&run, "order-up", &base);
+        coord
+            .register_assignment(WorkflowProposalAssignment {
+                run_id: run.clone(),
+                attempt: "1".into(),
+                target_id: "order-up".into(),
+                kitchen_id: "kitchen-1".into(),
+                session_id: "session-1".into(),
+                agent_pubkey: agent_pubkey_hex(),
+                channel_id: Uuid::from_bytes([0x33; 16]),
+                thread_root: "44".repeat(32),
+                repository: "tee8z/order-up".into(),
+                base_ref: "main".into(),
+                base: base.clone(),
+                branch: expected_branch_for_run(&run),
+                allowed_paths: vec![".github/workflows/ci.yml".into()],
+                expires_at: now + 1800,
+                active: true,
+            })
+            .await
+            .unwrap();
+        let base_checker = FixedBaseChecker(base.clone());
         let publisher = MockPublisher::failing(failure);
         let pub_err = coord
-            .publish_signed_draft(
+            .handoff_approved_proposal(
+                &runner,
+                repo_dir.path(),
                 &publisher,
+                &base_checker,
+                &run_row,
                 &enabled_target,
                 &prop.proposal_id,
-                verified,
-                consumed,
                 "ci: test".into(),
                 "ci: test".into(),
                 "body".into(),
-                now + 7,
+                now + 7 + u64::from(idx),
             )
             .await
             .unwrap_err();
@@ -1062,7 +1158,7 @@ async fn enforces_default_off_ordinary_restrictions_and_typed_publisher_failure_
         )
         .await
         .unwrap();
-    let verified = coord
+    let _verified = coord
         .verify_proposal(
             &runner,
             repo_dir.path(),
@@ -1073,7 +1169,7 @@ async fn enforces_default_off_ordinary_restrictions_and_typed_publisher_failure_
         .await
         .unwrap();
     let amb_ev = build_v2_event(&OWNER_SECRET, &amb_prop, now + 9, now + 1800, [0x55; 32]);
-    let consumed = coord
+    let _consumed = coord
         .verify_and_consume_owner_approval(
             &enabled_target,
             &amb_prop.proposal_id,
@@ -1082,17 +1178,21 @@ async fn enforces_default_off_ordinary_restrictions_and_typed_publisher_failure_
         )
         .await
         .unwrap();
+    let amb_run_row = synthetic_run_row(&run, "order-up", &base);
+    let amb_base_checker = FixedBaseChecker(base.clone());
     let amb_publisher = MockPublisher::failing(PublisherFailure::Ambiguous {
         detail: "peer timed out after push".into(),
         pushed_head: Some(pushed_sha.clone()),
     });
     let amb_err = coord
-        .publish_signed_draft(
+        .handoff_approved_proposal(
+            &runner,
+            repo_dir.path(),
             &amb_publisher,
+            &amb_base_checker,
+            &amb_run_row,
             &enabled_target,
             &amb_prop.proposal_id,
-            verified,
-            consumed,
             "ci: ambiguous".into(),
             "ci: ambiguous".into(),
             "body".into(),
@@ -1160,6 +1260,7 @@ async fn enforces_default_off_ordinary_restrictions_and_typed_publisher_failure_
         branch: expected_branch_for_run(&run),
         base_ref: "main".into(),
         head_commit: pushed_sha.clone(),
+        head_parents: vec![base.clone()],
         head_signed: false,
         head_tree: tree.clone(),
         is_draft: true,
@@ -1171,12 +1272,31 @@ async fn enforces_default_off_ordinary_restrictions_and_typed_publisher_failure_
         .await
         .is_err());
 
+    // Wrong parent (head parent != pinned base) rejected.
+    let wrong_parent_forge = FakeForge(Some(ObservedForgeDraftEvidence {
+        repository: "tee8z/order-up".into(),
+        branch: expected_branch_for_run(&run),
+        base_ref: "main".into(),
+        head_commit: pushed_sha.clone(),
+        head_parents: vec!["9".repeat(40)],
+        head_signed: true,
+        head_tree: tree.clone(),
+        is_draft: true,
+        is_open: true,
+        pr_url: "https://github.com/tee8z/order-up/pull/1001".into(),
+    }));
+    assert!(coord
+        .reconcile_with_forge_evidence(&amb_prop.proposal_id, &wrong_parent_forge, None, now + 13)
+        .await
+        .is_err());
+
     // Wrong tree rejected.
     let wrong_tree_forge = FakeForge(Some(ObservedForgeDraftEvidence {
         repository: "tee8z/order-up".into(),
         branch: expected_branch_for_run(&run),
         base_ref: "main".into(),
         head_commit: pushed_sha.clone(),
+        head_parents: vec![base.clone()],
         head_signed: true,
         head_tree: "0".repeat(40),
         is_draft: true,
@@ -1194,6 +1314,7 @@ async fn enforces_default_off_ordinary_restrictions_and_typed_publisher_failure_
         branch: expected_branch_for_run(&run),
         base_ref: "main".into(),
         head_commit: pushed_sha.clone(),
+        head_parents: vec![base.clone()],
         head_signed: true,
         head_tree: tree.clone(),
         is_draft: true,

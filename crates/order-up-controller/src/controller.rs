@@ -904,6 +904,34 @@ impl Controller {
                 }
             }
         });
+        let workflow_artifact_source: Option<
+            Arc<dyn crate::workflow_proposals::PrivateCandidateArtifactSource>,
+        > = if deps.config.workflow_proposals.enabled {
+            deps.config
+                .workflow_proposals
+                .private_artifact_dir
+                .as_ref()
+                .map(|dir| {
+                    Arc::new(
+                        crate::workflow_proposals::ControllerPrivateProposalStoreSource::new(
+                            dir.clone(),
+                        ),
+                    )
+                        as Arc<dyn crate::workflow_proposals::PrivateCandidateArtifactSource>
+                })
+        } else {
+            None
+        };
+        let workflow_remote_base_checker: Option<
+            Arc<dyn crate::workflow_proposals::RemoteBaseChecker>,
+        > = Some(Arc::new(
+            crate::workflow_proposals::GitHubRemoteBaseChecker::new(Arc::clone(&deps.github)),
+        ));
+        let workflow_forge_evidence: Option<
+            Arc<dyn crate::workflow_proposals::ReadOnlyForgeEvidence>,
+        > = Some(Arc::new(
+            crate::workflow_proposals::GitHubReadOnlyForgeEvidence::new(Arc::clone(&deps.github)),
+        ));
         Self {
             land_dry_run_github,
             external_feedback_evaluator: None,
@@ -975,9 +1003,9 @@ impl Controller {
             worktree_hygiene: Arc::new(WorktreeHygieneRuntime::new()),
             job_binds: Arc::new(crate::job_events::PendingJobBindStore::new()),
             direct_sandbox_manager,
-            workflow_artifact_source: None,
-            workflow_remote_base_checker: None,
-            workflow_forge_evidence: None,
+            workflow_artifact_source,
+            workflow_remote_base_checker,
+            workflow_forge_evidence,
             wake: Arc::new(Notify::new()),
         }
     }
@@ -1247,6 +1275,57 @@ impl Controller {
         self.workflow_remote_base_checker = remote_base_checker;
         self.workflow_forge_evidence = forge_evidence;
         self
+    }
+
+    /// Authorize an explicit owner-scoped workflow proposal task for a specific
+    /// `(run_id, attempt)` before dispatch. Never inferred from task text or
+    /// worker input.
+    pub async fn authorize_workflow_proposal_scope(
+        &self,
+        req: crate::workflow_proposals::AuthorizeWorkflowProposalScopeRequest,
+        now: u64,
+    ) -> std::result::Result<
+        order_up_core::workflow_proposals::WorkflowProposalScope,
+        crate::workflow_proposals::WorkflowProposalCoordinatorError,
+    > {
+        use crate::workflow_proposals::WorkflowProposalCoordinatorError;
+        let run = self
+            .deps
+            .db
+            .read_handle()
+            .run_by_id(&req.run_id)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: format!("authoritative run `{}` not found", req.run_id),
+            })?;
+        if run.attempt != i64::from(req.attempt) {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: format!(
+                    "scope attempt {} does not match active run attempt {}",
+                    req.attempt, run.attempt
+                ),
+            });
+        }
+        let registry = self.deps.config.load_registry();
+        let target = registry.targets.get(&run.target_id).ok_or_else(|| {
+            WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: format!("enrolled target `{}` not found", run.target_id),
+            }
+        })?;
+        self.workflow_proposal_coordinator()
+            .authorize_scope(
+                &run,
+                target,
+                &req.base,
+                req.allowed_paths,
+                req.expires_at,
+                now,
+            )
+            .await
     }
 
     /// Register a trusted controller assignment binding a run/attempt, session,
@@ -1862,14 +1941,56 @@ impl Controller {
         let Some(ref cfg) = self.deps.config.job_events else {
             return Err(crate::job_events::JobBindError::NotConfigured);
         };
-        self.job_binds
+        let nonce = req.nonce.clone();
+        let bound = self
+            .job_binds
             .bind_thread(
                 self.deps.runner.as_ref(),
                 cfg,
                 self.direct_sandbox_manager.as_ref(),
                 req,
             )
-            .await
+            .await?;
+        if let Some(scope) = bound.pending.workflow_proposal {
+            let channel_id = Uuid::parse_str(bound.pending.channel_id.trim()).map_err(|_| {
+                crate::job_events::JobBindError::Failed(
+                    "verified job bind had invalid channel_id UUID".to_owned(),
+                )
+            })?;
+            let assignment = order_up_core::workflow_proposals::WorkflowProposalAssignment {
+                run_id: bound.pending.run_id,
+                attempt: bound.pending.attempt.to_string(),
+                target_id: scope.target_id,
+                kitchen_id: bound.pending.kitchen_id,
+                session_id: bound.pending.session,
+                agent_pubkey: bound.pending.agent_pubkey,
+                channel_id,
+                thread_root: bound.thread_root,
+                repository: scope.repository,
+                base_ref: scope.base_ref,
+                base: scope.base,
+                branch: scope.branch,
+                allowed_paths: scope.allowed_paths,
+                expires_at: scope.expires_at,
+                active: true,
+            };
+            if let Err(err) = self.register_workflow_proposal_assignment(assignment).await {
+                if let (Some(stop), Some(manager)) = (
+                    self.job_binds.cancel(&nonce),
+                    self.direct_sandbox_manager.as_ref(),
+                ) {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(20),
+                        manager.stop_job(&stop),
+                    )
+                    .await;
+                }
+                return Err(crate::job_events::JobBindError::Failed(format!(
+                    "failed to register workflow proposal assignment on thread bind: {err}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Expose the pending job-bind reservation store for integration tests.

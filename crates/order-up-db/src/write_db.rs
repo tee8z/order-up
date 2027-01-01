@@ -3844,6 +3844,26 @@ impl OrderUpWriteDb {
         )
     }
 
+    /// Persists an explicit owner-scoped workflow proposal authorization for `(run_id, attempt)`.
+    #[sole_writer::write(conn, _now)]
+    pub async fn upsert_workflow_proposal_scope(
+        &self,
+        scope: order_up_core::workflow_proposals::WorkflowProposalScope,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::upsert_workflow_proposal_scope(conn, &scope).await?;
+        Ok(())
+    }
+
+    /// Revokes all active workflow proposal scopes and assignments for `run_id`.
+    #[sole_writer::write(conn, _now)]
+    pub async fn revoke_workflow_proposals_for_run(
+        &self,
+        run_id: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::revoke_workflow_proposals_for_run(conn, &run_id).await?;
+        Ok(())
+    }
+
     /// Persists or updates a trusted controller workflow proposal assignment.
     #[sole_writer::write(conn, _now)]
     pub async fn upsert_workflow_proposal_assignment(

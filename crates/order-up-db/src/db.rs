@@ -2162,6 +2162,20 @@ impl OrderUpReadDb {
         res
     }
 
+    /// Reads the explicit owner-scoped workflow proposal authorization for `(run_id, attempt)`.
+    pub async fn get_workflow_proposal_scope(
+        &self,
+        run_id: &str,
+        attempt: &str,
+    ) -> Result<Option<order_up_core::workflow_proposals::WorkflowProposalScope>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::workflow_proposals::get_workflow_proposal_scope(snap.conn(), run_id, attempt)
+                .await;
+        snap.rollback().await;
+        res
+    }
+
     /// Lists chronological audit entries for one workflow proposal (observer role).
     pub async fn list_workflow_proposal_audit(
         &self,

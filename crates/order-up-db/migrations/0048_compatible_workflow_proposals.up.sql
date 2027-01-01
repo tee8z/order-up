@@ -85,3 +85,17 @@ CREATE TABLE workflow_proposal_assignments (
     active INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (run_id, attempt)
 );
+
+CREATE TABLE workflow_proposal_scopes (
+    run_id TEXT NOT NULL,
+    attempt TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    repository TEXT NOT NULL,
+    base_ref TEXT NOT NULL,
+    base TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    allowed_paths_json TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (run_id, attempt)
+);

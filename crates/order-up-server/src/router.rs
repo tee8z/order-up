@@ -267,6 +267,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/operations/{id}", get(api::operation_status))
         .route(
+            "/api/v1/workflow-proposals/scopes",
+            post(api::authorize_workflow_proposal_scope),
+        )
+        .route(
             "/api/v1/workflow-proposals",
             post(api::submit_workflow_proposal),
         )

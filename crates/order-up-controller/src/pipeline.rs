@@ -5484,6 +5484,34 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     profile.repository.clone(),
                     project.clone(),
                 );
+                // Attach an explicit owner-scoped workflow proposal authorization
+                // ONLY when both controller and target opt in AND an active,
+                // non-expired scope exists in DB for this exact `(run_id, attempt)`.
+                // Never infer opt-in from task text or worker input; ordinary jobs
+                // stay completely unchanged.
+                if self.config.workflow_proposals.enabled && profile.workflow_proposals.enabled {
+                    let now_unix = self.db.now().unix_timestamp().max(0) as u64;
+                    if let Ok(Some(scope)) = self
+                        .db
+                        .read_handle()
+                        .get_workflow_proposal_scope(&run.id, &run.attempt.to_string())
+                        .await
+                    {
+                        let expected_branch =
+                            order_up_core::workflow_proposals::expected_branch_for_run(&run.id);
+                        let run_base_opt = run.base.as_deref().map(str::trim);
+                        if scope.active
+                            && now_unix < scope.expires_at
+                            && scope.target_id == run.target_id
+                            && scope.repository == profile.repository
+                            && scope.base_ref == profile.branch
+                            && run_base_opt == Some(scope.base.as_str())
+                            && scope.branch == expected_branch
+                        {
+                            bind = bind.with_workflow_proposal(scope);
+                        }
+                    }
+                }
                 let direct = je.uses_direct_sandbox_manager();
                 if direct {
                     if self.direct_sandbox_manager.is_none() {
@@ -5795,6 +5823,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             return;
         };
         let stop = self.job_binds.cancel(nonce);
+        let _ = self
+            .db
+            .revoke_workflow_proposal_assignment(run.id.clone(), run.attempt.to_string())
+            .await;
         if !direct {
             return;
         }

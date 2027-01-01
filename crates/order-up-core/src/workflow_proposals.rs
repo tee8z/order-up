@@ -1016,6 +1016,27 @@ fn check_timestamps(
     Ok(())
 }
 
+/// Explicit owner-scoped workflow proposal authorization for a specific
+/// `(run_id, attempt)`. Never inferred from task text or worker input.
+/// Attached to `PendingJobBind` at dispatch time and promoted into a full
+/// `WorkflowProposalAssignment` only after `bind_thread` verifies the real
+/// `(agent, channel_id, thread_root)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowProposalScope {
+    pub run_id: String,
+    pub attempt: String,
+    pub target_id: String,
+    pub repository: String,
+    pub base_ref: String,
+    pub base: String,
+    pub branch: String,
+    /// Exact sorted unique paths authorized for this isolated run/attempt.
+    pub allowed_paths: Vec<String>,
+    pub expires_at: u64,
+    pub active: bool,
+}
+
 /// Trusted controller assignment binding an active run/attempt, job session,
 /// agent, channel, thread, base commit, managed branch, and exact owner-approved
 /// path scope before any worker proposal can be accepted.

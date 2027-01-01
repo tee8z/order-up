@@ -1058,6 +1058,282 @@ pub trait GitHub: Send + Sync {
     ) -> AdapterResult<CommitChecksReport> {
         Ok(CommitChecksReport::default())
     }
+
+    /// Read-only lookup of a remote branch ref's current commit OID via GitHub REST API.
+    async fn branch_head_oid(&self, _repository: &str, _branch: &str) -> AdapterResult<String> {
+        Err(AdapterError::unavailable(
+            "read-only branch_head_oid is not supported by this GitHub client",
+        ))
+    }
+
+    /// Read-only inspection of a managed branch's open draft PR and signed head
+    /// commit metadata (parent OIDs, tree OID, signature verification, draft state).
+    async fn inspect_draft_pr_evidence(
+        &self,
+        _repository: &str,
+        _branch: &str,
+        _expected_pr_url: Option<&str>,
+    ) -> AdapterResult<Option<DraftPrForgeEvidence>> {
+        Err(AdapterError::unavailable(
+            "read-only inspect_draft_pr_evidence is not supported by this GitHub client",
+        ))
+    }
+}
+
+/// Independent read-only forge evidence for a candidate draft PR and its head commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftPrForgeEvidence {
+    pub repository: String,
+    pub branch: String,
+    pub base_ref: String,
+    pub head_commit: String,
+    pub head_parents: Vec<String>,
+    pub head_signed: bool,
+    pub head_tree: String,
+    pub is_draft: bool,
+    pub is_open: bool,
+    pub pr_url: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MatchedDraftPr {
+    pub repository: String,
+    pub branch: String,
+    pub base_ref: String,
+    pub head_commit: String,
+    pub is_draft: bool,
+    pub is_open: bool,
+    pub pr_url: String,
+}
+
+fn is_lower_hex40(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn split_safe_repo(repository: &str) -> AdapterResult<(&str, &str)> {
+    let mut parts = repository.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(AdapterError::malformed("invalid repository slug"));
+    };
+    let valid_part = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    if !valid_part(owner) || !valid_part(name) {
+        return Err(AdapterError::malformed("invalid repository slug"));
+    }
+    Ok((owner, name))
+}
+
+pub(crate) fn validate_safe_branch_ref(branch: &str) -> AdapterResult<()> {
+    if branch.is_empty()
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.contains("..")
+        || branch.contains("//")
+        || !branch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
+    {
+        return Err(AdapterError::malformed("invalid branch ref"));
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_query_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_branch_head_oid(raw: &Value) -> AdapterResult<String> {
+    let obj = raw
+        .get("object")
+        .ok_or_else(|| AdapterError::malformed("git ref response missing object"))?;
+    if obj.get("type").and_then(Value::as_str) != Some("commit") {
+        return Err(AdapterError::malformed("git ref object is not a commit"));
+    }
+    let sha = obj
+        .get("sha")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AdapterError::malformed("git ref response missing object.sha"))?;
+    if !is_lower_hex40(sha) {
+        return Err(AdapterError::malformed(
+            "git ref object.sha is not a 40-hex OID",
+        ));
+    }
+    Ok(sha.to_owned())
+}
+
+fn parse_expected_pr_number(repository: &str, expected_pr_url: &str) -> AdapterResult<u64> {
+    let trimmed = expected_pr_url.trim().trim_end_matches('/');
+    let prefix = "https://github.com/";
+    let rest = trimmed.strip_prefix(prefix).ok_or_else(|| {
+        AdapterError::malformed("expected_pr_url is not a canonical GitHub PR URL")
+    })?;
+    let (repo_part, num_part) = rest
+        .rsplit_once("/pull/")
+        .ok_or_else(|| AdapterError::malformed("expected_pr_url missing /pull/<number>"))?;
+    if !repo_part.eq_ignore_ascii_case(repository) {
+        return Err(AdapterError::malformed(
+            "expected_pr_url repository does not match proposal repository",
+        ));
+    }
+    if num_part.is_empty() || !num_part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AdapterError::malformed(
+            "expected_pr_url has non-numeric pull number",
+        ));
+    }
+    let num: u64 = num_part
+        .parse()
+        .map_err(|_| AdapterError::malformed("expected_pr_url pull number overflow"))?;
+    if num == 0 {
+        return Err(AdapterError::malformed(
+            "expected_pr_url pull number must be >= 1",
+        ));
+    }
+    Ok(num)
+}
+
+pub(crate) fn parse_draft_pr_list_match(
+    repository: &str,
+    branch: &str,
+    expected_pr_url: Option<&str>,
+    raw: &Value,
+) -> AdapterResult<Option<MatchedDraftPr>> {
+    let expected_num = match expected_pr_url {
+        Some(url) => Some(parse_expected_pr_number(repository, url)?),
+        None => None,
+    };
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| AdapterError::malformed("GitHub pulls list returned non-array"))?;
+    let mut matches = Vec::new();
+    for pr in arr {
+        let head_repo = pr
+            .get("head")
+            .and_then(|h| h.get("repo"))
+            .and_then(|r| r.get("full_name"))
+            .and_then(Value::as_str);
+        let base_repo = pr
+            .get("base")
+            .and_then(|b| b.get("repo"))
+            .and_then(|r| r.get("full_name"))
+            .and_then(Value::as_str);
+        let head_ref = pr
+            .get("head")
+            .and_then(|h| h.get("ref"))
+            .and_then(Value::as_str);
+        let number = pr.get("number").and_then(Value::as_u64).unwrap_or(0);
+        if !head_repo.is_some_and(|r| r.eq_ignore_ascii_case(repository))
+            || !base_repo.is_some_and(|r| r.eq_ignore_ascii_case(repository))
+            || head_ref != Some(branch)
+            || number == 0
+        {
+            continue;
+        }
+        if let Some(want) = expected_num {
+            if number != want {
+                continue;
+            }
+        }
+        let base_ref = pr
+            .get("base")
+            .and_then(|b| b.get("ref"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| AdapterError::malformed("GitHub PR missing base.ref"))?;
+        let head_commit = pr
+            .get("head")
+            .and_then(|h| h.get("sha"))
+            .and_then(Value::as_str)
+            .filter(|s| is_lower_hex40(s))
+            .ok_or_else(|| AdapterError::malformed("GitHub PR missing valid 40-hex head.sha"))?;
+        let is_draft = pr.get("draft").and_then(Value::as_bool).unwrap_or(false);
+        let is_open = pr.get("state").and_then(Value::as_str) == Some("open");
+        matches.push(MatchedDraftPr {
+            repository: repository.to_owned(),
+            branch: branch.to_owned(),
+            base_ref: base_ref.to_owned(),
+            head_commit: head_commit.to_owned(),
+            is_draft,
+            is_open,
+            pr_url: format!("https://github.com/{repository}/pull/{number}"),
+        });
+    }
+    if matches.is_empty() {
+        return Ok(None);
+    }
+    if matches.len() != 1 {
+        return Err(AdapterError::conflict(
+            None,
+            "multiple open pull requests match the managed branch",
+        ));
+    }
+    Ok(matches.into_iter().next())
+}
+
+pub(crate) fn parse_commit_forge_evidence(
+    matched: MatchedDraftPr,
+    commit_json: &Value,
+) -> AdapterResult<DraftPrForgeEvidence> {
+    if commit_json.get("sha").and_then(Value::as_str) != Some(matched.head_commit.as_str()) {
+        return Err(AdapterError::malformed(
+            "GitHub commit response sha does not match PR head commit",
+        ));
+    }
+    let head_tree = commit_json
+        .get("commit")
+        .and_then(|c| c.get("tree"))
+        .and_then(|t| t.get("sha"))
+        .and_then(Value::as_str)
+        .filter(|s| is_lower_hex40(s))
+        .ok_or_else(|| AdapterError::malformed("GitHub commit missing valid 40-hex tree sha"))?
+        .to_owned();
+    let head_signed = commit_json
+        .get("commit")
+        .and_then(|c| c.get("verification"))
+        .and_then(|v| v.get("verified"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let parents_arr = commit_json
+        .get("parents")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AdapterError::malformed("GitHub commit missing parents array"))?;
+    let mut head_parents = Vec::with_capacity(parents_arr.len());
+    for parent in parents_arr {
+        let sha = parent
+            .get("sha")
+            .and_then(Value::as_str)
+            .filter(|s| is_lower_hex40(s))
+            .ok_or_else(|| {
+                AdapterError::malformed("GitHub commit parent missing valid 40-hex sha")
+            })?;
+        head_parents.push(sha.to_owned());
+    }
+    Ok(DraftPrForgeEvidence {
+        repository: matched.repository,
+        branch: matched.branch,
+        base_ref: matched.base_ref,
+        head_commit: matched.head_commit,
+        head_parents,
+        head_signed,
+        head_tree,
+        is_draft: matched.is_draft,
+        is_open: matched.is_open,
+        pr_url: matched.pr_url,
+    })
 }
 
 pub(crate) fn checked_draft_body(
@@ -5634,6 +5910,58 @@ impl GitHub for GhCliClient {
             Ok(pages)
         })
         .await
+    }
+
+    async fn branch_head_oid(&self, repository: &str, branch: &str) -> AdapterResult<String> {
+        let _ = split_safe_repo(repository)?;
+        validate_safe_branch_ref(branch)?;
+        let raw = self
+            .run_gh_json(
+                vec![
+                    "api".into(),
+                    format!("repos/{repository}/git/ref/heads/{branch}"),
+                ],
+                self.default_timeout,
+                None,
+            )
+            .await?;
+        parse_branch_head_oid(&raw)
+    }
+
+    async fn inspect_draft_pr_evidence(
+        &self,
+        repository: &str,
+        branch: &str,
+        expected_pr_url: Option<&str>,
+    ) -> AdapterResult<Option<DraftPrForgeEvidence>> {
+        let (owner, _) = split_safe_repo(repository)?;
+        validate_safe_branch_ref(branch)?;
+        let head_param = encode_query_component(&format!("{owner}:{branch}"));
+        let pulls = self
+            .run_gh_json(
+                vec![
+                    "api".into(),
+                    format!("repos/{repository}/pulls?state=open&head={head_param}&per_page=10"),
+                ],
+                self.default_timeout,
+                None,
+            )
+            .await?;
+        let Some(matched) = parse_draft_pr_list_match(repository, branch, expected_pr_url, &pulls)?
+        else {
+            return Ok(None);
+        };
+        let commit = self
+            .run_gh_json(
+                vec![
+                    "api".into(),
+                    format!("repos/{repository}/commits/{}", matched.head_commit),
+                ],
+                self.default_timeout,
+                None,
+            )
+            .await?;
+        parse_commit_forge_evidence(matched, &commit).map(Some)
     }
 }
 

@@ -3652,6 +3652,28 @@ fn workflow_now_unix(state: &AppState) -> u64 {
         .max(0) as u64
 }
 
+/// `POST /api/v1/workflow-proposals/scopes` — authorizes an explicit owner-scoped
+/// workflow proposal task for a specific `(run_id, attempt)` before dispatch.
+/// Never inferred from task text or worker input.
+pub async fn authorize_workflow_proposal_scope(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Json(body): Json<
+        order_up_controller::workflow_proposals::AuthorizeWorkflowProposalScopeRequest,
+    >,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return controller_unavailable_response();
+    };
+    match controller
+        .authorize_workflow_proposal_scope(body, workflow_now_unix(&state))
+        .await
+    {
+        Ok(scope) => (StatusCode::CREATED, Json(scope)).into_response(),
+        Err(err) => workflow_proposal_error_response(err),
+    }
+}
+
 /// `POST /api/v1/workflow-proposals` — submits and verifies an isolated workflow
 /// proposal against authoritative controller run/target/base/branch state.
 pub async fn submit_workflow_proposal(

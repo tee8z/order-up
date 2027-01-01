@@ -56,8 +56,19 @@ pub struct PendingJobBind {
     pub project: String,
     pub read_only: bool,
     pub review_pr: Option<DirectReviewPrPin>,
+    /// Optional explicit owner-scoped workflow proposal authorization attached
+    /// ONLY when the controller DB holds an active pre-authorized scope for
+    /// `(run_id, attempt)`. Always `None` for ordinary jobs.
+    pub workflow_proposal: Option<order_up_core::workflow_proposals::WorkflowProposalScope>,
     direct: Option<DirectStart>,
     registered_at: Instant,
+}
+
+/// Verified job-thread binding returned after `bind_thread` succeeds.
+#[derive(Debug, Clone)]
+pub struct BoundJobThread {
+    pub pending: PendingJobBind,
+    pub thread_root: String,
 }
 
 /// Direct sandbox-manager start request held until the bridge reports the real
@@ -99,9 +110,21 @@ impl PendingJobBind {
             project,
             read_only: false,
             review_pr: None,
+            workflow_proposal: None,
             direct: None,
             registered_at: Instant::now(),
         }
+    }
+
+    /// Attach an explicit owner-scoped workflow proposal authorization to this
+    /// pending job reservation so `bind_job_thread` registers the trusted
+    /// assignment once the real `(agent, channel_id, thread_root)` binds.
+    pub fn with_workflow_proposal(
+        mut self,
+        scope: order_up_core::workflow_proposals::WorkflowProposalScope,
+    ) -> Self {
+        self.workflow_proposal = Some(scope);
+        self
     }
 
     /// Mark this reservation as an isolated read-only review job (no write grants),
@@ -283,11 +306,15 @@ impl PendingJobBindStore {
         cfg: &BuzzJobEventsConfig,
         manager: Option<&Arc<dyn DirectSandboxManagerClient>>,
         req: BindThreadRequest,
-    ) -> Result<(), JobBindError> {
+    ) -> Result<BoundJobThread, JobBindError> {
         let mut pending = self.take_verified(&req, Instant::now())?;
         if let Some(DirectStart(start)) = pending.direct.take() {
             let started = start_direct_job(runner, cfg, manager, *start, &req.thread_root).await;
-            return self.finish_direct(&req.nonce, manager, started).await;
+            self.finish_direct(&req.nonce, manager, started).await?;
+            return Ok(BoundJobThread {
+                pending,
+                thread_root: req.thread_root,
+            });
         }
         let attempt_str = pending.attempt.to_string();
         let expanded = expand_job_events_config(cfg);
@@ -310,7 +337,11 @@ impl PendingJobBindStore {
             },
         )
         .await
-        .map_err(|err| JobBindError::Failed(err.to_string()))
+        .map_err(|err| JobBindError::Failed(err.to_string()))?;
+        Ok(BoundJobThread {
+            pending,
+            thread_root: req.thread_root,
+        })
     }
 
     /// Record a started direct sandbox for launch-failure cleanup, or stop it when

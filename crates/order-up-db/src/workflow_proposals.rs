@@ -5,7 +5,7 @@
 use order_up_core::workflow_proposals::{
     ScopeIds, WorkflowCandidateRef, WorkflowProposalActorRole, WorkflowProposalAssignment,
     WorkflowProposalAuditEntry, WorkflowProposalFailureKind, WorkflowProposalRecord,
-    WorkflowProposalState,
+    WorkflowProposalScope, WorkflowProposalState,
 };
 use order_up_core::{OrderUpError, Result};
 use sqlx::{Row, SqliteConnection};
@@ -252,13 +252,109 @@ pub async fn consume_workflow_approval_event(
 
 /// Atomically claims an `approved` workflow proposal for single-flight
 /// publication (`approved -> publishing`) BEFORE any publisher I/O occurs.
-/// Concurrent requests and crash-restarted retries see `rows_affected == 0`
-/// and must never republish.
+/// Rechecks run currency, active trusted assignment, expiry, and exact allowed
+/// paths inside the same SQLite write transaction so concurrent requests,
+/// revocations, drift, and crash-restarted retries can never republish.
 pub async fn claim_workflow_proposal_for_publish(
     conn: &mut SqliteConnection,
     proposal_id: &str,
     claimed_at: u64,
 ) -> Result<ClaimPublishOutcome> {
+    let prop = sqlx::query(
+        "SELECT
+            state, approved_event_id, run_id, attempt, target_id, kitchen, session,
+            agent_pubkey, channel_id, thread_root, repository, base_ref, base, branch,
+            paths_json, expires_at
+         FROM workflow_proposals
+         WHERE proposal_id = ?",
+    )
+    .bind(proposal_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+
+    let Some(prop) = prop else {
+        return Ok(ClaimPublishOutcome::AlreadyClaimedOrNotApproved);
+    };
+    let state: String = prop.get("state");
+    let approved_event_id: Option<String> = prop.get("approved_event_id");
+    let expires_at = prop.get::<i64, _>("expires_at").max(0) as u64;
+    if state != WorkflowProposalState::Approved.as_str()
+        || approved_event_id.is_none()
+        || claimed_at >= expires_at
+    {
+        return Ok(ClaimPublishOutcome::AlreadyClaimedOrNotApproved);
+    }
+
+    let run_id: String = prop.get("run_id");
+    let attempt: String = prop.get("attempt");
+    let target_id: String = prop.get("target_id");
+    let kitchen: String = prop.get("kitchen");
+    let session: String = prop.get("session");
+    let agent_pubkey: String = prop.get("agent_pubkey");
+    let channel_raw: String = prop.get("channel_id");
+    let Ok(channel_id) = Uuid::parse_str(&channel_raw) else {
+        return Ok(ClaimPublishOutcome::AlreadyClaimedOrNotApproved);
+    };
+    let thread_root: String = prop.get("thread_root");
+    let repository: String = prop.get("repository");
+    let base_ref: String = prop.get("base_ref");
+    let base: String = prop.get("base");
+    let branch: String = prop.get("branch");
+    let paths_json: String = prop.get("paths_json");
+    let Ok(paths): std::result::Result<Vec<String>, _> = serde_json::from_str(&paths_json) else {
+        return Ok(ClaimPublishOutcome::AlreadyClaimedOrNotApproved);
+    };
+
+    // Recheck authoritative run currency inside the claim transaction when present.
+    if let Some(run_row) = sqlx::query(
+        "SELECT stage, cancel, attempt, base
+         FROM runs
+         WHERE id = ?",
+    )
+    .bind(&run_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?
+    {
+        let run_stage: String = run_row.get("stage");
+        let run_cancel: i64 = run_row.get("cancel");
+        let run_attempt: i64 = run_row.get("attempt");
+        let run_base: Option<String> = run_row.get("base");
+        if run_cancel != 0
+            || matches!(run_stage.as_str(), "cancelled" | "closed")
+            || run_attempt.to_string() != attempt
+            || run_base.as_deref().map(str::trim) != Some(base.as_str())
+        {
+            return Ok(ClaimPublishOutcome::AlreadyClaimedOrNotApproved);
+        }
+    }
+
+    // Recheck active trusted assignment currency and exact allowed paths atomically.
+    let Some(assignment) = get_workflow_proposal_assignment(conn, &run_id, &attempt).await? else {
+        return Ok(ClaimPublishOutcome::AlreadyClaimedOrNotApproved);
+    };
+    let paths_allowed = !paths.is_empty()
+        && paths
+            .iter()
+            .all(|p| assignment.allowed_paths.iter().any(|allowed| allowed == p));
+    if !assignment.active
+        || claimed_at >= assignment.expires_at
+        || assignment.target_id != target_id
+        || assignment.kitchen_id != kitchen
+        || assignment.session_id != session
+        || assignment.agent_pubkey != agent_pubkey
+        || assignment.channel_id != channel_id
+        || assignment.thread_root != thread_root
+        || assignment.repository != repository
+        || assignment.base_ref != base_ref
+        || assignment.base != base
+        || assignment.branch != branch
+        || !paths_allowed
+    {
+        return Ok(ClaimPublishOutcome::AlreadyClaimedOrNotApproved);
+    }
+
     let updated = sqlx::query(
         "UPDATE workflow_proposals
          SET state = ?
@@ -291,14 +387,139 @@ pub async fn claim_workflow_proposal_for_publish(
     Ok(ClaimPublishOutcome::Claimed)
 }
 
+/// Records an explicit owner-scoped workflow proposal authorization for `(run_id, attempt)`.
+/// Revokes any prior attempt's active scope for the same `run_id`.
+pub async fn upsert_workflow_proposal_scope(
+    conn: &mut SqliteConnection,
+    scope: &WorkflowProposalScope,
+) -> Result<()> {
+    let paths_json = serde_json::to_string(&scope.allowed_paths)
+        .map_err(|e| OrderUpError::InvalidData(format!("encode scope allowed_paths: {e}")))?;
+    sqlx::query(
+        "UPDATE workflow_proposal_scopes
+         SET active = 0
+         WHERE run_id = ? AND attempt != ?",
+    )
+    .bind(&scope.run_id)
+    .bind(&scope.attempt)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    sqlx::query(
+        "INSERT INTO workflow_proposal_scopes (
+            run_id, attempt, target_id, repository, base_ref, base, branch,
+            allowed_paths_json, expires_at, active
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(run_id, attempt) DO UPDATE SET
+            target_id = excluded.target_id,
+            repository = excluded.repository,
+            base_ref = excluded.base_ref,
+            base = excluded.base,
+            branch = excluded.branch,
+            allowed_paths_json = excluded.allowed_paths_json,
+            expires_at = excluded.expires_at,
+            active = excluded.active",
+    )
+    .bind(&scope.run_id)
+    .bind(&scope.attempt)
+    .bind(&scope.target_id)
+    .bind(&scope.repository)
+    .bind(&scope.base_ref)
+    .bind(&scope.base)
+    .bind(&scope.branch)
+    .bind(&paths_json)
+    .bind(scope.expires_at as i64)
+    .bind(i64::from(scope.active))
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    Ok(())
+}
+
+/// Reads the explicit owner-scoped workflow proposal authorization for `(run_id, attempt)`.
+pub async fn get_workflow_proposal_scope(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: &str,
+) -> Result<Option<WorkflowProposalScope>> {
+    let row = sqlx::query(
+        "SELECT
+            run_id, attempt, target_id, repository, base_ref, base, branch,
+            allowed_paths_json, expires_at, active
+         FROM workflow_proposal_scopes
+         WHERE run_id = ? AND attempt = ?",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let paths_json: String = row.get("allowed_paths_json");
+    let allowed_paths: Vec<String> = serde_json::from_str(&paths_json)
+        .map_err(|e| OrderUpError::InvalidData(format!("invalid scope allowed_paths_json: {e}")))?;
+    Ok(Some(WorkflowProposalScope {
+        run_id: row.get("run_id"),
+        attempt: row.get("attempt"),
+        target_id: row.get("target_id"),
+        repository: row.get("repository"),
+        base_ref: row.get("base_ref"),
+        base: row.get("base"),
+        branch: row.get("branch"),
+        allowed_paths,
+        expires_at: row.get::<i64, _>("expires_at").max(0) as u64,
+        active: row.get::<i64, _>("active") != 0,
+    }))
+}
+
+/// Revokes all active workflow proposal scopes and assignments for `run_id`
+/// (called atomically on run cancellation, closure/replacement, or retry).
+pub async fn revoke_workflow_proposals_for_run(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE workflow_proposal_scopes
+         SET active = 0
+         WHERE run_id = ? AND active != 0",
+    )
+    .bind(run_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    sqlx::query(
+        "UPDATE workflow_proposal_assignments
+         SET active = 0
+         WHERE run_id = ? AND active != 0",
+    )
+    .bind(run_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    Ok(())
+}
+
 /// Records a trusted controller assignment binding a run/attempt, session,
 /// agent, channel, thread, base, branch, and exact allowed paths.
+/// Automatically revokes any prior attempt's active assignment for `run_id`.
 pub async fn upsert_workflow_proposal_assignment(
     conn: &mut SqliteConnection,
     assignment: &WorkflowProposalAssignment,
 ) -> Result<()> {
     let paths_json = serde_json::to_string(&assignment.allowed_paths)
         .map_err(|e| OrderUpError::InvalidData(format!("encode assignment allowed_paths: {e}")))?;
+    sqlx::query(
+        "UPDATE workflow_proposal_assignments
+         SET active = 0
+         WHERE run_id = ? AND attempt != ?",
+    )
+    .bind(&assignment.run_id)
+    .bind(&assignment.attempt)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
     sqlx::query(
         "INSERT INTO workflow_proposal_assignments (
             run_id, attempt, target_id, kitchen_id, session_id, agent_pubkey,
@@ -410,27 +631,36 @@ pub async fn get_workflow_proposal_assignment(
     }))
 }
 
-/// Records successful signed draft publication while preserving the candidate ref.
+/// Atomically records successful signed draft publication (`publishing -> published`)
+/// while preserving the candidate ref.
 pub async fn mark_workflow_proposal_published(
     conn: &mut SqliteConnection,
     proposal_id: &str,
     published_head: &str,
     published_pr_url: &str,
     published_at: u64,
-) -> Result<()> {
-    sqlx::query(
+) -> Result<bool> {
+    let updated = sqlx::query(
         "UPDATE workflow_proposals
          SET state = ?, published_head = ?, published_pr_url = ?,
              last_failure_kind = NULL, last_failure_summary = NULL
-         WHERE proposal_id = ?",
+         WHERE proposal_id = ?
+           AND state = ?
+           AND approved_event_id IS NOT NULL",
     )
     .bind(WorkflowProposalState::Published.as_str())
     .bind(published_head)
     .bind(published_pr_url)
     .bind(proposal_id)
+    .bind(WorkflowProposalState::Publishing.as_str())
     .execute(&mut *conn)
     .await
-    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    .map_err(|e| OrderUpError::Database(e.to_string()))?
+    .rows_affected();
+
+    if updated == 0 {
+        return Ok(false);
+    }
 
     append_audit_entry(
         conn,
@@ -445,12 +675,13 @@ pub async fn mark_workflow_proposal_published(
         published_at,
     )
     .await?;
-    Ok(())
+    Ok(true)
 }
 
-/// Records a typed failure (`policy`, `permission`, `sign`, `push`, `pull_request`)
+/// Atomically records a typed failure (`policy`, `permission`, `sign`, `push`, `pull_request`)
 /// while retaining `candidate_ref`, `candidate_tree`, `patch_sha256`, `retained_patch`,
-/// and any already-pushed `published_head` for recoverability.
+/// and any already-pushed `published_head` for recoverability. Never clobbers a
+/// `published` proposal.
 pub async fn record_workflow_proposal_failure(
     conn: &mut SqliteConnection,
     proposal_id: &str,
@@ -459,24 +690,31 @@ pub async fn record_workflow_proposal_failure(
     summary: &str,
     partial_published_head: Option<&str>,
     failed_at: u64,
-) -> Result<()> {
+) -> Result<bool> {
     let clipped = clip_summary(summary);
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE workflow_proposals
          SET state = ?,
              published_head = COALESCE(?, published_head),
              last_failure_kind = ?,
              last_failure_summary = ?
-         WHERE proposal_id = ?",
+         WHERE proposal_id = ?
+           AND state != ?",
     )
     .bind(WorkflowProposalState::Failed.as_str())
     .bind(partial_published_head)
     .bind(failure_kind.as_str())
     .bind(&clipped)
     .bind(proposal_id)
+    .bind(WorkflowProposalState::Published.as_str())
     .execute(&mut *conn)
     .await
-    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    .map_err(|e| OrderUpError::Database(e.to_string()))?
+    .rows_affected();
+
+    if updated == 0 {
+        return Ok(false);
+    }
 
     append_audit_entry(
         conn,
@@ -488,12 +726,12 @@ pub async fn record_workflow_proposal_failure(
         failed_at,
     )
     .await?;
-    Ok(())
+    Ok(true)
 }
 
-/// Records an ambiguous publisher outcome (`publish_uncertain`) while keeping
-/// the single-use approval durably consumed and preserving candidate + pushed head
-/// for safe reconciliation.
+/// Atomically records an ambiguous publisher outcome (`publishing -> publish_uncertain`)
+/// while keeping the single-use approval durably consumed and preserving candidate +
+/// pushed head for safe reconciliation.
 pub async fn record_workflow_proposal_ambiguous_publish(
     conn: &mut SqliteConnection,
     proposal_id: &str,
@@ -501,24 +739,31 @@ pub async fn record_workflow_proposal_ambiguous_publish(
     summary: &str,
     partial_published_head: Option<&str>,
     recorded_at: u64,
-) -> Result<()> {
+) -> Result<bool> {
     let clipped = clip_summary(summary);
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE workflow_proposals
          SET state = ?,
              published_head = COALESCE(?, published_head),
              last_failure_kind = ?,
              last_failure_summary = ?
-         WHERE proposal_id = ?",
+         WHERE proposal_id = ?
+           AND state = ?",
     )
     .bind(WorkflowProposalState::PublishUncertain.as_str())
     .bind(partial_published_head)
     .bind(failure_kind.as_str())
     .bind(&clipped)
     .bind(proposal_id)
+    .bind(WorkflowProposalState::Publishing.as_str())
     .execute(&mut *conn)
     .await
-    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    .map_err(|e| OrderUpError::Database(e.to_string()))?
+    .rows_affected();
+
+    if updated == 0 {
+        return Ok(false);
+    }
 
     append_audit_entry(
         conn,
@@ -530,7 +775,7 @@ pub async fn record_workflow_proposal_ambiguous_publish(
         recorded_at,
     )
     .await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Reconciles an ambiguous or partially pushed workflow proposal once the

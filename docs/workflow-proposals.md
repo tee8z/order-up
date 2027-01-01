@@ -53,6 +53,9 @@ Interoperability fixtures:
 Authenticated controller endpoints (guarded by `x-order-up-local` and
 `x-order-up-token`, disabled by default):
 
+- `POST /api/v1/workflow-proposals/scopes`: records an explicit owner-scoped
+  authorization for `(run_id, attempt, base, allowed_paths, expires_at)`. Never
+  inferred from task text or worker input.
 - `POST /api/v1/workflow-proposals`: binds authoritative run, active attempt,
   trusted assignment, target, base, managed branch, and exact allowed paths;
   supports private artifact intake (`artifact_ref`) and verifies candidate.
@@ -61,11 +64,40 @@ Authenticated controller endpoints (guarded by `x-order-up-local` and
 - `POST /api/v1/workflow-proposals/{id}/approve`: verifies and durably consumes
   an authentic post-proposal owner-signed `kind: 24212` v2 event once.
 - `POST /api/v1/workflow-proposals/{id}/handoff`: rechecks active attempt,
-  assignment, expiry, and current remote base, atomically claims
+  assignment, allowed paths, expiry, and current remote base, atomically claims
   `approved -> publishing`, and hands off to the trusted publisher peer.
 - `POST /api/v1/workflow-proposals/{id}/reconcile`: reconciles `publishing`,
   `publish_uncertain`, or `failed` proposals using independent read-only forge
-  evidence (never trusting caller-provided URL or OID alone).
+  evidence (exact parent OID, tree OID, signed head, branch, draft, canonical PR).
+
+During hosted coder dispatch, an active owner-scoped grant attaches to
+`PendingJobBind`. Ordinary jobs receive no workflow scope and remain unchanged.
+After `bind_job_thread` verifies the real `(agent, channel_id, thread_root)`,
+the controller registers the bound `WorkflowProposalAssignment`. Cancellation,
+closure, replacement, retry, or launch withdrawal revokes active scopes and
+assignments atomically.
+
+## Production Adapters and Private Artifact Handoff
+
+`Controller::new` wires concrete read-only GitHub adapters by default:
+
+- `GitHubRemoteBaseChecker`: reads `GET /repos/{repo}/git/ref/heads/{base_ref}`.
+- `GitHubReadOnlyForgeEvidence`: reads `GET /repos/{repo}/pulls` and
+  `GET /repos/{repo}/commits/{head}` to verify repo, branch, `base_ref`, draft
+  state, canonical PR URL, signature verification, tree OID, and exact single
+  parent OID against pinned `base`.
+
+Order Up does not yet have a live job-artifact transport from Ghost Kitchen.
+When `workflow_proposals.private_artifact_dir` is explicitly configured (off by
+default), `ControllerPrivateProposalStoreSource` imports Ghost Kitchen `31bf619c`
+`ProposalStore` artifacts read-only from
+`<private_artifact_dir>/<run_id>/<attempt>/<64-hex>.{json,patch}`.
+
+Required external handoff until a trusted artifact transport exists: an external
+controller-trusted delivery process must copy each job's `<64-hex>.json` and
+`<64-hex>.patch` files into that controller-private directory outside any shared
+worker mount. The importer rejects symlinks, path traversal, oversized reads,
+digest mismatches, derived ID mismatches, and out-of-scope paths.
 
 The controller never sends v2 workflow approvals through the worker launcher.
 When `workflow_proposals.publisher_url` or `publisher_token_file` is absent,
