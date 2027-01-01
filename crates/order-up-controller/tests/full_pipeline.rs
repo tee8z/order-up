@@ -12742,6 +12742,7 @@ async fn controller_tick_persists_periodic_cluster_metrics_when_idle() {
                     operating_mode: Some("Running".into()),
                     lifecycle: Some("running".into()),
                     ended_reason: None,
+                    failure_diagnostics: None,
                     checkpoint: None,
                     checkpoint_source: None,
                     pod_name: Some("sb-live-1-pod".into()),
@@ -48732,6 +48733,467 @@ max_removed_tests_per_pr = 5
             }
             other => panic!("expected second OpenedDraftPr after cooldown, got {other:?}"),
         }
+
+        close_writer(h.writer).await;
+    }
+}
+
+mod sandbox_failure_diagnostics_tests {
+    use super::*;
+    use order_up_adapters::cluster::{
+        build_cluster_snapshot, FailureDiagnostics, SandboxControl, SandboxSummary,
+        FAILURE_DIAGNOSTICS_ANNOTATION,
+    };
+
+    struct SnapshotSandboxControl {
+        raw_sandbox: Box<dyn Fn(&str) -> serde_json::Value + Send + Sync>,
+    }
+
+    #[async_trait]
+    impl SandboxControl for SnapshotSandboxControl {
+        async fn stop_sandbox(&self, _: &str) -> AdapterResult<()> {
+            Ok(())
+        }
+        async fn cancel_worker_claim(&self, _: &str) -> AdapterResult<()> {
+            Ok(())
+        }
+        async fn checkpoint_status(&self, session: &str) -> AdapterResult<Option<SandboxSummary>> {
+            let sb = (self.raw_sandbox)(session);
+            let snap = build_cluster_snapshot(
+                "buzz-agent-staging",
+                "2027-01-01T02:00:05Z".into(),
+                &[sb],
+                &[],
+                &[], // Pod already cleaned up
+                &[],
+                None,
+            );
+            Ok(snap.sandboxes.into_iter().next())
+        }
+    }
+
+    fn tombstone(
+        session: &str,
+        generation: &str,
+        initial_pod_uid: Option<&str>,
+        ended_reason: &str,
+        raw_diag: Option<String>,
+    ) -> serde_json::Value {
+        let mut annotations = serde_json::Map::new();
+        annotations.insert(
+            "sandbox.voltage.cloud/job-session-id".into(),
+            json!(session),
+        );
+        annotations.insert("sandbox.voltage.cloud/generation".into(), json!(generation));
+        annotations.insert("sandbox.voltage.cloud/lifecycle".into(), json!("ended"));
+        annotations.insert(
+            "sandbox.voltage.cloud/ended-reason".into(),
+            json!(ended_reason),
+        );
+        if let Some(uid) = initial_pod_uid {
+            annotations.insert("sandbox.voltage.cloud/initial-pod-uid".into(), json!(uid));
+        }
+        if let Some(diag) = raw_diag {
+            annotations.insert(FAILURE_DIAGNOSTICS_ANNOTATION.into(), json!(diag));
+        }
+        json!({
+            "metadata": {
+                "name": "sb-remote-worker",
+                "annotations": annotations,
+            },
+            "spec": { "operatingMode": "Suspended" }
+        })
+    }
+
+    #[tokio::test]
+    async fn sandbox_failure_diagnostics_retained_in_attempt_history_and_user_summary() {
+        let cases: Vec<(&str, serde_json::Value, &str, Option<&str>)> = vec![
+            (
+                "eviction",
+                json!({
+                    "version": 1,
+                    "generation": "gen-evict",
+                    "pod_uid": "pod-evict",
+                    "observed_at": "2027-01-01T02:00:00Z",
+                    "pod_phase": "Failed",
+                    "pod_reason": "Evicted"
+                }),
+                "pod Evicted (phase Failed)",
+                None,
+            ),
+            (
+                "explicit_oom",
+                json!({
+                    "version": 1,
+                    "generation": "gen-oom",
+                    "pod_uid": "pod-oom",
+                    "observed_at": "2027-01-01T02:00:00Z",
+                    "pod_phase": "Failed",
+                    "containers": [{
+                        "name": "agent",
+                        "state": {
+                            "kind": "terminated",
+                            "reason": "OOMKilled",
+                            "exit_code": 137,
+                            "signal": 9,
+                            "finished_at": "2027-01-01T01:59:59Z"
+                        }
+                    }],
+                    "resources": {
+                        "limits": [{
+                            "container": "agent",
+                            "memory": "4Gi",
+                            "cpu": "2"
+                        }]
+                    }
+                }),
+                "OOMKilled (exit 137, signal 9); pod phase Failed; limit agent mem 4Gi/cpu 2",
+                Some("usage"),
+            ),
+            (
+                "exit_137_without_oom",
+                json!({
+                    "version": 1,
+                    "generation": "gen-137",
+                    "pod_uid": "pod-137",
+                    "observed_at": "2027-01-01T02:00:00Z",
+                    "pod_phase": "Failed",
+                    "containers": [{
+                        "name": "agent",
+                        "state": {
+                            "kind": "terminated",
+                            "reason": "Error",
+                            "exit_code": 137,
+                            "signal": 9
+                        }
+                    }]
+                }),
+                "Error (exit 137, signal 9); pod phase Failed",
+                Some("OOM"),
+            ),
+            (
+                "tools_sidecar",
+                json!({
+                    "version": 1,
+                    "generation": "gen-tools",
+                    "pod_uid": "pod-tools",
+                    "observed_at": "2027-01-01T02:00:00Z",
+                    "pod_phase": "Running",
+                    "containers": [{
+                        "name": "tools",
+                        "restart_count": 3,
+                        "state": {
+                            "kind": "waiting",
+                            "reason": "CrashLoopBackOff",
+                            "last_terminated": {
+                                "reason": "Error",
+                                "exit_code": 137,
+                                "signal": 9,
+                                "from_last_state": true
+                            }
+                        }
+                    }]
+                }),
+                "tools: CrashLoopBackOff (last: Error, exit 137, signal 9); pod phase Running",
+                Some("OOM"),
+            ),
+        ];
+
+        for (label, diag_json, expected_cause, forbidden_substring) in cases {
+            let h = setup_harness_with_config(
+                CoderBehavior::AwaitStartup,
+                MockVerifier::new(true),
+                None,
+                1,
+                1,
+                0,
+                |cfg| {
+                    cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+                },
+            )
+            .await;
+            *h.paseo.coder_status_override.lock().unwrap() = Some("running".into());
+            let queued = h
+                .controller
+                .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+                .await
+                .unwrap();
+            let id = queued["run_id"].as_str().unwrap().to_owned();
+
+            let gen = diag_json["generation"].as_str().unwrap().to_owned();
+            let pod_uid = diag_json["pod_uid"].as_str().unwrap().to_owned();
+            let raw_diag = diag_json.to_string();
+            let sc = Arc::new(SnapshotSandboxControl {
+                raw_sandbox: Box::new(move |sess| {
+                    tombstone(sess, &gen, Some(&pod_uid), "failed", Some(raw_diag.clone()))
+                }),
+            });
+            let h = restart_with_sandbox(h, Some(sc)).await;
+
+            // Tick 1: claim and launch remote coder.
+            h.controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            // Tick 2: reconcile failed tombstone after Pod cleanup.
+            h.controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+
+            let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+            assert_eq!(run.stage, "needs_you", "{label}: {}", run.summary);
+            assert_eq!(
+                run.attempt, 1,
+                "{label}: must not auto-retry failed sandbox"
+            );
+            assert!(
+                run.summary.contains(expected_cause),
+                "{label}: summary `{}` missing `{expected_cause}`",
+                run.summary
+            );
+            if let Some(forbidden) = forbidden_substring {
+                assert!(
+                    !run.summary.contains(forbidden),
+                    "{label}: summary `{}` must not contain `{forbidden}`",
+                    run.summary
+                );
+            }
+
+            let events =
+                h.db.read_handle()
+                    .list_attempt_events(&id, Some(1), 50)
+                    .await
+                    .unwrap();
+            let diag_ev = events
+                .iter()
+                .find(|ev| {
+                    ev.source == "sandbox" && ev.tool_name.as_deref() == Some("failure_diagnostics")
+                })
+                .unwrap_or_else(|| panic!("{label}: missing sandbox/failure_diagnostics event"));
+            let stored: FailureDiagnostics = serde_json::from_str(&diag_ev.summary)
+                .unwrap_or_else(|e| panic!("{label}: invalid stored JSON: {e}"));
+            assert_eq!(stored.version, 1);
+            assert_eq!(stored.summary_detail().as_deref(), Some(expected_cause));
+
+            close_writer(h.writer).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_failure_diagnostics_fallback_for_legacy_stale_and_malformed_data() {
+        let cases: Vec<(&str, Option<String>)> = vec![
+            ("legacy_missing", None),
+            (
+                "stale_generation",
+                Some(
+                    json!({
+                        "version": 1,
+                        "generation": "gen-stale",
+                        "pod_uid": "pod-current",
+                        "observed_at": "2027-01-01T02:00:00Z",
+                        "pod_phase": "Failed",
+                        "pod_reason": "Evicted"
+                    })
+                    .to_string(),
+                ),
+            ),
+            (
+                "mismatched_pod_uid",
+                Some(
+                    json!({
+                        "version": 1,
+                        "generation": "gen-current",
+                        "pod_uid": "pod-old",
+                        "observed_at": "2027-01-01T02:00:00Z",
+                        "pod_phase": "Failed",
+                        "pod_reason": "Evicted"
+                    })
+                    .to_string(),
+                ),
+            ),
+            (
+                "malformed_extra_field",
+                Some(
+                    json!({
+                        "version": 1,
+                        "generation": "gen-current",
+                        "pod_uid": "pod-current",
+                        "observed_at": "2027-01-01T02:00:00Z",
+                        "pod_phase": "Failed",
+                        "raw_message": "SECRET_TOKEN=leaked"
+                    })
+                    .to_string(),
+                ),
+            ),
+        ];
+
+        for (label, raw_diag) in cases {
+            let h = setup_harness_with_config(
+                CoderBehavior::AwaitStartup,
+                MockVerifier::new(true),
+                None,
+                1,
+                1,
+                0,
+                |cfg| {
+                    cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+                },
+            )
+            .await;
+            *h.paseo.coder_status_override.lock().unwrap() = Some("running".into());
+            let queued = h
+                .controller
+                .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+                .await
+                .unwrap();
+            let id = queued["run_id"].as_str().unwrap().to_owned();
+
+            let sc = Arc::new(SnapshotSandboxControl {
+                raw_sandbox: Box::new(move |sess| {
+                    tombstone(
+                        sess,
+                        "gen-current",
+                        Some("pod-current"),
+                        "failed",
+                        raw_diag.clone(),
+                    )
+                }),
+            });
+            let h = restart_with_sandbox(h, Some(sc)).await;
+
+            h.controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            h.controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+
+            let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+            assert_eq!(run.stage, "needs_you", "{label}: {}", run.summary);
+            assert!(
+                run.summary
+                    .contains("failed or ended prematurely (reason=failed, pod_phase=unknown"),
+                "{label}: expected fallback summary, got `{}`",
+                run.summary
+            );
+            assert!(
+                !run.summary.contains("SECRET_TOKEN"),
+                "{label}: leaked raw secret"
+            );
+
+            let events =
+                h.db.read_handle()
+                    .list_attempt_events(&id, Some(1), 50)
+                    .await
+                    .unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|ev| ev.tool_name.as_deref() == Some("failure_diagnostics")),
+                "{label}: invalid/stale diagnostics must not be retained"
+            );
+
+            close_writer(h.writer).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn late_sandbox_failure_notice_never_regresses_completed_run() {
+        let h = setup_harness_with_config(
+            CoderBehavior::AwaitStartup,
+            MockVerifier::new(true),
+            None,
+            1,
+            1,
+            0,
+            |cfg| {
+                cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+            },
+        )
+        .await;
+        let queued = h
+            .controller
+            .handle_rpc(json!({"action":"queue","issue_id":92,"seq":1,"target_id":"demo"}))
+            .await
+            .unwrap();
+        let id = queued["run_id"].as_str().unwrap().to_owned();
+
+        // Prepare a valid pushed commit on the remote repo so remote_candidate advances cleanly.
+        let base = git_stdout(&h.bare_repo, &["rev-parse", "refs/heads/main"]);
+        let head = push_file_commit(
+            &h.bare_repo,
+            "order-up/issue-92",
+            Some(&base),
+            "late-notice.txt",
+            "done\n",
+            "feat: complete work",
+        );
+
+        let late_diag = json!({
+            "version": 1,
+            "generation": "gen-late",
+            "pod_uid": "pod-late",
+            "observed_at": "2027-01-01T02:05:00Z",
+            "pod_phase": "Failed",
+            "pod_reason": "Evicted"
+        })
+        .to_string();
+        let sc = Arc::new(SnapshotSandboxControl {
+            raw_sandbox: Box::new(move |sess| {
+                tombstone(
+                    sess,
+                    "gen-late",
+                    Some("pod-late"),
+                    "failed",
+                    Some(late_diag.clone()),
+                )
+            }),
+        });
+        let h = restart_with_sandbox(h, Some(sc)).await;
+
+        // Remote coder completes and reports its candidate (`status = "idle"`),
+        // even though the Sandbox later ended with an Evicted tombstone.
+        *h.paseo.coder_status_override.lock().unwrap() = Some("idle".into());
+        *h.paseo.remote_candidate.lock().unwrap() =
+            Some(order_up_adapters::paseo::RemoteCandidateRef {
+                head: head.clone(),
+                branch: "order-up/issue-92".into(),
+                pr_url: None,
+            });
+
+        // Tick 1: claim and launch remote coder.
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        // Tick 2: observe completed idle remote candidate despite late failed tombstone.
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+
+        let after_complete = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+        assert_ne!(
+            after_complete.stage, "needs_you",
+            "late tombstone must not regress completed run: {}",
+            after_complete.summary
+        );
+        assert_ne!(after_complete.stage, "coding");
+
+        // Tick 3: another controller tick while the late failed tombstone is still visible.
+        h.controller
+            .run_tick(CancellationToken::new(), true)
+            .await
+            .unwrap();
+        let after_later_tick = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+        assert_ne!(
+            after_later_tick.stage, "needs_you",
+            "late notice on later tick must not regress completed run: {}",
+            after_later_tick.summary
+        );
 
         close_writer(h.writer).await;
     }

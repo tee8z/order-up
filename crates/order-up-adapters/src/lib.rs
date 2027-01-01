@@ -14,6 +14,7 @@
 
 pub mod buzz;
 pub mod cluster;
+pub mod cluster_diagnostics;
 pub mod command;
 pub mod error;
 pub mod git;

@@ -29,6 +29,13 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use url::Url;
 
+use crate::cluster_diagnostics::is_valid_identifier;
+pub use crate::cluster_diagnostics::{
+    ContainerDiagnostics, ContainerFailureState, ContainerResourceLimits, DiagnosticPodPhase,
+    FailureDiagnostics, ResourceDiagnostics, ResourceUsageSample, TerminatedDiagnostics,
+    WaitingDiagnostics, FAILURE_DIAGNOSTICS_ANNOTATION, FAILURE_DIAGNOSTICS_VERSION,
+    MAX_DIAGNOSTIC_CONTAINERS, MAX_FAILURE_DETAIL_CHARS, MAX_FAILURE_DIAGNOSTICS_BYTES,
+};
 use crate::error::{bounded_utf8_tail, AdapterError, AdapterResult};
 use crate::verifier::{SandboxPoll, SandboxResult, SandboxTask};
 use order_up_core::sandbox::{SandboxCreate, SandboxPlacement};
@@ -151,6 +158,9 @@ pub struct SandboxSummary {
     pub lifecycle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_reason: Option<String>,
+    /// Validated Ghost Kitchen v1 failure diagnostics preserved across Pod cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_diagnostics: Option<FailureDiagnostics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,6 +207,13 @@ impl SandboxSummary {
             return false;
         }
         if self.agent_started == Some(false) && self.fatal_failure_reason().is_some() {
+            return true;
+        }
+        if self
+            .failure_diagnostics
+            .as_ref()
+            .is_some_and(FailureDiagnostics::has_provisioning_waiting_failure)
+        {
             return true;
         }
         [self.ended_reason.as_deref(), self.waiting_reason.as_deref()]
@@ -275,6 +292,41 @@ impl SandboxSummary {
             }
         }
         None
+    }
+
+    /// Returns validated v1 failure diagnostics only when this Sandbox is bound
+    /// to `expected_job_session` and the diagnostics pass all schema invariants.
+    pub fn failure_diagnostics_for_session(
+        &self,
+        expected_job_session: &str,
+    ) -> Option<&FailureDiagnostics> {
+        if !is_valid_identifier(expected_job_session)
+            || self.session_id.as_deref() != Some(expected_job_session)
+        {
+            return None;
+        }
+        self.failure_diagnostics
+            .as_ref()
+            .filter(|diag| diag.is_valid())
+    }
+
+    /// Returns a concise, sanitized user-visible failure cause derived from
+    /// validated v1 failure diagnostics for `expected_job_session`.
+    pub fn concise_failure_cause_for_session(&self, expected_job_session: &str) -> Option<String> {
+        self.failure_diagnostics_for_session(expected_job_session)
+            .and_then(FailureDiagnostics::summary_detail)
+    }
+
+    /// Observed Pod phase from the live Pod when still present, falling back to
+    /// the preserved `pod_phase` inside validated failure diagnostics after Pod cleanup.
+    pub fn effective_pod_phase(&self) -> Option<&str> {
+        self.pod_phase.as_deref().or_else(|| {
+            self.failure_diagnostics
+                .as_ref()
+                .filter(|d| d.is_valid())
+                .and_then(|d| d.pod_phase)
+                .map(DiagnosticPodPhase::as_str)
+        })
     }
 }
 
@@ -1555,6 +1607,12 @@ pub fn build_cluster_snapshot(
     )
 }
 
+fn sandbox_voltage_annotation<'a>(sb: &'a Value, suffix: &str) -> Option<&'a str> {
+    sb.pointer("/metadata/annotations")?
+        .get(format!("sandbox.voltage.cloud/{suffix}").as_str())
+        .and_then(Value::as_str)
+}
+
 fn sandbox_annotation<'a>(sb: &'a Value, suffix: &str) -> Option<&'a str> {
     let annotations = sb.pointer("/metadata/annotations")?;
     annotations
@@ -1869,6 +1927,41 @@ pub fn build_cluster_snapshot_with_metrics(
             .and_then(|name| pod_usage_by_name.get(name).copied())
             .map_or((None, None), |(cpu, mem)| (Some(cpu), Some(mem)));
 
+        let ended_reason = sandbox_annotation(sb, "ended-reason").map(ToOwned::to_owned);
+        let job_session_id =
+            sandbox_voltage_annotation(sb, "job-session-id").filter(|id| is_valid_identifier(id));
+        let failed_or_lost = ended_reason.as_deref() != Some("completed")
+            && pod_phase.as_deref() != Some("Succeeded")
+            && (matches!(
+                ended_reason.as_deref(),
+                Some("failed" | "binding-failed" | "lost")
+            ) || matches!(pod_phase.as_deref(), Some("Failed" | "Unknown"))
+                || (container_state.as_deref() == Some("terminated")
+                    && waiting_reason.as_deref() != Some("Completed"))
+                || (container_state.as_deref() == Some("waiting")
+                    && matches!(
+                        waiting_reason.as_deref(),
+                        Some(
+                            "CrashLoopBackOff"
+                                | "ImagePullBackOff"
+                                | "ErrImagePull"
+                                | "CreateContainerConfigError"
+                                | "CreateContainerError"
+                                | "InvalidImageName"
+                        )
+                    )));
+        let failure_diagnostics = if job_session_id.is_some() && failed_or_lost {
+            sandbox_voltage_annotation(sb, "failure-diagnostics").and_then(|raw| {
+                FailureDiagnostics::parse_bound(
+                    raw,
+                    sandbox_voltage_annotation(sb, "generation"),
+                    sandbox_voltage_annotation(sb, "initial-pod-uid"),
+                )
+            })
+        } else {
+            None
+        };
+
         sandboxes.push(SandboxSummary {
             name: name.to_owned(),
             session_id: sandbox_annotation(sb, "job-session-id")
@@ -1882,7 +1975,8 @@ pub fn build_cluster_snapshot_with_metrics(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
             lifecycle: sandbox_annotation(sb, "lifecycle").map(ToOwned::to_owned),
-            ended_reason: sandbox_annotation(sb, "ended-reason").map(ToOwned::to_owned),
+            ended_reason,
+            failure_diagnostics,
             checkpoint: sandbox_annotation(sb, "checkpoint").map(ToOwned::to_owned),
             checkpoint_source: checkpoint_source.map(ToOwned::to_owned),
             pod_name,
