@@ -5792,16 +5792,44 @@ impl Controller {
     /// without blocking on Lific or fresh Paseo model-catalog subprocesses.
     pub async fn providers_snapshot(&self, refresh: bool) -> Value {
         let policy = self.deps.config.load_agent_policy();
-        let stored_agents = self.deps.db.setting_value("agents").await.ok().flatten();
-        let prefs = policy.effective_preferences(stored_agents.as_ref());
+        let stored_agents = self
+            .deps
+            .db
+            .setting_typed(&order_up_core::settings::AGENTS)
+            .await;
+        let prefs = policy
+            .effective_preferences_typed(stored_agents.as_ref().ok().and_then(Option::as_ref));
         let agents = self
             .enriched_agents_json_with_mode(&policy, &prefs, refresh, refresh)
             .await;
         // Reuse the provider list just cached above while refreshing Paseo usage when asked.
         let conn_snap = self.build_connections_snapshot(false, refresh).await;
         let health = self.health().await;
+        // The worker policy omits unenrolled providers and marks policy entries
+        // as isolated. Neither tells an interactive client that a meter is clear.
+        let mut interactive_cooldowns = BTreeMap::new();
+        let now = self.deps.db.now().unix_timestamp() as f64;
+        if let (ProviderHostMode::LocalBuilder, Ok(stored)) = (conn_snap.host_mode, stored_agents) {
+            for provider in ["codex", "claude"] {
+                let key = order_up_core::settings::provider_cooldown_key(provider);
+                let status = if stored
+                    .as_ref()
+                    .is_some_and(|s| s.disabled.iter().any(|p| p == provider))
+                {
+                    "disabled"
+                } else {
+                    match self.deps.db.setting_typed(&key).await {
+                        Ok(Some(cooldown)) if cooldown.is_active_at(now) => "active",
+                        Ok(_) => "clear",
+                        Err(_) => "unknown",
+                    }
+                };
+                interactive_cooldowns.insert(provider, status);
+            }
+        }
         json!({
             "observed_at": conn_snap.observed_at,
+            "interactive_cooldowns": interactive_cooldowns,
             "read_only": false,
             "host_mode": conn_snap.host_mode,
             "usage_stale": conn_snap.usage_stale,

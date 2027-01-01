@@ -1,6 +1,8 @@
 import { expediterStatus } from "./shared/expediter-status";
 import { readExpediterStatus } from "./server/expediter-status";
 import { registerExpediter } from "./server/expediter";
+import { personalAssistant } from "./shared/personal-assistant";
+import { handlePersonalAssistant } from "./server/personal-assistant";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { orderUpDelivery } from "./shared/delivery";
 import { deliveryTimes } from "./server/delivery";
@@ -91,6 +93,7 @@ import {
 } from "./server/catchup";
 export default function contribute(server: PluginServerContext) {
   registerExpediter(server);
+  server.handle(personalAssistant, (input, context) => handlePersonalAssistant(input, context));
   server.handle(expediterStatus, () => readExpediterStatus());
   server.handle(kitchenRpc, request);
   server.handle(orderUpDelivery, deliveryTimes);

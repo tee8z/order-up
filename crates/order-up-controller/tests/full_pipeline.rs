@@ -15220,6 +15220,59 @@ async fn assert_review_eval_completed(h: &TestHarness, id: &str) {
 }
 
 #[tokio::test]
+async fn providers_snapshot_distinguishes_operator_cooldowns_from_worker_isolation() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let snapshot = h.controller.providers_snapshot(true).await;
+    for provider in ["codex", "claude"] {
+        let live = snapshot["agents"]["builder_providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == provider)
+            .unwrap();
+        assert_eq!(live["isolated"], true);
+        let connection = snapshot["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider_id"] == provider)
+            .unwrap();
+        assert_eq!(connection["owner"], "operator");
+        assert!(connection["auth"]["auth_method"].is_null());
+        assert_eq!(snapshot["interactive_cooldowns"][provider], "clear");
+    }
+
+    let now = h.db.now().unix_timestamp() as f64;
+    h.db.set_provider_cooldown("codex".into(), "quota".into(), now + 600.0)
+        .await
+        .unwrap();
+    h.db.set_setting(
+        "provider_cooldown:claude".into(),
+        json!({"until":"invalid"}),
+    )
+    .await
+    .unwrap();
+    let snapshot = h.controller.providers_snapshot(false).await;
+    assert_eq!(
+        snapshot["interactive_cooldowns"],
+        json!({"codex":"active","claude":"unknown"})
+    );
+
+    h.db.set_provider_cooldown("codex".into(), "quota".into(), now - 1.0)
+        .await
+        .unwrap();
+    h.db.set_setting("agents".into(), json!({"disabled":["claude"]}))
+        .await
+        .unwrap();
+    let snapshot = h.controller.providers_snapshot(false).await;
+    assert_eq!(
+        snapshot["interactive_cooldowns"],
+        json!({"codex":"clear","claude":"disabled"})
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
 async fn providers_snapshot_and_agents_rpc_support_advisor_recon_and_review_model() {
     let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
 

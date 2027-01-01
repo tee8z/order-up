@@ -44,6 +44,63 @@ It shows **Status unavailable** if the controller cannot confirm the execution h
 Opening or refreshing it never starts a model turn, posts a message or answers a question.
 Closing the conversation leaves the card available in Now.
 
+## Open a personal assistant
+
+On a standalone host with enrolled subscriptions, select **Now → Personal assistant → Check subscriptions** with all projects selected.
+Choose **Open Claude chat** or **Open Codex chat** to confirm the proposed provider.
+If capacity changes, confirm the new choice. Each subscription keeps a separate chat.
+No conversation, approvals, prompts or schedules transfer between accounts.
+The assistant opens without a message. The Expediter and its existing thread remain independent.
+
+### Enroll existing Paseo chats
+
+On the standalone host, choose a dedicated foreground chat for each subscription.
+Use stock Codex in `read-only` mode or stock Claude in `plan` mode.
+Choose a specific model covered by the plan and disable API fallback and paid overages.
+Keep each chat open and idle with no pending approvals.
+Use `paseo ls` to find its ID.
+
+Stock Paseo starts a provider session before a new chat can report its own account.
+Order Up therefore only navigates to an existing enrolled chat. It never starts, wakes or replaces one.
+
+Run this command locally for each chat, replacing the ID and model.
+It prints an enrollment entry only for a provider account UUID or a Claude account and organization UUID pair.
+Check the plan and account in Paseo before enrolling.
+
+```sh
+agent='<chat-uuid>'
+model='<exact-model-id>'
+paseo usage ls --agent "$agent" --refresh --json | node -e '
+  const { createHash } = require("node:crypto")
+  const [agent, model] = process.argv.slice(1)
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+  const rows = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+  const native = rows.filter(r => ["claude", "codex"].includes(r.sourceId))
+  if (native.length !== 1 || !uuid.test(agent)) process.exit(1)
+  const { id, sourceId, report } = native[0]
+  const keys = id.slice(sourceId.length + 1).split(".")
+  if (!id.startsWith(sourceId + ":") || report.status !== "available" ||
+      keys.length !== (sourceId === "codex" ? 1 : 2) || !keys.every(k => uuid.test(k))) process.exit(1)
+  const pin = createHash("sha256").update(id).digest("hex")
+  console.log(sourceId + "/" + model + "@" + pin + ":" + agent)
+' "$agent" "$model"
+```
+
+Set `ORDER_UP_PERSONAL_SUBSCRIPTIONS` in the Order Up plugin process environment.
+Join entries in preference order with commas. Use at most one chat per provider.
+
+```text
+ORDER_UP_PERSONAL_SUBSCRIPTIONS=claude/<model>@<fingerprint>:<chat-uuid>,codex/<model>@<fingerprint>:<chat-uuid>
+```
+
+Leaving the variable unset disables this action. Keep fingerprints private.
+The plugin needs the stock `paseo` CLI on its path and the matching local daemon home.
+The controller must report explicit interactive cooldown status, a fresh Active or Shadow sweep and a clear hold.
+Both buttons check the provider list and the exact chat’s session, plan, account and remaining quota.
+Readings expire after five minutes. Purchased credits cannot restore a depleted window.
+If the chat closes, reopen it in Paseo before retrying. A different account requires a new enrollment.
+Stock Paseo controls later user turns. Order Up cannot enforce billing changes made inside a running provider session.
+
 ## Review worker questions in Expediter
 
 Open **Now → Expediter → Review questions**. The deck follows the current project filter.
