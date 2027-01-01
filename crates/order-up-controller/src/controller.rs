@@ -1328,6 +1328,93 @@ impl Controller {
             .await
     }
 
+    /// Continue a `workflow-proposal` run that stopped in `needs_you` solely
+    /// for missing scope authorization on the exact same attempt and pinned
+    /// base commit. Succeeds at most once per `(run_id, attempt)`.
+    pub async fn continue_workflow_proposal_after_scope(
+        &self,
+        run_id: &str,
+        now: u64,
+    ) -> std::result::Result<
+        order_up_core::model::RunRow,
+        crate::workflow_proposals::WorkflowProposalCoordinatorError,
+    > {
+        use crate::workflow_proposals::WorkflowProposalCoordinatorError;
+        let run = self
+            .deps
+            .db
+            .read_handle()
+            .run_by_id(run_id)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: format!("authoritative run `{run_id}` not found"),
+            })?;
+        if run.is_cancelled() {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "cannot continue a cancelled workflow proposal run".to_owned(),
+            });
+        }
+        if order_up_core::lessons::run_task_kind(run.task_spec.as_deref()).as_deref()
+            != Some(order_up_core::lessons::WORKFLOW_PROPOSAL_TASK)
+        {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "only `workflow-proposal` runs may use scope continuation".to_owned(),
+            });
+        }
+        let registry = self.deps.config.load_registry();
+        let target = registry.targets.get(&run.target_id).ok_or_else(|| {
+            WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: format!("enrolled target `{}` not found", run.target_id),
+            }
+        })?;
+        if !self.deps.config.workflow_proposals.enabled || !target.workflow_proposals.enabled {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "workflow proposals are disabled on controller or target".to_owned(),
+            });
+        }
+        let base = run
+            .base
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "run has no pinned base commit".to_owned(),
+            })?
+            .to_owned();
+        let resumed = self
+            .deps
+            .db
+            .resume_workflow_proposal_after_scope(run.id.clone(), run.attempt, base, now)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?;
+        if !resumed {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "run is not waiting solely for workflow proposal scope, has an expired/missing scope, or was already continued once on this attempt"
+                    .to_owned(),
+            });
+        }
+        self.wake();
+        self.deps
+            .db
+            .read_handle()
+            .run_by_id(&run.id)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+            .ok_or_else(|| {
+                WorkflowProposalCoordinatorError::Storage(
+                    "continued run missing on readback".to_owned(),
+                )
+            })
+    }
+
     /// Register a trusted controller assignment binding a run/attempt, session,
     /// agent, channel, thread, base, branch, and exact approved path scope.
     pub async fn register_workflow_proposal_assignment(
@@ -8510,6 +8597,9 @@ impl Controller {
         let is_review_only = requested_kind.is_some_and(|k| {
             k.eq_ignore_ascii_case("review") || k.eq_ignore_ascii_case(PR_REVIEW_TASK)
         });
+        let is_workflow_proposal = requested_kind.is_some_and(|k| {
+            k.eq_ignore_ascii_case(order_up_core::lessons::WORKFLOW_PROPOSAL_TASK)
+        });
         let has_pr_target = request.pr_number.is_some()
             || request
                 .pr_url
@@ -8522,6 +8612,14 @@ impl Controller {
                 || k.eq_ignore_ascii_case("replace")
                 || k.eq_ignore_ascii_case("replacement")
         });
+        if is_workflow_proposal {
+            if has_pr_target {
+                bail!("Workflow proposal runs cannot target an existing pull request.");
+            }
+            if request.task.as_ref().is_some_and(|v| !v.is_null()) {
+                bail!("Workflow proposal runs cannot be combined with specialized task payloads.");
+            }
+        }
         // Single-job replacements that name an existing open `order-up/*` PR
         // (via `kind: "replace"`/`"replacement"` or by passing `pr_number`/`pr_url`
         // without a specialized task) update that PR in place through the full
@@ -8529,6 +8627,7 @@ impl Controller {
         // repository merge/approval policy).
         let is_revise = is_explicit_revise
             || (!is_review_only
+                && !is_workflow_proposal
                 && has_pr_target
                 && request.task.as_ref().is_none_or(Value::is_null)
                 && requested_kind.is_none_or(|k| k.eq_ignore_ascii_case("refit")));
@@ -8578,6 +8677,15 @@ impl Controller {
                         "kind": PR_REVIEW_TASK,
                         "pr_number": pr_number,
                         "pr_url": pr_url,
+                    }
+                })
+                .to_string(),
+            )
+        } else if is_workflow_proposal {
+            Some(
+                json!({
+                    "inputs": {
+                        "kind": order_up_core::lessons::WORKFLOW_PROPOSAL_TASK,
                     }
                 })
                 .to_string(),

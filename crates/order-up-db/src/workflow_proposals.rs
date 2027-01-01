@@ -498,6 +498,15 @@ pub async fn revoke_workflow_proposals_for_run(
     .execute(&mut *conn)
     .await
     .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    sqlx::query(
+        "UPDATE workflow_proposal_scope_waits
+         SET resumed_at = -1
+         WHERE run_id = ? AND resumed_at IS NULL",
+    )
+    .bind(run_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
     Ok(())
 }
 
@@ -728,6 +737,116 @@ pub async fn get_pending_workflow_proposal_delivery(
         created_at: row.get::<i64, _>("created_at").max(0) as u64,
         updated_at: row.get::<i64, _>("updated_at").max(0) as u64,
     }))
+}
+
+/// Records that `(run_id, attempt)` stopped in `needs_you` solely because
+/// explicit owner scope authorization was absent after pinning `base`.
+/// Does not overwrite an already-resumed wait for the same `(run_id, attempt)`.
+pub async fn record_workflow_proposal_scope_wait(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: i64,
+    base: &str,
+    waited_at: u64,
+) -> Result<()> {
+    let attempt_str = attempt.to_string();
+    sqlx::query(
+        "INSERT OR IGNORE INTO workflow_proposal_scope_waits (
+            run_id, attempt, base, waited_at, resumed_at
+         ) VALUES (?, ?, ?, ?, NULL)",
+    )
+    .bind(run_id)
+    .bind(&attempt_str)
+    .bind(base)
+    .bind(waited_at as i64)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    Ok(())
+}
+
+/// Atomically continues a `workflow-proposal` run that stopped in `needs_you`
+/// solely for `workflow_proposal_scope_unavailable`, keeping the same `attempt`
+/// and pinned `base`. Allowed at most ONCE per `(run_id, attempt)`.
+pub async fn resume_workflow_proposal_after_scope(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: i64,
+    expected_base: &str,
+    resumed_at: u64,
+    stamp: &str,
+) -> Result<bool> {
+    let attempt_str = attempt.to_string();
+    let Some(scope) = get_workflow_proposal_scope(conn, run_id, &attempt_str).await? else {
+        return Ok(false);
+    };
+    if !scope.active || resumed_at >= scope.expires_at || scope.base != expected_base {
+        return Ok(false);
+    }
+
+    let run_row = sqlx::query(
+        "SELECT stage, cancel, attempt, base
+         FROM runs
+         WHERE id = ?",
+    )
+    .bind(run_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    let Some(run_row) = run_row else {
+        return Ok(false);
+    };
+    let stage: String = run_row.get("stage");
+    let cancel: i64 = run_row.get("cancel");
+    let run_attempt: i64 = run_row.get("attempt");
+    let run_base: Option<String> = run_row.get("base");
+    if stage != "needs_you"
+        || cancel != 0
+        || run_attempt != attempt
+        || run_base.as_deref().map(str::trim) != Some(expected_base)
+    {
+        return Ok(false);
+    }
+
+    // Atomically consume the single scope-wait continuation for `(run_id, attempt)`.
+    let claimed = sqlx::query(
+        "UPDATE workflow_proposal_scope_waits
+         SET resumed_at = ?
+         WHERE run_id = ?
+           AND attempt = ?
+           AND base = ?
+           AND resumed_at IS NULL",
+    )
+    .bind(resumed_at as i64)
+    .bind(run_id)
+    .bind(&attempt_str)
+    .bind(expected_base)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?
+    .rows_affected();
+    if claimed == 0 {
+        return Ok(false);
+    }
+
+    let updated = sqlx::query(
+        "UPDATE runs
+         SET stage = 'queued',
+             summary = 'Workflow proposal scope authorized; continuing same attempt.',
+             updated = ?
+         WHERE id = ?
+           AND stage = 'needs_you'
+           AND attempt = ?
+           AND cancel = 0",
+    )
+    .bind(stamp)
+    .bind(run_id)
+    .bind(attempt)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?
+    .rows_affected();
+    Ok(updated == 1)
 }
 
 /// Atomically records successful signed draft publication (`publishing -> published`)

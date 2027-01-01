@@ -682,6 +682,7 @@ async fn prepare_hosted_review_job_bind_with(
             read_only: true,
             review_pr,
             isolated: true,
+            workflow_proposal: None,
         },
         env: BTreeMap::new(),
     });
@@ -5395,16 +5396,45 @@ impl PipelineContext {
         let is_workflow_proposal_task = task_kind.as_deref() == Some(WORKFLOW_PROPOSAL_TASK);
         // Pre-dispatch scope gate for dedicated workflow-proposal tasks after
         // `base` and `attempt` are pinned. Never infer authority from task text
-        // or worker input; missing/expired/revoked scope or absent operator
-        // opt-in stops the proposal and never falls through to ordinary jobs.
+        // or worker input; missing/expired/revoked scope, absent operator
+        // opt-in, or missing authenticated direct isolated sandbox manager stops
+        // the proposal and never falls through to ordinary jobs.
         let verified_workflow_proposal_scope = if is_workflow_proposal_task {
             let now_unix = self.db.now().unix_timestamp().max(0) as u64;
-            let isolated_remote = self.config.runtime == order_up_core::config::RuntimeMode::Remote
+            if run.base.as_deref().map(str::trim) != Some(base.as_str()) {
+                let _ = self
+                    .db
+                    .update_run_fields(order_up_db::UpdateRunFieldsRequest {
+                        run_id: run.id.clone(),
+                        stage: None,
+                        head: None,
+                        tree: None,
+                        agent_id: None,
+                        summary: None,
+                        pr_url: None,
+                        base: Some(base.clone()),
+                        published_head: None,
+                        published_branch: None,
+                        stage_hash: None,
+                    })
+                    .await;
+            }
+            let direct_isolated_sandbox = self.config.runtime
+                == order_up_core::config::RuntimeMode::Remote
                 && self.config.buzz.is_none()
-                && self.config.job_events.as_ref().is_some_and(|je| je.isolated);
+                && self.direct_sandbox_manager.is_some()
+                && self.config.job_events.as_ref().is_some_and(|je| {
+                    je.isolated
+                        && je.uses_direct_sandbox_manager()
+                        && je
+                            .ingest_url
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|u| !u.is_empty())
+                });
             let expected_branch =
                 order_up_core::workflow_proposals::expected_branch_for_run(&run.id);
-            let scope_opt = if isolated_remote
+            let scope_opt = if direct_isolated_sandbox
                 && self.config.workflow_proposals.enabled
                 && profile.workflow_proposals.enabled
             {
@@ -5428,13 +5458,21 @@ impl PipelineContext {
                 None
             };
             let Some(scope) = scope_opt else {
-                let reason = if !isolated_remote {
-                    "Workflow proposal task requires isolated remote job_events execution mode."
+                let reason = if !direct_isolated_sandbox {
+                    "Workflow proposal task requires an authenticated direct isolated sandbox manager (`job_events.isolated = true` and `job_events.sandbox_manager_url`)."
                 } else if !self.config.workflow_proposals.enabled
                     || !profile.workflow_proposals.enabled
                 {
                     "Workflow proposal task stopped: workflow_proposals opt-in is disabled on controller or target (default off)."
                 } else {
+                    self.db
+                        .record_workflow_proposal_scope_wait(
+                            run.id.clone(),
+                            run.attempt,
+                            base.clone(),
+                            now_unix,
+                        )
+                        .await?;
                     "Workflow proposal task stopped: missing, expired, revoked, or base-mismatched explicit owner workflow_proposal_scope for this run and attempt."
                 };
                 self.db
@@ -5442,7 +5480,9 @@ impl PipelineContext {
                         run_id: run.id.clone(),
                         stage: "needs_you".to_owned(),
                         summary: format!(
-                            "{reason} Authorize an explicit scope via POST /api/v1/workflow-proposals/scopes before dispatching. Attempt history: {}",
+                            "{reason} Pinned base=`{base}`, attempt={}. Authorize an explicit scope via POST /api/v1/workflow-proposals/scopes and continue once via POST /api/v1/workflow-proposals/runs/{}/continue. Attempt history: {}",
+                            run.attempt,
+                            run.id,
                             self.attempt_history_link(&run.id)
                         ),
                         stamp: None,
@@ -5487,18 +5527,20 @@ impl PipelineContext {
                 ));
             }
         }
-        prompt.push_str(
-            "\n\nOn success, disclose assumptions in your final reply as a JSON array in a fenced \
-             `order-up-assumptions` block before any result block. Omit it if empty. ",
-        );
-        prompt.push_str(ASSUMPTION_FIELDS);
-        prompt.push_str(
-            "\n\nIf repo or tooling friction slowed you down (flaky tests, broken scripts, stale \
-             docs, missing sandbox tools), report up to 2 worst complaints in a fenced \
-             `order-up-friction` JSON array before any result block. Do not fix them in this task; \
-             omit the block if smooth. ",
-        );
-        prompt.push_str(FRICTION_FIELDS);
+        if !is_workflow_proposal_task {
+            prompt.push_str(
+                "\n\nOn success, disclose assumptions in your final reply as a JSON array in a fenced \
+                 `order-up-assumptions` block before any result block. Omit it if empty. ",
+            );
+            prompt.push_str(ASSUMPTION_FIELDS);
+            prompt.push_str(
+                "\n\nIf repo or tooling friction slowed you down (flaky tests, broken scripts, stale \
+                 docs, missing sandbox tools), report up to 2 worst complaints in a fenced \
+                 `order-up-friction` JSON array before any result block. Do not fix them in this task; \
+                 omit the block if smooth. ",
+            );
+            prompt.push_str(FRICTION_FIELDS);
+        }
         if !self.buzz_execution_allowed(run).await? {
             bail!("Buzz dispatch unavailable");
         }
@@ -5571,6 +5613,13 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 // Attach the verified owner-scoped workflow proposal authorization
                 // ONLY for explicitly scoped `workflow-proposal` tasks. Ordinary
                 // and review jobs never receive a workflow proposal scope.
+                let direct_workflow_proposal = verified_workflow_proposal_scope.as_ref().map(|s| {
+                    order_up_adapters::buzz::DirectWorkflowProposalSpec {
+                        base: s.base.clone(),
+                        paths: s.allowed_paths.clone(),
+                        expires_at: s.expires_at,
+                    }
+                });
                 if let Some(scope) = verified_workflow_proposal_scope {
                     bind = bind.with_workflow_proposal(scope);
                 }
@@ -5603,10 +5652,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         .await
                         .context("mint scoped observer token for direct sandbox manager launch")?;
                     // Only enable open-PR revision when revising an existing controller-owned
-                    // PR on `order-up/*`; never allow it on initial draft creation.
-                    let allow_open_revision =
-                        run.pr_url.as_deref().is_some_and(|u| !u.trim().is_empty())
-                            && Self::run_branch_name(run).starts_with("order-up/");
+                    // PR on `order-up/*`; never allow it on initial draft creation or workflow proposals.
+                    let allow_open_revision = direct_workflow_proposal.is_none()
+                        && run.pr_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                        && Self::run_branch_name(run).starts_with("order-up/");
                     let developer = je
                         .developer
                         .as_deref()
@@ -5642,16 +5691,18 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             ingest_token: Some(minted.token),
                             allow_open_revision,
                             // Only a revalidated PR checkout can select another run's branch.
-                            revision: revision.as_ref().filter(|_| je.isolated).map(|rev| {
-                                order_up_adapters::buzz::DirectPrRevision {
+                            revision: revision
+                                .as_ref()
+                                .filter(|_| je.isolated && direct_workflow_proposal.is_none())
+                                .map(|rev| order_up_adapters::buzz::DirectPrRevision {
                                     number: rev.pr_number,
                                     branch: rev.head_branch.clone(),
                                     head: rev.pr_head.clone(),
-                                }
-                            }),
+                                }),
                             read_only: false,
                             review_pr: None,
                             isolated: je.isolated,
+                            workflow_proposal: direct_workflow_proposal,
                         },
                         env: if je.isolated && ordinary {
                             BTreeMap::from([(
@@ -13908,7 +13959,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         flaky_note: &str,
         remote_context: &str,
     ) -> String {
-        let handoff = Handoff::for_runtime(self.is_remote_runtime());
+        let is_workflow_proposal =
+            run_task_kind(run.task_spec.as_deref()).as_deref() == Some(WORKFLOW_PROPOSAL_TASK);
+        let handoff = Handoff::for_task(self.is_remote_runtime(), is_workflow_proposal);
         format!(
             "{}\n\n{}",
             handoff.contract(signoff),
@@ -13923,6 +13976,27 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         flaky_note: &str,
         remote_context: &str,
     ) -> String {
+        if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(WORKFLOW_PROPOSAL_TASK) {
+            let discussion = {
+                let extra = format!("{flaky_note}{remote_context}");
+                let trimmed = extra.trim();
+                if trimmed.is_empty() {
+                    "None.".to_owned()
+                } else {
+                    trimmed.to_owned()
+                }
+            };
+            return render_prompt_template(
+                "Workflow proposal task `$identifier`: $title\nTarget: $target_id\n\nTask instructions:\n$instructions\n\nAdditional context:\n$discussion",
+                &[
+                    ("identifier", &run.identifier),
+                    ("title", &run.title),
+                    ("target_id", &run.target_id),
+                    ("instructions", &run.instructions),
+                    ("discussion", &discussion),
+                ],
+            );
+        }
         if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(SKILL_CONSOLIDATE_TASK) {
             let template = handoff.adapt_template(&self.load_skill_consolidate_prompt());
             let repeat_rules = skill_consolidate_repeat_rules(run.task_spec.as_deref());
@@ -16113,6 +16187,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                     sandbox_name: format!("sb-review-{idx}"),
                     namespace: "agent-ns-dev".to_owned(),
                     pod_uid: None,
+                    workflow_proposal_only: false,
                 })
             }
 

@@ -407,6 +407,7 @@ async fn start_direct_job(
         channel_id: Some(start.channel_id.clone()),
         thread_root: Some(start.thread_root.clone()),
     };
+    let requires_workflow_proposal_only = start.job_events.workflow_proposal.is_some();
     let budget = cfg.bind_timeout().min(DIRECT_START_BUDGET);
     let started = tokio::time::timeout(budget, async {
         // Direct HTTP jobs authenticate via the manager bearer token and the
@@ -425,6 +426,12 @@ async fn start_direct_job(
     match started {
         Ok(Ok(started)) => {
             stop.sandbox_name = Some(started.sandbox_name);
+            if requires_workflow_proposal_only && !started.workflow_proposal_only {
+                let _ = tokio::time::timeout(DIRECT_STOP_BUDGET, manager.stop_job(&stop)).await;
+                return Err(JobBindError::Failed(
+                    "direct sandbox manager did not acknowledge workflow_proposal_only=true; sandbox stopped and launch refused".to_owned(),
+                ));
+            }
             Ok(stop)
         }
         Ok(Err(msg)) => Err(JobBindError::Failed(msg)),
@@ -791,6 +798,7 @@ mod tests {
                 read_only: false,
                 review_pr: None,
                 isolated: true,
+                workflow_proposal: None,
             },
             env: BTreeMap::new(),
         };
@@ -901,6 +909,7 @@ mod tests {
                 sandbox_name: "sandbox-gated".to_owned(),
                 namespace: "buzz-agent-alice".to_owned(),
                 pod_uid: None,
+                workflow_proposal_only: false,
             })
         }
 

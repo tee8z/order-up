@@ -3865,6 +3865,47 @@ impl OrderUpWriteDb {
         Ok(())
     }
 
+    /// Records that `(run_id, attempt)` stopped solely to wait for explicit
+    /// owner workflow-proposal scope authorization after pinning `base`.
+    #[sole_writer::write(conn, _now)]
+    pub async fn record_workflow_proposal_scope_wait(
+        &self,
+        run_id: String,
+        attempt: i64,
+        base: String,
+        waited_at: u64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::record_workflow_proposal_scope_wait(
+            conn, &run_id, attempt, &base, waited_at,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Atomically continues a `workflow-proposal` run waiting solely for scope
+    /// authorization on the same attempt and pinned base, at most once.
+    #[sole_writer::write(conn, now)]
+    pub async fn resume_workflow_proposal_after_scope(
+        &self,
+        run_id: String,
+        attempt: i64,
+        expected_base: String,
+        resumed_at: u64,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        let stamp = order_up_core::format_utc_seconds(now);
+        Ok(
+            crate::workflow_proposals::resume_workflow_proposal_after_scope(
+                conn,
+                &run_id,
+                attempt,
+                &expected_base,
+                resumed_at,
+                &stamp,
+            )
+            .await?,
+        )
+    }
+
     /// Revokes all active workflow proposal scopes and assignments for `run_id`.
     #[sole_writer::write(conn, _now)]
     pub async fn revoke_workflow_proposals_for_run(

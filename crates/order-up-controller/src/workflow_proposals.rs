@@ -1281,6 +1281,15 @@ impl WorkflowProposalCoordinator {
                 reason: "run is cancelled or does not match enrolled target".to_owned(),
             });
         }
+        if order_up_core::lessons::run_task_kind(run.task_spec.as_deref()).as_deref()
+            != Some(order_up_core::lessons::WORKFLOW_PROPOSAL_TASK)
+        {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "workflow proposal scope authorization requires a `workflow-proposal` task"
+                    .to_owned(),
+            });
+        }
         let run_base = run.base.as_deref().map(str::trim).unwrap_or_default();
         if !is_valid_oid(base) || run_base != base {
             return Err(WorkflowProposalCoordinatorError::Permission {

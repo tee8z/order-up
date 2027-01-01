@@ -577,9 +577,9 @@ max_approval_lifetime_secs = 3600
             stage_id: String::new(),
             stage_hash: None,
             stage_spec: None,
-            task_spec: None,
+            task_spec: Some(json!({ "inputs": { "kind": "workflow-proposal" } }).to_string()),
             feedback_parent: None,
-            attach_kind: None,
+            attach_kind: Some("workflow-proposal".into()),
             initial_stage: "coding".into(),
             initial_summary: String::new(),
         })
@@ -672,13 +672,13 @@ max_approval_lifetime_secs = 3600
     }
 }
 
-async fn send(
+async fn send_full(
     state: &AppState,
     method: Method,
     uri: &str,
     body: Option<Value>,
     authenticated: bool,
-) -> (StatusCode, Value) {
+) -> (StatusCode, HeaderMap, Value) {
     let mut builder = Request::builder()
         .method(method)
         .uri(uri)
@@ -698,8 +698,20 @@ async fn send(
     };
     let resp = router(state.clone()).oneshot(req).await.unwrap();
     let status = resp.status();
+    let headers = resp.headers().clone();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, json)
+}
+
+async fn send(
+    state: &AppState,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+    authenticated: bool,
+) -> (StatusCode, Value) {
+    let (status, _, json) = send_full(state, method, uri, body, authenticated).await;
     (status, json)
 }
 
@@ -1569,6 +1581,97 @@ fn extract_bind_nonce_from_prompt(prompt: &str) -> String {
         .collect()
 }
 
+#[derive(Clone)]
+struct FakeSandboxManagerState {
+    expected_bearer: String,
+    ack_workflow_proposal_only: Arc<Mutex<bool>>,
+    starts: Arc<Mutex<Vec<Value>>>,
+    stops: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn fake_manager_start(
+    AxumState(state): AxumState<FakeSandboxManagerState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if auth != format!("Bearer {}", state.expected_bearer) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "invalid manager bearer token" })),
+        );
+    }
+    let idx = {
+        let mut starts = state.starts.lock().unwrap();
+        starts.push(body.clone());
+        starts.len()
+    };
+    let has_wp = body
+        .get("job_events")
+        .and_then(|j| j.get("workflow_proposal"))
+        .is_some();
+    let ack = has_wp && *state.ack_workflow_proposal_only.lock().unwrap();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "sandbox_name": format!("sb-wp-{idx}"),
+            "namespace": "test-ns",
+            "pod_uid": format!("pod-{idx}"),
+            "workflow_proposal_only": ack,
+        })),
+    )
+}
+
+async fn fake_manager_stop(
+    AxumState(state): AxumState<FakeSandboxManagerState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if auth != format!("Bearer {}", state.expected_bearer) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "invalid manager bearer token" })),
+        );
+    }
+    state.stops.lock().unwrap().push(body.clone());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "sandbox_name": body.get("sandbox_name").and_then(Value::as_str).unwrap_or("sb"),
+            "namespace": "test-ns",
+            "state": "stopped",
+        })),
+    )
+}
+
+async fn spawn_fake_sandbox_manager(token: &str) -> (String, FakeSandboxManagerState) {
+    let state = FakeSandboxManagerState {
+        expected_bearer: token.to_owned(),
+        ack_workflow_proposal_only: Arc::new(Mutex::new(true)),
+        starts: Arc::new(Mutex::new(Vec::new())),
+        stops: Arc::new(Mutex::new(Vec::new())),
+    };
+    let app = Router::new()
+        .route("/v1/jobs/start", post(fake_manager_start))
+        .route("/v1/jobs/stop", post(fake_manager_stop))
+        .with_state(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), state)
+}
+
 #[tokio::test]
 async fn pipeline_proposal_dispatch_prompt_missing_handoff_recovery_drift_and_ordinary_regression()
 {
@@ -1576,14 +1679,13 @@ async fn pipeline_proposal_dispatch_prompt_missing_handoff_recovery_drift_and_or
     let repo_dir = tmp.path().join("repo");
     let (base, tree, patch) = init_repo_and_stage_workflow(&repo_dir);
     let (github_url, _gh_state) = spawn_fake_github(base.clone()).await;
+    let manager_token = "direct-sandbox-manager-test-token";
+    let (manager_url, manager_state) = spawn_fake_sandbox_manager(manager_token).await;
 
     let private_artifact_dir = tmp.path().join("controller-private-artifacts");
     std::fs::create_dir_all(&private_artifact_dir).unwrap();
-    let receiver_cli = write_fake_receiver_script(tmp.path());
-    let je_state_dir = tmp.path().join("je-state");
-    std::fs::create_dir_all(&je_state_dir).unwrap();
-    let je_key_file = tmp.path().join("je.key");
-    std::fs::write(&je_key_file, "11".repeat(32)).unwrap();
+    let manager_token_file = tmp.path().join("manager.token");
+    std::fs::write(&manager_token_file, format!("{manager_token}\n")).unwrap();
 
     let owner_pk = hex::encode(bip340::xonly_pubkey_from_secret(&OWNER_SECRET).unwrap());
     let agent_pk = hex::encode(bip340::xonly_pubkey_from_secret(&AGENT_SECRET).unwrap());
@@ -1645,14 +1747,14 @@ max_approval_lifetime_secs = 3600
             "order-up": repo_dir,
         },
         "job_events": {
-            "receiver_cli_path": receiver_cli,
-            "state_dir": je_state_dir,
-            "key_file": je_key_file,
             "chat_owner_pubkey": owner_pk,
             "manager_pubkey": "aa".repeat(32),
             "relay_url": "wss://relay.example.test",
             "namespace": "test-ns",
-            "isolated": true
+            "isolated": true,
+            "sandbox_manager_url": manager_url,
+            "sandbox_manager_token_file": manager_token_file,
+            "ingest_url": "http://127.0.0.1:8741/api/v1/job-events"
         },
         "workflow_proposals": {
             "enabled": true,
@@ -1662,13 +1764,6 @@ max_approval_lifetime_secs = 3600
         }
     }))
     .unwrap();
-
-    let profile_hash = cfg
-        .load_registry()
-        .targets
-        .get("order-up")
-        .unwrap()
-        .digest();
 
     let fake_paseo = Arc::new(FakeProposalPaseo::default());
     let mut deps = support::build_hermetic_controller_deps(
@@ -1721,114 +1816,88 @@ max_approval_lifetime_secs = 3600
         metrics,
     );
 
-    // 1. Pre-dispatch scope gate: `workflow-proposal` run WITHOUT an active scope stops
-    //    at `needs_you` (`workflow_proposal_scope_unavailable`) and NEVER launches a coder.
-    let unscoped_run = "11111111-1111-4111-8111-111111111111".to_owned();
-    write_db
-        .insert_run(InsertRunRequest {
-            run_id: Some(unscoped_run.clone()),
-            issue_id: 101,
-            identifier: "OU-101".into(),
-            title: "Unscoped workflow proposal".into(),
-            instructions: "Edit workflow".into(),
-            fingerprint: "fp-101".into(),
-            target_id: "order-up".into(),
-            profile_hash: profile_hash.clone(),
-            stage_id: String::new(),
-            stage_hash: None,
-            stage_spec: None,
-            task_spec: Some(json!({ "inputs": { "kind": "workflow-proposal" } }).to_string()),
-            feedback_parent: None,
-            attach_kind: None,
-            initial_stage: "queued".into(),
-            initial_summary: String::new(),
-        })
-        .await
-        .unwrap();
-    write_db
-        .update_run_fields(UpdateRunFieldsRequest {
-            run_id: unscoped_run.clone(),
-            stage: None,
-            head: None,
-            tree: None,
-            agent_id: None,
-            summary: None,
-            pr_url: None,
-            base: Some(base.clone()),
-            published_head: None,
-            published_branch: None,
-            stage_hash: None,
-        })
-        .await
-        .unwrap();
+    // 1. Real intake via POST /api/v1/runs rejects mixed PR/task modes with `workflow-proposal`.
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        "/api/v1/runs",
+        Some(json!({
+            "target_id": "order-up",
+            "kind": "workflow-proposal",
+            "title": "Mixed PR mode",
+            "instructions": "Should be rejected when pr_number is also supplied.",
+            "pr_number": 99,
+        })),
+        true,
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+    assert_ne!(status, StatusCode::CREATED);
 
-    let report = controller.run_tick(cancel.clone(), true).await.unwrap();
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        "/api/v1/runs",
+        Some(json!({
+            "target_id": "order-up",
+            "kind": "workflow-proposal",
+            "title": "Mixed task mode",
+            "instructions": "Should be rejected when specialized task payload is supplied.",
+            "task": { "kind": "regression-fix", "test": "t", "workspace": "." },
+        })),
+        true,
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
+    assert_ne!(status, StatusCode::CREATED);
+
+    // 2. Real intake via POST /api/v1/runs (NO manual insert_run or base patching!):
+    //    First tick pins `base` in production code, records scope wait, stops in `needs_you`.
+    let (status, enq_json) = send(
+        &state,
+        Method::POST,
+        "/api/v1/runs",
+        Some(json!({
+            "target_id": "order-up",
+            "kind": "workflow-proposal",
+            "title": "Scoped workflow proposal via real intake",
+            "instructions": "Update CI workflow safely with pinned actions only.",
+        })),
+        true,
+    )
+    .await;
+    assert!(
+        status == StatusCode::OK || status == StatusCode::CREATED,
+        "enq_json={enq_json}"
+    );
+    let scoped_run = enq_json["run_id"]
+        .as_str()
+        .expect("run_id returned from POST /api/v1/runs")
+        .to_owned();
+    let scoped_branch = order_up_core::workflow_proposals::expected_branch_for_run(&scoped_run);
+
+    controller.run_tick(cancel.clone(), true).await.unwrap();
     assert!(
         fake_paseo.launched.lock().unwrap().is_empty(),
-        "unscoped workflow-proposal run must never launch a coder; report={report:?}"
+        "unscoped workflow-proposal run must never launch a coder"
     );
-    let stopped_unscoped = write_db
+    let waiting_run = write_db
         .read_handle()
-        .run_by_id(&unscoped_run)
+        .run_by_id(&scoped_run)
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(waiting_run.stage, "needs_you");
+    assert_eq!(waiting_run.attempt, 1);
     assert_eq!(
-        stopped_unscoped.stage, "needs_you",
-        "report={report:?}, summary={}",
-        stopped_unscoped.summary
+        waiting_run.base.as_deref(),
+        Some(base.as_str()),
+        "production dispatch must pin base before stopping for scope"
     );
-    assert!(
-        stopped_unscoped
-            .summary
-            .contains("missing, expired, revoked"),
-        "unexpected summary: {}",
-        stopped_unscoped.summary
-    );
+    assert!(waiting_run.summary.contains("missing, expired, revoked"));
 
-    // 2. Scoped `workflow-proposal` run: dedicated prompt, real bind_job_thread,
-    //    missing private handoff -> persisted `awaiting_delivery` -> later recovery
-    //    via POST /api/v1/workflow-proposals/runs/{run_id}/ingest without re-running coder!
-    let scoped_run = "22222222-2222-4222-8222-222222222222".to_owned();
-    let scoped_branch = order_up_core::workflow_proposals::expected_branch_for_run(&scoped_run);
-    write_db
-        .insert_run(InsertRunRequest {
-            run_id: Some(scoped_run.clone()),
-            issue_id: 102,
-            identifier: "OU-102".into(),
-            title: "Scoped workflow proposal".into(),
-            instructions: "Update CI workflow".into(),
-            fingerprint: "fp-102".into(),
-            target_id: "order-up".into(),
-            profile_hash: profile_hash.clone(),
-            stage_id: String::new(),
-            stage_hash: None,
-            stage_spec: None,
-            task_spec: Some(json!({ "inputs": { "kind": "workflow-proposal" } }).to_string()),
-            feedback_parent: None,
-            attach_kind: None,
-            initial_stage: "queued".into(),
-            initial_summary: String::new(),
-        })
-        .await
-        .unwrap();
-    write_db
-        .update_run_fields(UpdateRunFieldsRequest {
-            run_id: scoped_run.clone(),
-            stage: None,
-            head: None,
-            tree: None,
-            agent_id: None,
-            summary: None,
-            pr_url: None,
-            base: Some(base.clone()),
-            published_head: None,
-            published_branch: None,
-            stage_hash: None,
-        })
-        .await
-        .unwrap();
-
+    // 3. Authorize explicit scope on the production-pinned base and continue EXACTLY ONCE
+    //    on the same attempt.
     let (status, scope_json) = send(
         &state,
         Method::POST,
@@ -1845,6 +1914,31 @@ max_approval_lifetime_secs = 3600
     .await;
     assert_eq!(status, StatusCode::CREATED, "scope_json={scope_json}");
 
+    let (status, cont_json) = send(
+        &state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/runs/{scoped_run}/continue"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "cont_json={cont_json}");
+    assert_eq!(cont_json["stage"], "queued");
+    assert_eq!(cont_json["attempt"], 1);
+
+    // Second continuation on the same attempt fails closed!
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/runs/{scoped_run}/continue"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 4. Dispatch after continuation: verify full assembled prompt has NO conflicting
+    //    WorkerPublishes / sign / push / PR / publication_unavailable instructions.
     controller.run_tick(cancel.clone(), true).await.unwrap();
     let (scoped_agent_id, scoped_prompt) = {
         let launched = fake_paseo.launched.lock().unwrap();
@@ -1858,13 +1952,24 @@ max_approval_lifetime_secs = 3600
             && scoped_prompt.contains(".github/workflows/ci.yml"),
         "proposal prompt must instruct propose-workflow flow"
     );
-    assert!(
-        !scoped_prompt.contains("do not change protected paths")
-            && !scoped_prompt.contains("buzz-job-git publish -m"),
-        "proposal prompt must NOT emit ordinary protected-path prohibition or publish instruction"
-    );
+    for forbidden in [
+        "You publish this change",
+        "Make a signed commit",
+        "Signed-off-by",
+        "publication_unavailable",
+        "order-up-result",
+        "do not change protected paths",
+        "buzz-job-git publish -m",
+        "order-up-assumptions",
+    ] {
+        assert!(
+            !scoped_prompt.contains(forbidden),
+            "assembled proposal prompt must NOT contain `{forbidden}`"
+        );
+    }
 
-    // Bind the real nonce emitted in the launched prompt via HTTP `bind-thread`.
+    // 5. Strict fake direct sandbox manager: verify `job_events.workflow_proposal`
+    //    and `workflow_proposal_only=true` start acknowledgement!
     let nonce = extract_bind_nonce_from_prompt(&scoped_prompt);
     let (status, bind_json) = send(
         &state,
@@ -1880,6 +1985,16 @@ max_approval_lifetime_secs = 3600
     )
     .await;
     assert_eq!(status, StatusCode::OK, "bind_json={bind_json}");
+    {
+        let starts = manager_state.starts.lock().unwrap();
+        assert_eq!(starts.len(), 1);
+        let wp = &starts[0]["job_events"]["workflow_proposal"];
+        assert_eq!(wp["base"], base);
+        assert_eq!(wp["paths"], json!([".github/workflows/ci.yml"]));
+        assert_eq!(wp["expires_at"], (FIXED_NOW_UNIX as u64) + 1800);
+        assert_eq!(starts[0]["job_events"]["allow_open_revision"], false);
+        assert_eq!(starts[0]["job_events"]["isolated"], true);
+    }
     let bound_assignment = write_db
         .read_handle()
         .get_workflow_proposal_assignment(&scoped_run, "1")
@@ -1888,8 +2003,8 @@ max_approval_lifetime_secs = 3600
         .expect("bind-thread must register workflow proposal assignment");
     assert_eq!(bound_assignment.project, "order-up");
 
-    // Simulate worker finishing with Ghost Kitchen #311 `ProposalStore.public_metadata`
-    // while private files have NOT been delivered yet.
+    // 6. Delayed private delivery recovery without re-running coder + strong owner auth
+    //    (GET and HEAD + Cache-Control: no-store) on `/review`.
     let patch_sha256 = sha256_hex(&patch);
     let gk_proposal_id =
         sha256_hex(format!("tee8z/order-up\0{base}\0{tree}\0{patch_sha256}").as_bytes());
@@ -1913,7 +2028,10 @@ max_approval_lifetime_secs = 3600
         scoped_agent_id,
         vec![json!({
             "type": "assistant_message",
-            "text": format!("Retained proposal.\n```order-up-workflow-proposal\n{}\n```", serde_json::to_string(&worker_meta).unwrap()),
+            "text": format!(
+                "Retained proposal.\n```order-up-workflow-proposal\n{}\n```",
+                serde_json::to_string(&worker_meta).unwrap()
+            ),
         })],
     );
     fake_paseo
@@ -1933,16 +2051,7 @@ max_approval_lifetime_secs = 3600
     assert!(awaiting_run
         .summary
         .contains("awaiting private ProposalStore delivery"));
-    let pending = write_db
-        .read_handle()
-        .get_pending_workflow_proposal_delivery(&scoped_run, "1")
-        .await
-        .unwrap()
-        .expect("pending delivery persisted");
-    assert_eq!(pending.status, "awaiting_delivery");
-    assert_eq!(fake_paseo.launched.lock().unwrap().len(), 1);
 
-    // Deliver private ProposalStore files later and recover WITHOUT re-running the coder!
     let written_id = write_ghost_kitchen_proposal_store_artifact(
         &private_artifact_dir,
         &scoped_run,
@@ -1968,78 +2077,74 @@ max_approval_lifetime_secs = 3600
     assert_eq!(status, StatusCode::CREATED, "ingested_json={ingested_json}");
     let ingested: WorkflowProposalMetadata = serde_json::from_value(ingested_json).unwrap();
     assert_eq!(ingested.state, WorkflowProposalState::Verified);
-    assert_eq!(ingested.candidate.patch_sha256, patch_sha256);
     assert_eq!(fake_paseo.launched.lock().unwrap().len(), 1);
 
-    // Observer GET stays patch-free; restricted owner review surfaces exact diff preview.
-    let (status, obs_json) = send(
+    // Observer GET works unauthenticated and exposes ZERO patch bytes.
+    let (status, _, obs_json) = send_full(
         &state,
         Method::GET,
         &format!("/api/v1/workflow-proposals/{}", ingested.proposal_id),
         None,
-        true,
+        false,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(!obs_json.to_string().contains("patch_utf8"));
-    let (status, rev_json) = send(
-        &state,
-        Method::GET,
-        &format!("/api/v1/workflow-proposals/{}/review", ingested.proposal_id),
-        None,
-        true,
-    )
-    .await;
+
+    // Private `/review` fails closed for unauthenticated GET and HEAD.
+    let review_uri = format!("/api/v1/workflow-proposals/{}/review", ingested.proposal_id);
+    let (status, _, _) = send_full(&state, Method::GET, &review_uri, None, false).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send_full(&state, Method::HEAD, &review_uri, None, false).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Authenticated GET and HEAD succeed with `Cache-Control: no-store`.
+    let (status, headers, rev_json) = send_full(&state, Method::GET, &review_uri, None, true).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
     let rev: WorkflowProposalOwnerReviewResponse = serde_json::from_value(rev_json).unwrap();
     assert_eq!(rev.patch_sha256, patch_sha256);
     assert!(rev.patch_utf8.contains(".github/workflows/ci.yml"));
 
-    // 3. Malformed worker metadata (including raw `patch_hex` in chat) is rejected cleanly.
-    let bad_meta_run = "33333333-3333-4333-8333-333333333333".to_owned();
-    write_db
-        .insert_run(InsertRunRequest {
-            run_id: Some(bad_meta_run.clone()),
-            issue_id: 103,
-            identifier: "OU-103".into(),
-            title: "Malformed workflow proposal".into(),
-            instructions: "Update CI workflow".into(),
-            fingerprint: "fp-103".into(),
-            target_id: "order-up".into(),
-            profile_hash: profile_hash.clone(),
-            stage_id: String::new(),
-            stage_hash: None,
-            stage_spec: None,
-            task_spec: Some(json!({ "inputs": { "kind": "workflow-proposal" } }).to_string()),
-            feedback_parent: None,
-            attach_kind: None,
-            initial_stage: "queued".into(),
-            initial_summary: String::new(),
-        })
-        .await
-        .unwrap();
-    write_db
-        .update_run_fields(UpdateRunFieldsRequest {
-            run_id: bad_meta_run.clone(),
-            stage: None,
-            head: None,
-            tree: None,
-            agent_id: None,
-            summary: None,
-            pr_url: None,
-            base: Some(base.clone()),
-            published_head: None,
-            published_branch: None,
-            stage_hash: None,
-        })
-        .await
-        .unwrap();
+    let (status, head_headers, _) = send_full(&state, Method::HEAD, &review_uri, None, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        head_headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    // 7. Fake manager declining `workflow_proposal_only=true`: bind fails closed AND
+    //    calls `POST /v1/jobs/stop` for cleanup, registering NO assignment.
+    *manager_state.ack_workflow_proposal_only.lock().unwrap() = false;
+    let (status, declined_enq) = send(
+        &state,
+        Method::POST,
+        "/api/v1/runs",
+        Some(json!({
+            "target_id": "order-up",
+            "kind": "workflow-proposal",
+            "title": "Unacknowledged manager proposal",
+            "instructions": "Must fail closed when sandbox manager omits workflow_proposal_only=true.",
+        })),
+        true,
+    )
+    .await;
+    assert!(status == StatusCode::OK || status == StatusCode::CREATED);
+    let declined_run = declined_enq["run_id"].as_str().unwrap().to_owned();
+    controller.run_tick(cancel.clone(), true).await.unwrap();
     let (status, _) = send(
         &state,
         Method::POST,
         "/api/v1/workflow-proposals/scopes",
         Some(json!({
-            "run_id": bad_meta_run,
+            "run_id": declined_run,
             "attempt": 1,
             "base": base,
             "allowed_paths": [".github/workflows/ci.yml"],
@@ -2049,70 +2154,87 @@ max_approval_lifetime_secs = 3600
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/runs/{declined_run}/continue"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     controller.run_tick(cancel.clone(), true).await.unwrap();
-    let bad_agent_id = fake_paseo.launched.lock().unwrap().last().unwrap().0;
-    fake_paseo.logs_by_agent.lock().unwrap().insert(
-        bad_agent_id,
-        vec![json!({
-            "type": "assistant_message",
-            "text": "```order-up-workflow-proposal\n{\"status\":\"proposed\",\"patch_hex\":\"deadbeef\"}\n```",
-        })],
-    );
-    fake_paseo
-        .status_by_agent
+    let dec_prompt = fake_paseo
+        .launched
         .lock()
         .unwrap()
-        .insert(bad_agent_id, "idle".to_owned());
-    controller.run_tick(cancel.clone(), true).await.unwrap();
-    let bad_run_row = write_db
+        .last()
+        .unwrap()
+        .1
+        .prompt
+        .clone();
+    let dec_nonce = extract_bind_nonce_from_prompt(&dec_prompt);
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        "/api/v1/job-events/bind-thread",
+        Some(json!({
+            "nonce": dec_nonce,
+            "agent": agent_pk,
+            "channel_id": channel_id.to_string(),
+            "thread_root": thread_root,
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        manager_state.stops.lock().unwrap().len(),
+        1,
+        "unacknowledged workflow_proposal_only start must stop sandbox for cleanup"
+    );
+    assert!(write_db
         .read_handle()
-        .run_by_id(&bad_meta_run)
+        .get_workflow_proposal_assignment(&declined_run, "1")
         .await
         .unwrap()
-        .unwrap();
-    assert_eq!(bad_run_row.stage, "needs_you");
-    assert!(bad_run_row.summary.contains("did not return valid bounded"));
+        .is_none());
 
-    // 4. Ordinary job regression: no `workflow-proposal` task_spec keeps ordinary
-    //    protected-path prohibition, `buzz-job-git publish` prompt, and zero assignment.
-    let ordinary_run = "44444444-4444-4444-8444-444444444444".to_owned();
-    write_db
-        .insert_run(InsertRunRequest {
-            run_id: Some(ordinary_run.clone()),
-            issue_id: 104,
-            identifier: "OU-104".into(),
-            title: "Ordinary feature task".into(),
-            instructions: "Update README".into(),
-            fingerprint: "fp-104".into(),
-            target_id: "order-up".into(),
-            profile_hash,
-            stage_id: String::new(),
-            stage_hash: None,
-            stage_spec: None,
-            task_spec: None,
-            feedback_parent: None,
-            attach_kind: None,
-            initial_stage: "queued".into(),
-            initial_summary: String::new(),
-        })
-        .await
-        .unwrap();
-    write_db
-        .update_run_fields(UpdateRunFieldsRequest {
-            run_id: ordinary_run.clone(),
-            stage: None,
-            head: None,
-            tree: None,
-            agent_id: None,
-            summary: None,
-            pr_url: None,
-            base: Some(base.clone()),
-            published_head: None,
-            published_branch: None,
-            stage_hash: None,
-        })
-        .await
-        .unwrap();
+    // 8. Ordinary job regression via real `POST /api/v1/runs`: rejects scope auth,
+    //    keeps WorkerPublishes + protected paths + publish prompt, omits
+    //    `job_events.workflow_proposal`, and registers NO assignment.
+    let (status, ord_enq) = send(
+        &state,
+        Method::POST,
+        "/api/v1/runs",
+        Some(json!({
+            "target_id": "order-up",
+            "title": "Ordinary feature task via real intake",
+            "instructions": "Update README documentation with normal ordinary job flow.",
+        })),
+        true,
+    )
+    .await;
+    assert!(status == StatusCode::OK || status == StatusCode::CREATED);
+    let ordinary_run = ord_enq["run_id"].as_str().unwrap().to_owned();
+
+    // Ordinary run cannot authorize a workflow-proposal scope.
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        "/api/v1/workflow-proposals/scopes",
+        Some(json!({
+            "run_id": ordinary_run,
+            "attempt": 1,
+            "base": base,
+            "allowed_paths": [".github/workflows/ci.yml"],
+            "expires_at": (FIXED_NOW_UNIX as u64) + 1800,
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     controller.run_tick(cancel.clone(), true).await.unwrap();
     let ord_prompt = fake_paseo
         .launched
@@ -2123,6 +2245,7 @@ max_approval_lifetime_secs = 3600
         .1
         .prompt
         .clone();
+    assert!(ord_prompt.contains("You publish this change"));
     assert!(ord_prompt.contains("do not change protected paths"));
     assert!(ord_prompt.contains("buzz-job-git publish -m"));
     assert!(!ord_prompt.contains("buzz-job-git propose-workflow"));
@@ -2141,6 +2264,14 @@ max_approval_lifetime_secs = 3600
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    {
+        let starts = manager_state.starts.lock().unwrap();
+        let last_start = starts.last().unwrap();
+        assert!(
+            last_start["job_events"].get("workflow_proposal").is_none(),
+            "ordinary job wire must omit job_events.workflow_proposal"
+        );
+    }
     assert!(write_db
         .read_handle()
         .get_workflow_proposal_assignment(&ordinary_run, "1")

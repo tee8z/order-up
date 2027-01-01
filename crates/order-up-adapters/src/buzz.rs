@@ -448,6 +448,16 @@ impl DirectReviewPrPin {
 }
 
 /// Controller-trusted job-event payload for `POST /v1/jobs/start`.
+/// Per-job proposal-only isolation contract sent on `POST /v1/jobs/start`
+/// (`job_events.workflow_proposal`) for dedicated `workflow-proposal` runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectWorkflowProposalSpec {
+    pub base: String,
+    pub paths: Vec<String>,
+    pub expires_at: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectJobEventsSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -471,6 +481,8 @@ pub struct DirectJobEventsSpec {
     pub review_pr: Option<DirectReviewPrPin>,
     #[serde(default = "default_job_event_isolated")]
     pub isolated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_proposal: Option<DirectWorkflowProposalSpec>,
 }
 
 /// Request body for `POST /v1/jobs/start` on `buzz-sandbox-manager`.
@@ -499,6 +511,9 @@ pub struct DirectJobStartResponse {
     pub namespace: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_uid: Option<String>,
+    /// Must be `true` when the request included `job_events.workflow_proposal`.
+    #[serde(default)]
+    pub workflow_proposal_only: bool,
 }
 
 /// Request body for `POST /v1/jobs/stop` on `buzz-sandbox-manager`.
@@ -978,6 +993,7 @@ impl DirectSandboxManagerClient for MockDirectSandboxManagerClient {
             sandbox_name: format!("sandbox-{idx}"),
             namespace: format!("buzz-agent-{}", req.developer),
             pod_uid: Some(format!("pod-uid-{idx}")),
+            workflow_proposal_only: req.job_events.workflow_proposal.is_some(),
         })
     }
 
@@ -5257,6 +5273,7 @@ mod tests {
                 read_only: false,
                 review_pr: None,
                 isolated: true,
+                workflow_proposal: None,
             },
             env: BTreeMap::new(),
         };
@@ -5758,6 +5775,7 @@ mod tests {
                 read_only: true,
                 review_pr: Some(pin.clone()),
                 isolated: true,
+                workflow_proposal: None,
             },
             env: BTreeMap::new(),
         };

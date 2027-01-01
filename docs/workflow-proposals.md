@@ -53,9 +53,15 @@ Interoperability fixtures:
 Authenticated controller endpoints (guarded by `x-order-up-local` and
 `x-order-up-token`, disabled by default):
 
+- `POST /api/v1/runs` (and verified Paseo intake) with `kind: "workflow-proposal"`:
+  enqueues a dedicated `workflow-proposal` task and rejects mixed PR or
+  specialized task modes.
 - `POST /api/v1/workflow-proposals/scopes`: records an explicit owner-scoped
-  authorization for `(run_id, attempt, base, allowed_paths, expires_at)`. Never
-  inferred from task text or worker input.
+  authorization for a `workflow-proposal` run's `(run_id, attempt, base,
+  allowed_paths, expires_at)`. Never inferred from task text or worker input.
+- `POST /api/v1/workflow-proposals/runs/{run_id}/continue`: continues a run
+  waiting solely for scope authorization on the exact same attempt and pinned
+  base, at most once.
 - `POST /api/v1/workflow-proposals/runs/{run_id}/ingest`: recovers a pending
   `workflow-proposal` delivery once private `ProposalStore` files arrive later,
   without re-running the coder or automatically handing off.
@@ -64,9 +70,10 @@ Authenticated controller endpoints (guarded by `x-order-up-local` and
   supports private artifact intake (`artifact_ref`) and verifies candidate.
 - `GET /api/v1/workflow-proposals/{id}`: returns sanitized metadata and audit
   entries only (no patch bytes).
-- `GET /api/v1/workflow-proposals/{id}/review`: restricted owner review path
-  returning exact candidate digests and a bounded diff preview before signing
-  `kind: 24212` (grants zero publication capability).
+- `GET`/`HEAD /api/v1/workflow-proposals/{id}/review`: strongly owner-authenticated
+  restricted review path (requires loopback host, `x-order-up-local`, configured
+  `x-order-up-token`, and returns `Cache-Control: no-store`). Surfaces exact
+  candidate digests and a bounded diff preview before signing `kind: 24212`.
 - `POST /api/v1/workflow-proposals/{id}/approve`: verifies and durably consumes
   an authentic post-proposal owner-signed `kind: 24212` v2 event once.
 - `POST /api/v1/workflow-proposals/{id}/handoff`: rechecks active attempt,
@@ -76,11 +83,33 @@ Authenticated controller endpoints (guarded by `x-order-up-local` and
   `publish_uncertain`, or `failed` proposals using independent read-only forge
   evidence (exact parent OID, tree OID, signed head, branch, draft, canonical PR).
 
-Proposal runs use task kind `workflow-proposal`. Before dispatch, the controller
-gates on isolated remote mode, controller and target opt-in, and an active
-non-expired `WorkflowProposalScope` matching the pinned base and attempt. Missing
-or expired scope stops the proposal cleanly without falling through to ordinary
-publication.
+Proposal runs use task kind `workflow-proposal` and a dedicated
+`Handoff::WorkflowProposal` contract from the start (no `WorkerPublishes`, no
+`order-up-result`, and no `publication_unavailable` wording). Before dispatch,
+the controller pins `base` and gates on authenticated direct isolated sandbox
+manager support, controller and target opt-in, and an active non-expired
+`WorkflowProposalScope`. Missing or expired scope stops the proposal cleanly
+without falling through to ordinary publication.
+
+### Pending Direct Sandbox Manager Proposal-Only Peer Contract
+
+For `workflow-proposal` jobs only, Order Up sends `job_events.workflow_proposal`
+on `POST /v1/jobs/start`:
+
+```json
+{
+  "base": "<40 lowercase hex>",
+  "paths": [".github/workflows/ci.yml"],
+  "expires_at": 1800001800
+}
+```
+
+Order Up requires the sandbox manager's `POST /v1/jobs/start` response to
+include `"workflow_proposal_only": true` before releasing the worker. If
+unsupported or unacknowledged, Order Up immediately stops the sandbox via
+`POST /v1/jobs/stop` and fails closed with no fallback. Ordinary and review job
+wires omit `job_events.workflow_proposal` and remain unchanged. This per-job
+restriction is pending on the Ghost Kitchen sandbox manager peer.
 
 Scoped proposal prompts instruct `buzz-job-git status` verification, checkout,
 edits strictly inside approved paths, isolated tests, and

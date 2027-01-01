@@ -3714,9 +3714,9 @@ pub async fn get_workflow_proposal(
     }
 }
 
-/// `GET /api/v1/workflow-proposals/{id}/review` — restricted owner review read
-/// path surfacing exact candidate digests and a bounded diff preview prior to
-/// signing `kind: 24212` (never grants publication permission).
+/// `GET`/`HEAD /api/v1/workflow-proposals/{id}/review` — strongly owner-authenticated
+/// restricted review read path surfacing exact candidate digests and a bounded diff
+/// preview prior to signing `kind: 24212` (never grants publication permission).
 pub async fn get_workflow_proposal_review(
     _actor: Actor,
     State(state): State<AppState>,
@@ -3725,13 +3725,42 @@ pub async fn get_workflow_proposal_review(
     let Some(ref controller) = state.controller else {
         return controller_unavailable_response();
     };
-    match controller.get_workflow_proposal_owner_review(&id).await {
+    let mut resp = match controller.get_workflow_proposal_owner_review(&id).await {
         Ok(Some(review)) => json_ok(review),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"error": "workflow proposal not found"})),
         )
             .into_response(),
+        Err(err) => workflow_proposal_error_response(err),
+    };
+    resp.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    resp.headers_mut().insert(
+        axum::http::header::PRAGMA,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    resp
+}
+
+/// `POST /api/v1/workflow-proposals/runs/{run_id}/continue` — continues a
+/// `workflow-proposal` run waiting solely for scope authorization on the exact
+/// same attempt and pinned base, at most once.
+pub async fn continue_workflow_proposal_after_scope(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return controller_unavailable_response();
+    };
+    match controller
+        .continue_workflow_proposal_after_scope(&run_id, workflow_now_unix(&state))
+        .await
+    {
+        Ok(run) => json_ok(run),
         Err(err) => workflow_proposal_error_response(err),
     }
 }

@@ -120,3 +120,12 @@ CREATE TABLE workflow_proposal_pending_deliveries (
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (run_id, attempt)
 );
+
+CREATE TABLE workflow_proposal_scope_waits (
+    run_id TEXT NOT NULL,
+    attempt TEXT NOT NULL,
+    base TEXT NOT NULL,
+    waited_at INTEGER NOT NULL,
+    resumed_at INTEGER,
+    PRIMARY KEY (run_id, attempt)
+);
