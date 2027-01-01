@@ -24,6 +24,7 @@ pub mod maple_oauth;
 pub mod notify;
 pub mod paseo;
 pub mod paseo_usage;
+pub mod staging_image_build;
 pub mod tracker;
 pub mod verifier;
 

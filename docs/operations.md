@@ -894,3 +894,173 @@ The controller checks the closed head before and after reading the lifecycle rec
 It settles the existing hold without changing the original publication or writing to GitHub.
 Require `action: "reconcile_pr_close"`, matching heads and the confirmed `already_closed` result.
 An open, merged or mismatched PR keeps the hold.
+
+## Staging image builds
+
+Staging image builds are disabled by default (`staging_image_builds.enabled = false`).
+Enable the dedicated GitHub App adapter only for `voltagecloud/ghost-kitchen` and `voltagecloud/voltage-terraform`.
+Each operation mints a short-lived installation token scoped to one repository.
+Raw tokens are never persisted, logged or returned to agents.
+
+Only two immutable build kinds are accepted:
+
+- `buzz_agent`: `voltagecloud/ghost-kitchen`, `.github/workflows/images.yml`, `refs/heads/main`.
+- `private_worker`: `voltagecloud/voltage-terraform`, `.github/workflows/build-private-staging-worker.yml`, `refs/heads/master`.
+
+Arbitrary repositories, workflows, refs, inputs or agent-supplied approval booleans are rejected.
+Requests require the loopback local API guard (`X-Order-Up-Local: 1` and `X-Order-Up-Token`).
+Approvals and dispatches also require the signed Paseo owner origin headers (`X-Order-Up-Origin-Context` and `X-Order-Up-Origin-Proof`).
+This owner gate is separate from Land Queue merge authority.
+
+### Record one-time owner approval
+
+Call `POST /v1/staging-image-builds/approvals` with the exact immutable request payload.
+The approval binds to the resolved intent hash and expires after its TTL.
+
+`buzz_agent` wire request:
+
+```json
+{
+  "kind": "buzz_agent",
+  "expected_sha": "0123456789abcdef0123456789abcdef01234567",
+  "request_id": "11111111-2222-4333-8444-555555555555"
+}
+```
+
+`private_worker` wire request:
+
+```json
+{
+  "kind": "private_worker",
+  "expected_sha": "0123456789abcdef0123456789abcdef01234567",
+  "request_id": "22222222-3333-4444-8555-666666666666",
+  "expected_worker_tree": "fedcba9876543210fedcba9876543210fedcba98",
+  "expected_parent_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+Approval response (`201 Created`):
+
+```json
+{
+  "ok": true,
+  "approval_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+  "request_id": "11111111-2222-4333-8444-555555555555",
+  "kind": "buzz_agent",
+  "repository": "voltagecloud/ghost-kitchen",
+  "workflow": ".github/workflows/images.yml",
+  "ref": "refs/heads/main",
+  "expected_sha": "0123456789abcdef0123456789abcdef01234567",
+  "one_time": true
+}
+```
+
+### Dispatch an approved staging build
+
+Call `POST /v1/staging-image-builds` with the exact same JSON body.
+The controller atomically consumes the one-time approval and reserves the active `build_key` slot.
+Concurrent requests with different `request_id` values for the same build fail with HTTP 409.
+Pre-dispatch ref HEAD drift fails with HTTP 409 before any workflow dispatch occurs.
+
+Dispatch response (`202 Accepted`):
+
+```json
+{
+  "ok": true,
+  "request_id": "11111111-2222-4333-8444-555555555555",
+  "kind": "buzz_agent",
+  "repository": "voltagecloud/ghost-kitchen",
+  "workflow": ".github/workflows/images.yml",
+  "ref": "refs/heads/main",
+  "expected_sha": "0123456789abcdef0123456789abcdef01234567",
+  "status": "dispatched",
+  "promoted": false
+}
+```
+
+On a dispatch timeout or ambiguous 5xx response, the controller records `status: "uncertain"`.
+Uncertain builds keep the active `build_key` lock and are never redispatched automatically.
+
+### Check status and reconcile evidence
+
+Call `GET /v1/staging-image-builds/{request_id}` to inspect status and reconcile read-only.
+The controller verifies trusted actor, source repository, workflow path, ref, commit SHA, run ID and attempt.
+If `workflow_dispatch` returns a `workflow_run_id`, reconciliation binds exclusively to that run ID.
+It extracts bounded stored or DEFLATE GitHub artifact ZIPs containing one regular `staging-image-build-v1.json` entry.
+It requires `digest == ecr_digest` and rejects mismatches.
+
+Before dispatching `private_worker`, the controller requires persisted trusted `buzz_agent` evidence for the exact `expected_parent_digest`.
+That parent evidence must have `status: "complete"`, `requires_follow_up: false` and all six explicit zero counts.
+Caller-supplied parent proofs are rejected.
+
+Client-facing `evidence.scan` normalizes `status` and `severity_counts` keys to lowercase.
+The `evidence` object emits only the exact 13 (`buzz_agent`) or 15 (`private_worker`) schema v1 keys.
+The hold clears (`status: "succeeded"`, `hold: false`, `hold_reasons: []`) only when:
+
+- Normalized `scan.status` equals `"complete"`.
+- `scan.requires_follow_up` equals `false`.
+- `scan.severity_counts` is non-null and contains all six lowercase keys (`critical`, `high`, `medium`, `low`, `informational`, `undefined`).
+- Every severity count is an explicit `0` (zero findings).
+
+Absent, null, sparse, incomplete, unrecognized or non-zero scans keep `status: "held"`, `hold: true` and `hold_cleared: false`.
+Never infer that missing or sparse counts are clean.
+Staging image builds never promote images automatically (`promoted: false`).
+
+Status response (`200 OK`):
+
+```json
+{
+  "ok": true,
+  "request_id": "11111111-2222-4333-8444-555555555555",
+  "kind": "buzz_agent",
+  "repository": "voltagecloud/ghost-kitchen",
+  "workflow": ".github/workflows/images.yml",
+  "ref": "refs/heads/main",
+  "expected_sha": "0123456789abcdef0123456789abcdef01234567",
+  "status": "held",
+  "approval_state": "approved",
+  "hold": true,
+  "hold_reasons": ["scan_findings:critical"],
+  "run_id": "987654321",
+  "run_attempt": 1,
+  "evidence": {
+    "schema_version": 1,
+    "request_id": "11111111-2222-4333-8444-555555555555",
+    "kind": "buzz_agent",
+    "repository": "voltagecloud/ghost-kitchen",
+    "workflow": ".github/workflows/images.yml",
+    "ref": "refs/heads/main",
+    "sha": "0123456789abcdef0123456789abcdef01234567",
+    "run_id": "987654321",
+    "run_attempt": 1,
+    "tag": "gk-0123456789abcdef0123456789abcdef01234567",
+    "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "ecr_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "scan": {
+      "status": "complete",
+      "severity_counts": {
+        "critical": 1,
+        "high": 0,
+        "medium": 0,
+        "low": 0,
+        "informational": 0,
+        "undefined": 0
+      },
+      "requires_follow_up": false
+    }
+  },
+  "hold_cleared": false,
+  "hold_reason": "scan reported critical=1 finding(s); staging hold remains active",
+  "promoted": false
+}
+```
+
+### Remaining client and producer mismatches
+
+- **Client `buildStates` omits `uncertain`:** Ghost Kitchen #310 (`47f3d58c`) does not list `"uncertain"` in `buildStates`.
+  The controller preserves truthful `status: "uncertain"` with `hold: true` after ambiguous dispatches.
+- **Client `validateStagingImageEvidence` rejects sparse or null Terraform counts:** `voltage-terraform` can emit `{}` or `null` `severity_counts` or `access_denied`/`unknown`/`malformed` statuses.
+  The controller holds those truthfully (`status: "held"`, `hold: true`), while Ghost Kitchen's client expects all six integer keys and a smaller status enum.
+- **Approval route boundary:** `POST /v1/staging-image-builds/approvals` lives on the loopback owner API behind signed Paseo owner headers.
+  Keep worker sandboxes isolated from the loopback owner API and `ORDER_UP_ORIGIN_SECRET`.
+

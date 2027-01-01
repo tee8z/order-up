@@ -41,6 +41,7 @@ pub mod runtime_trace;
 pub mod sandbox;
 pub mod scorers;
 pub mod settings;
+pub mod staging_image_builds;
 pub mod stations;
 pub mod subscription;
 pub mod test_health;
