@@ -1051,6 +1051,8 @@ pub struct WorkflowProposalAssignment {
     pub agent_pubkey: String,
     pub channel_id: Uuid,
     pub thread_root: String,
+    #[serde(default)]
+    pub project: String,
     pub repository: String,
     pub base_ref: String,
     pub base: String,
@@ -1059,6 +1061,34 @@ pub struct WorkflowProposalAssignment {
     pub allowed_paths: Vec<String>,
     pub expires_at: u64,
     pub active: bool,
+}
+
+/// Persisted bounded metadata from an isolated worker's `buzz-job-git propose-workflow`
+/// turn, allowing controller-private `ProposalStore` import and recovery when
+/// private files arrive later without re-running the coder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingWorkflowProposalDelivery {
+    pub run_id: String,
+    pub attempt: String,
+    /// 64-char lowercase hex Ghost Kitchen `ProposalStore` proposal ID.
+    pub gk_proposal_id: String,
+    pub repository: String,
+    pub base_ref: String,
+    pub base: String,
+    pub branch: String,
+    pub paths: Vec<String>,
+    pub candidate_tree: String,
+    pub patch_sha256: String,
+    pub patch_bytes: u64,
+    /// `awaiting_delivery` | `ready_for_review` | `failed`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_proposal_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
 }
 
 /// Validates a canonical proposal ID (`wfp-` followed by 32 lowercase hex chars).

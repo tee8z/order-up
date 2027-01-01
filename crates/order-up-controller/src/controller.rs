@@ -1495,6 +1495,286 @@ impl Controller {
         ))
     }
 
+    /// Restricted owner review read path prior to signing `kind: 24212`.
+    /// Surfaces exact candidate digests and a bounded diff preview without
+    /// granting publication permission.
+    pub async fn get_workflow_proposal_owner_review(
+        &self,
+        proposal_id: &str,
+    ) -> std::result::Result<
+        Option<crate::workflow_proposals::WorkflowProposalOwnerReviewResponse>,
+        crate::workflow_proposals::WorkflowProposalCoordinatorError,
+    > {
+        let coordinator = self.workflow_proposal_coordinator();
+        let observer = coordinator.observer();
+        let Some(proposal) = observer.get_proposal(proposal_id).await? else {
+            return Ok(None);
+        };
+        let bundle = coordinator
+            .load_restricted_bundle_for_verifier_or_publisher(proposal_id)
+            .await?;
+        let audit = observer.list_audit(proposal_id).await?;
+        let patch_bytes = bundle.retained_patch.len();
+        let patch_utf8 = String::from_utf8_lossy(&bundle.retained_patch).into_owned();
+        Ok(Some(
+            crate::workflow_proposals::WorkflowProposalOwnerReviewResponse {
+                patch_sha256: proposal.candidate.patch_sha256.clone(),
+                proposal,
+                patch_bytes,
+                patch_utf8,
+                audit,
+            },
+        ))
+    }
+
+    /// Recover a pending workflow proposal delivery once private `ProposalStore`
+    /// files arrive after the isolated worker finished, without re-running the coder.
+    /// Runs full independent diff and YAML policy verification and surfaces the
+    /// proposal for restricted owner review (NO automatic handoff).
+    pub async fn ingest_pending_workflow_proposal(
+        &self,
+        run_id: &str,
+        now: u64,
+    ) -> std::result::Result<
+        order_up_core::workflow_proposals::WorkflowProposalMetadata,
+        crate::workflow_proposals::WorkflowProposalCoordinatorError,
+    > {
+        use crate::workflow_proposals::{
+            AuthoritativeProposalInput, WorkflowProposalCoordinatorError,
+        };
+        use order_up_core::workflow_proposals::sha256_hex;
+
+        let run = self
+            .deps
+            .db
+            .read_handle()
+            .run_by_id(run_id)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: format!("authoritative run `{run_id}` not found"),
+            })?;
+        if run.is_cancelled() {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "cannot ingest pending workflow proposal for a cancelled run".to_owned(),
+            });
+        }
+        let attempt_str = run.attempt.to_string();
+        let mut pending = self
+            .deps
+            .db
+            .read_handle()
+            .get_pending_workflow_proposal_delivery(&run.id, &attempt_str)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: format!(
+                    "no pending workflow proposal delivery found for run `{}` attempt {}",
+                    run.id, run.attempt
+                ),
+            })?;
+        if pending.status == "ready_for_review" {
+            if let Some(ref pid) = pending.controller_proposal_id {
+                if let Some(meta) = self
+                    .workflow_proposal_coordinator()
+                    .observer()
+                    .get_proposal(pid)
+                    .await?
+                {
+                    return Ok(meta);
+                }
+            }
+        }
+        if pending.status != "awaiting_delivery" {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: pending.controller_proposal_id.clone(),
+                reason: format!(
+                    "pending workflow proposal delivery is in state `{}` (expected `awaiting_delivery`)",
+                    pending.status
+                ),
+            });
+        }
+
+        let registry = self.deps.config.load_registry();
+        let target = registry.targets.get(&run.target_id).ok_or_else(|| {
+            WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: format!("enrolled target `{}` not found", run.target_id),
+            }
+        })?;
+        let current_base = run
+            .base
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "authoritative run has no pinned base commit".to_owned(),
+            })?;
+        let repo_path = self
+            .deps
+            .config
+            .repositories
+            .get(&run.target_id)
+            .map(PathBuf::from)
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: format!(
+                    "local verification repository path for target `{}` is not configured",
+                    run.target_id
+                ),
+            })?;
+        let assignment = self
+            .deps
+            .db
+            .read_handle()
+            .get_workflow_proposal_assignment(&run.id, &attempt_str)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "trusted workflow proposal assignment missing for pending delivery"
+                    .to_owned(),
+            })?;
+        let expected_project = order_up_adapters::buzz::sanitize_scope_project(
+            Some(run.target_id.as_str()),
+            &target.repository,
+        );
+        if !assignment.active
+            || now >= assignment.expires_at
+            || (!assignment.project.is_empty() && assignment.project != expected_project)
+            || pending.repository != assignment.repository
+            || pending.base_ref != assignment.base_ref
+            || pending.base != assignment.base
+            || pending.base != current_base
+            || pending.branch != assignment.branch
+        {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason:
+                    "pending workflow proposal delivery drifted from active assignment or run base"
+                        .to_owned(),
+            });
+        }
+        let source = self.workflow_artifact_source.as_ref().ok_or_else(|| {
+            WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "controller-private ProposalStore artifact source is disabled".to_owned(),
+            }
+        })?;
+        let retained_patch = source
+            .fetch_private_patch(&assignment, &pending.gk_proposal_id)
+            .await
+            .map_err(|reason| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: format!("private ProposalStore artifact not yet available: {reason}"),
+            })?;
+        if retained_patch.len() as u64 != pending.patch_bytes
+            || sha256_hex(&retained_patch) != pending.patch_sha256
+        {
+            pending.status = "failed".to_owned();
+            pending.last_error = Some(
+                "private ProposalStore patch digest or size did not match worker metadata"
+                    .to_owned(),
+            );
+            pending.updated_at = now;
+            let _ = self
+                .deps
+                .db
+                .upsert_pending_workflow_proposal_delivery(pending)
+                .await;
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "private ProposalStore patch digest or size did not match worker metadata"
+                    .to_owned(),
+            });
+        }
+
+        let coordinator = self.workflow_proposal_coordinator();
+        let proposal = coordinator
+            .propose_for_authoritative_run(
+                &run,
+                target,
+                current_base,
+                AuthoritativeProposalInput {
+                    kitchen_id: assignment.kitchen_id.clone(),
+                    session_id: assignment.session_id.clone(),
+                    agent_pubkey: assignment.agent_pubkey.clone(),
+                    channel_id: assignment.channel_id,
+                    thread_root: assignment.thread_root.clone(),
+                    paths: pending.paths.clone(),
+                    candidate_tree: pending.candidate_tree.clone(),
+                    retained_patch,
+                    expires_at: assignment.expires_at,
+                },
+                now,
+            )
+            .await?;
+        let verify_res = coordinator
+            .verify_proposal(
+                self.deps.runner.as_ref(),
+                &repo_path,
+                target,
+                &proposal.proposal_id,
+                now,
+            )
+            .await;
+        if let Err(err) = verify_res {
+            pending.status = "failed".to_owned();
+            pending.controller_proposal_id = Some(proposal.proposal_id.clone());
+            pending.last_error = Some(err.to_string());
+            pending.updated_at = now;
+            let _ = self
+                .deps
+                .db
+                .upsert_pending_workflow_proposal_delivery(pending)
+                .await;
+            return Err(err);
+        }
+
+        pending.status = "ready_for_review".to_owned();
+        pending.controller_proposal_id = Some(proposal.proposal_id.clone());
+        pending.last_error = None;
+        pending.updated_at = now;
+        self.deps
+            .db
+            .upsert_pending_workflow_proposal_delivery(pending)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?;
+
+        let _ = self
+            .deps
+            .db
+            .record_run_event(order_up_db::RecordRunEventRequest {
+                run_id: run.id.clone(),
+                stage: "needs_you".to_owned(),
+                summary: format!(
+                    "Workflow proposal `{pid}` verified after private delivery and awaiting signed owner approval (no automatic handoff). candidate_tree=`{tree}`, patch_sha256=`{sha}`, paths=`{paths}`. Inspect restricted review at GET /api/v1/workflow-proposals/{pid}/review, then submit signed kind 24212 approval to POST /api/v1/workflow-proposals/{pid}/approve.",
+                    pid = proposal.proposal_id,
+                    tree = proposal.candidate.candidate_tree,
+                    sha = proposal.candidate.patch_sha256,
+                    paths = proposal.paths.join(", "),
+                ),
+                stamp: None,
+                notice: Some("workflow_proposal_awaiting_owner_approval".to_owned()),
+                emit_outbox: true,
+            })
+            .await;
+
+        coordinator
+            .observer()
+            .get_proposal(&proposal.proposal_id)
+            .await?
+            .ok_or_else(|| {
+                WorkflowProposalCoordinatorError::Storage(
+                    "verified workflow proposal missing on readback".to_owned(),
+                )
+            })
+    }
+
     /// Verify and durably consume a fresh authentic owner-signed `kind: 24212`
     /// v2 approval event for an existing workflow proposal.
     pub async fn approve_workflow_proposal(
@@ -1966,6 +2246,7 @@ impl Controller {
                 agent_pubkey: bound.pending.agent_pubkey,
                 channel_id,
                 thread_root: bound.thread_root,
+                project: bound.pending.project,
                 repository: scope.repository,
                 base_ref: scope.base_ref,
                 base: scope.base,

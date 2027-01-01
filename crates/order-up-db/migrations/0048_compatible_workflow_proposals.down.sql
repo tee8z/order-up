@@ -1,4 +1,5 @@
 -- Cleanly reverse 0048_compatible_workflow_proposals.
+DROP TABLE IF EXISTS workflow_proposal_pending_deliveries;
 DROP TABLE IF EXISTS workflow_proposal_scopes;
 DROP TABLE IF EXISTS workflow_proposal_assignments;
 DROP INDEX IF EXISTS idx_workflow_proposal_audit_proposal;

@@ -3,9 +3,9 @@
 //! (`0048_compatible_workflow_proposals`).
 
 use order_up_core::workflow_proposals::{
-    ScopeIds, WorkflowCandidateRef, WorkflowProposalActorRole, WorkflowProposalAssignment,
-    WorkflowProposalAuditEntry, WorkflowProposalFailureKind, WorkflowProposalRecord,
-    WorkflowProposalScope, WorkflowProposalState,
+    PendingWorkflowProposalDelivery, ScopeIds, WorkflowCandidateRef, WorkflowProposalActorRole,
+    WorkflowProposalAssignment, WorkflowProposalAuditEntry, WorkflowProposalFailureKind,
+    WorkflowProposalRecord, WorkflowProposalScope, WorkflowProposalState,
 };
 use order_up_core::{OrderUpError, Result};
 use sqlx::{Row, SqliteConnection};
@@ -523,9 +523,9 @@ pub async fn upsert_workflow_proposal_assignment(
     sqlx::query(
         "INSERT INTO workflow_proposal_assignments (
             run_id, attempt, target_id, kitchen_id, session_id, agent_pubkey,
-            channel_id, thread_root, repository, base_ref, base, branch,
+            channel_id, thread_root, project, repository, base_ref, base, branch,
             allowed_paths_json, expires_at, active
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(run_id, attempt) DO UPDATE SET
             target_id = excluded.target_id,
             kitchen_id = excluded.kitchen_id,
@@ -533,6 +533,7 @@ pub async fn upsert_workflow_proposal_assignment(
             agent_pubkey = excluded.agent_pubkey,
             channel_id = excluded.channel_id,
             thread_root = excluded.thread_root,
+            project = excluded.project,
             repository = excluded.repository,
             base_ref = excluded.base_ref,
             base = excluded.base,
@@ -549,6 +550,7 @@ pub async fn upsert_workflow_proposal_assignment(
     .bind(&assignment.agent_pubkey)
     .bind(assignment.channel_id.to_string())
     .bind(&assignment.thread_root)
+    .bind(&assignment.project)
     .bind(&assignment.repository)
     .bind(&assignment.base_ref)
     .bind(&assignment.base)
@@ -591,7 +593,7 @@ pub async fn get_workflow_proposal_assignment(
     let row = sqlx::query(
         "SELECT
             run_id, attempt, target_id, kitchen_id, session_id, agent_pubkey,
-            channel_id, thread_root, repository, base_ref, base, branch,
+            channel_id, thread_root, project, repository, base_ref, base, branch,
             allowed_paths_json, expires_at, active
          FROM workflow_proposal_assignments
          WHERE run_id = ? AND attempt = ?",
@@ -621,6 +623,7 @@ pub async fn get_workflow_proposal_assignment(
         agent_pubkey: row.get("agent_pubkey"),
         channel_id,
         thread_root: row.get("thread_root"),
+        project: row.get("project"),
         repository: row.get("repository"),
         base_ref: row.get("base_ref"),
         base: row.get("base"),
@@ -628,6 +631,102 @@ pub async fn get_workflow_proposal_assignment(
         allowed_paths,
         expires_at: row.get::<i64, _>("expires_at").max(0) as u64,
         active: row.get::<i64, _>("active") != 0,
+    }))
+}
+
+/// Persists bounded metadata from a completed isolated `propose-workflow` job so
+/// private `ProposalStore` delivery can be recovered later without re-running the coder.
+pub async fn upsert_pending_workflow_proposal_delivery(
+    conn: &mut SqliteConnection,
+    pending: &PendingWorkflowProposalDelivery,
+) -> Result<()> {
+    let paths_json = serde_json::to_string(&pending.paths)
+        .map_err(|e| OrderUpError::InvalidData(format!("encode pending delivery paths: {e}")))?;
+    sqlx::query(
+        "INSERT INTO workflow_proposal_pending_deliveries (
+            run_id, attempt, gk_proposal_id, repository, base_ref, base, branch,
+            paths_json, candidate_tree, patch_sha256, patch_bytes, status,
+            controller_proposal_id, last_error, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(run_id, attempt) DO UPDATE SET
+            gk_proposal_id = excluded.gk_proposal_id,
+            repository = excluded.repository,
+            base_ref = excluded.base_ref,
+            base = excluded.base,
+            branch = excluded.branch,
+            paths_json = excluded.paths_json,
+            candidate_tree = excluded.candidate_tree,
+            patch_sha256 = excluded.patch_sha256,
+            patch_bytes = excluded.patch_bytes,
+            status = excluded.status,
+            controller_proposal_id = excluded.controller_proposal_id,
+            last_error = excluded.last_error,
+            updated_at = excluded.updated_at",
+    )
+    .bind(&pending.run_id)
+    .bind(&pending.attempt)
+    .bind(&pending.gk_proposal_id)
+    .bind(&pending.repository)
+    .bind(&pending.base_ref)
+    .bind(&pending.base)
+    .bind(&pending.branch)
+    .bind(&paths_json)
+    .bind(&pending.candidate_tree)
+    .bind(&pending.patch_sha256)
+    .bind(pending.patch_bytes as i64)
+    .bind(&pending.status)
+    .bind(&pending.controller_proposal_id)
+    .bind(&pending.last_error)
+    .bind(pending.created_at as i64)
+    .bind(pending.updated_at as i64)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    Ok(())
+}
+
+/// Reads the persisted pending workflow proposal delivery for `(run_id, attempt)`.
+pub async fn get_pending_workflow_proposal_delivery(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    attempt: &str,
+) -> Result<Option<PendingWorkflowProposalDelivery>> {
+    let row = sqlx::query(
+        "SELECT
+            run_id, attempt, gk_proposal_id, repository, base_ref, base, branch,
+            paths_json, candidate_tree, patch_sha256, patch_bytes, status,
+            controller_proposal_id, last_error, created_at, updated_at
+         FROM workflow_proposal_pending_deliveries
+         WHERE run_id = ? AND attempt = ?",
+    )
+    .bind(run_id)
+    .bind(attempt)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let paths_json: String = row.get("paths_json");
+    let paths: Vec<String> = serde_json::from_str(&paths_json)
+        .map_err(|e| OrderUpError::InvalidData(format!("invalid pending paths_json: {e}")))?;
+    Ok(Some(PendingWorkflowProposalDelivery {
+        run_id: row.get("run_id"),
+        attempt: row.get("attempt"),
+        gk_proposal_id: row.get("gk_proposal_id"),
+        repository: row.get("repository"),
+        base_ref: row.get("base_ref"),
+        base: row.get("base"),
+        branch: row.get("branch"),
+        paths,
+        candidate_tree: row.get("candidate_tree"),
+        patch_sha256: row.get("patch_sha256"),
+        patch_bytes: row.get::<i64, _>("patch_bytes").max(0) as u64,
+        status: row.get("status"),
+        controller_proposal_id: row.get("controller_proposal_id"),
+        last_error: row.get("last_error"),
+        created_at: row.get::<i64, _>("created_at").max(0) as u64,
+        updated_at: row.get::<i64, _>("updated_at").max(0) as u64,
     }))
 }
 

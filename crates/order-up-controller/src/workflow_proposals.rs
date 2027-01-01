@@ -596,6 +596,142 @@ pub struct WorkflowProposalDetailResponse {
     pub audit: Vec<WorkflowProposalAuditEntry>,
 }
 
+/// Restricted owner review payload returned by
+/// `GET /api/v1/workflow-proposals/{id}/review` prior to signing `kind: 24212`.
+/// Surfaces the exact candidate digests and a bounded diff preview without
+/// granting publication capability.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowProposalOwnerReviewResponse {
+    pub proposal: WorkflowProposalMetadata,
+    pub patch_sha256: String,
+    pub patch_bytes: usize,
+    pub patch_utf8: String,
+    pub audit: Vec<WorkflowProposalAuditEntry>,
+}
+
+const MAX_WORKER_PROPOSAL_METADATA_BYTES: usize = 64 * 1024;
+
+/// Bounded metadata returned by an isolated worker after running
+/// `buzz-job-git propose-workflow` inside a fenced `order-up-workflow-proposal`
+/// JSON block. Strictly rejects raw patch fields, credentials, or unknown keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerProposeWorkflowMetadata {
+    pub status: String,
+    pub proposal_id: String,
+    pub repository: String,
+    pub base_ref: String,
+    pub base: String,
+    pub branch: String,
+    pub run: String,
+    pub paths: Vec<String>,
+    pub candidate_tree: String,
+    pub patch_sha256: String,
+    pub patch_bytes: u64,
+    pub draft_only: bool,
+    #[serde(default)]
+    pub created_at: Option<u64>,
+    #[serde(default)]
+    pub reviews: Vec<serde_json::Value>,
+}
+
+/// Parses and validates the last fenced `order-up-workflow-proposal` metadata
+/// block from an isolated worker's final reply text.
+pub fn parse_worker_propose_workflow_metadata(
+    text: &str,
+) -> Result<WorkerProposeWorkflowMetadata, String> {
+    let fence = "```order-up-workflow-proposal";
+    let mut best_block: Option<&str> = None;
+    let mut cursor = text;
+    while let Some(idx) = cursor.find(fence) {
+        let after = &cursor[idx + fence.len()..];
+        let Some(nl) = after.find('\n') else {
+            break;
+        };
+        let body = &after[nl + 1..];
+        if let Some(end) = body.find("\n```") {
+            best_block = Some(body[..end].trim());
+            cursor = &body[end + 4..];
+        } else if let Some(end) = body.find("```") {
+            best_block = Some(body[..end].trim());
+            cursor = &body[end + 3..];
+        } else {
+            break;
+        }
+    }
+    let raw = best_block.ok_or_else(|| {
+        "missing fenced `order-up-workflow-proposal` metadata block in worker reply".to_owned()
+    })?;
+    if raw.len() > MAX_WORKER_PROPOSAL_METADATA_BYTES {
+        return Err(format!(
+            "worker proposal metadata exceeds bounded cap ({MAX_WORKER_PROPOSAL_METADATA_BYTES} bytes)"
+        ));
+    }
+    let meta: WorkerProposeWorkflowMetadata = serde_json::from_str(raw)
+        .map_err(|err| format!("malformed `order-up-workflow-proposal` metadata JSON: {err}"))?;
+    if meta.status != "proposed" || !meta.draft_only {
+        return Err(
+            "worker proposal metadata must have status=\"proposed\" and draft_only=true".to_owned(),
+        );
+    }
+    if !is_lower_hex(&meta.proposal_id, 64) {
+        return Err("worker proposal_id must be 64 lowercase hex chars".to_owned());
+    }
+    if !is_valid_repository(&meta.repository)
+        || !is_valid_base_ref(&meta.base_ref)
+        || !is_valid_oid(&meta.base)
+        || !is_valid_branch(&meta.branch)
+        || !is_valid_run_id(&meta.run)
+        || !is_valid_oid(&meta.candidate_tree)
+        || !is_lower_hex(&meta.patch_sha256, 64)
+    {
+        return Err(
+            "worker proposal metadata contains invalid repo, ref, OID, or digest".to_owned(),
+        );
+    }
+    if meta.patch_bytes == 0 || meta.patch_bytes > MAX_PATCH_BYTES as u64 {
+        return Err("worker proposal patch_bytes is zero or exceeds MAX_PATCH_BYTES".to_owned());
+    }
+    validate_v2_paths(&meta.paths)
+        .map_err(|err| format!("worker proposal paths invalid: {err}"))?;
+    let expected_id = sha256_hex(
+        format!(
+            "{}\0{}\0{}\0{}",
+            meta.repository, meta.base, meta.candidate_tree, meta.patch_sha256
+        )
+        .as_bytes(),
+    );
+    if expected_id != meta.proposal_id {
+        return Err(
+            "worker proposal_id does not match derived sha256(repo\\0base\\0tree\\0patch_sha256)"
+                .to_owned(),
+        );
+    }
+    Ok(meta)
+}
+
+/// Extracts and validates bounded `order-up-workflow-proposal` metadata from
+/// assistant messages in a Paseo turn log slice.
+pub fn extract_worker_propose_workflow_metadata(
+    turn: &[serde_json::Value],
+) -> Result<WorkerProposeWorkflowMetadata, String> {
+    for item in turn.iter().rev() {
+        let item_type = item.get("type").and_then(serde_json::Value::as_str);
+        if !matches!(item_type, Some("assistant_message" | "assistant" | "text")) {
+            continue;
+        }
+        let text = item
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| item.get("content").and_then(serde_json::Value::as_str))
+            .unwrap_or_default();
+        if text.contains("```order-up-workflow-proposal") {
+            return parse_worker_propose_workflow_metadata(text);
+        }
+    }
+    Err("missing fenced `order-up-workflow-proposal` metadata block in worker turn".to_owned())
+}
+
 /// Trusted controller launch expectations transmitted alongside the original
 /// signed `kind: 24212` event so the remote trusted publisher can independently
 /// verify every bound field against controller records.
@@ -1306,12 +1442,28 @@ impl WorkflowProposalCoordinator {
             });
         }
 
+        let expected_project = order_up_adapters::buzz::sanitize_scope_project(
+            Some(run.target_id.as_str()),
+            &target.repository,
+        );
+        if !assignment.project.is_empty() && assignment.project != expected_project {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "trusted workflow proposal assignment project does not match canonical sanitized scope project"
+                    .to_owned(),
+            });
+        }
+
         let scope = ScopeIds {
             kitchen: input.kitchen_id,
             run: run.id.clone(),
             session: input.session_id,
             attempt: attempt_str,
-            project: target.project.clone(),
+            project: if assignment.project.is_empty() {
+                expected_project
+            } else {
+                assignment.project.clone()
+            },
         };
         let submission = WorkerProposalSubmission {
             target_id: run.target_id.clone(),

@@ -14,17 +14,25 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, State as AxumState};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::Json;
+use axum::Router;
 use http_body_util::BodyExt;
+use order_up_adapters::error::{AdapterError, AdapterResult};
 use order_up_adapters::github_http::{HttpGitHubClient, HttpGitHubConfig};
+use order_up_adapters::paseo::{
+    AgentInspection, AgentLogs, FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest,
+    ObserveReviewQuery, ObservedSession, Paseo, ProviderFailure, ProviderInfo, ProviderModel,
+    ReviewInventoryEntry,
+};
 use order_up_board::units::Units;
 use order_up_board::web::Config as BuilderConfig;
 use order_up_controller::workflow_proposals::{
-    PublishedWorkflowDraft, TrustedPublisherExpectedLaunch, WorkflowProposalDetailResponse,
+    PublishedWorkflowDraft, WorkflowProposalDetailResponse, WorkflowProposalOwnerReviewResponse,
 };
 use order_up_controller::{Controller, ControllerConfig, PendingJobBind};
 use order_up_core::config::{Limits, ProjectRegistry};
@@ -69,6 +77,32 @@ jobs:
       - run: echo ok
 "#;
 
+/// Strict mirror of Ghost Kitchen `#311` (`47e023a8`) `ExpectedLaunchPayload`
+/// in `crates/buzz-sandbox-reaper/src/workflow_publisher/contract.rs`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GhostKitchen311ExpectedLaunch {
+    developer: String,
+    #[allow(dead_code)]
+    owner: String,
+    #[allow(dead_code)]
+    agent: String,
+    #[allow(dead_code)]
+    channel_id: Uuid,
+    #[allow(dead_code)]
+    thread_root: String,
+    scope: ScopeIds,
+    repository: String,
+    base_ref: String,
+    base: String,
+    branch: String,
+    paths: Vec<String>,
+    #[serde(default)]
+    max_expires: Option<u64>,
+}
+
+/// Strict mirror of Ghost Kitchen `#311` (`47e023a8`) `PublishWorkflowProposalRequest`
+/// in `crates/buzz-sandbox-reaper/src/workflow_publisher/contract.rs`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReceivedPeerWireRequest {
@@ -82,7 +116,7 @@ struct ReceivedPeerWireRequest {
     patch_hex: String,
     approval_event: NostrWorkflowDraftEvent,
     proposal_created_at: u64,
-    expected_launch: TrustedPublisherExpectedLaunch,
+    expected_launch: GhostKitchen311ExpectedLaunch,
     #[allow(dead_code)]
     commit_message: String,
     #[allow(dead_code)]
@@ -328,6 +362,11 @@ fn init_repo_and_stage_workflow(repo: &Path) -> (String, String, Vec<u8>) {
     git(repo, &["init", "-b", "main"]);
     git(repo, &["config", "commit.gpgsign", "false"]);
     std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    std::fs::write(
+        repo.join(".order-up.toml"),
+        "version = 2\n\n[stages.unit]\nname = \"Unit tests\"\ntrigger = [\"verification\"]\nargv = [\"true\"]\n",
+    )
+    .unwrap();
     git(repo, &["add", "."]);
     git(repo, &["commit", "-m", "initial"]);
     let base = git(repo, &["rev-parse", "HEAD"]);
@@ -699,7 +738,7 @@ async fn authorize_and_bind_workflow_job(
         1,
         "session-1".to_owned(),
         "tee8z/order-up".to_owned(),
-        "OU".to_owned(),
+        "order-up".to_owned(),
     )
     .with_workflow_proposal(scope.clone());
     let nonce = h.controller.job_bind_store().register(bind).unwrap();
@@ -741,7 +780,7 @@ fn make_approval_event(
             run: h.run_id.clone(),
             session: "session-1".into(),
             attempt: "1".into(),
-            project: "OU".into(),
+            project: "order-up".into(),
         },
         repository: "tee8z/order-up".into(),
         base_ref: "main".into(),
@@ -971,6 +1010,20 @@ async fn exact_wire_payload_ghost_kitchen_artifact_intake_and_competing_handoffs
     assert!(!raw.contains("retained_patch") && !raw.contains("patch_hex"));
     let _detail: WorkflowProposalDetailResponse = serde_json::from_value(detail_json).unwrap();
 
+    // Restricted owner review GET surfaces exact digest and bounded diff preview prior to approval.
+    let (status, review_json) = send(
+        &h.state,
+        Method::GET,
+        &format!("/api/v1/workflow-proposals/{}/review", created.proposal_id),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "review_json={review_json}");
+    let review: WorkflowProposalOwnerReviewResponse = serde_json::from_value(review_json).unwrap();
+    assert_eq!(review.patch_sha256, sha256_hex(&h.patch));
+    assert!(review.patch_utf8.contains(".github/workflows/ci.yml"));
+
     // Approve once.
     let ev = make_approval_event(&h, FIXED_NOW_UNIX as u64, [0x77; 32]);
     let (status, _) = send(
@@ -1038,9 +1091,10 @@ async fn exact_wire_payload_ghost_kitchen_artifact_intake_and_competing_handoffs
     assert_eq!(wire.expected_launch.base, h.base);
     assert_eq!(wire.expected_launch.branch, "order-up/pa-6dc176ae-6dc176ae");
     assert_eq!(wire.expected_launch.paths, vec![".github/workflows/ci.yml"]);
+    assert_eq!(wire.expected_launch.scope.project, "order-up");
     assert_eq!(
         wire.expected_launch.max_expires,
-        (FIXED_NOW_UNIX as u64) + 1800
+        Some((FIXED_NOW_UNIX as u64) + 1800)
     );
     assert_eq!(wire.approval_event.id, ev.id);
     assert!(wire.draft_only);
@@ -1366,4 +1420,733 @@ async fn drift_restart_cancel_revocation_and_github_http_forge_reconciliation() 
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     h.cancel.cancel();
+}
+
+#[derive(Clone, Default)]
+struct FakeProposalPaseo {
+    launched: Arc<Mutex<Vec<(Uuid, LaunchCoderRequest)>>>,
+    status_by_agent: Arc<Mutex<HashMap<Uuid, String>>>,
+    logs_by_agent: Arc<Mutex<HashMap<Uuid, Vec<Value>>>>,
+}
+
+#[async_trait]
+impl Paseo for FakeProposalPaseo {
+    async fn providers(&self) -> AdapterResult<Vec<ProviderInfo>> {
+        Ok(vec![ProviderInfo {
+            provider: "bifrost".to_owned(),
+            available: Some(true),
+            extra: Default::default(),
+        }])
+    }
+
+    async fn provider_models(&self, _provider: &str) -> AdapterResult<Vec<ProviderModel>> {
+        Ok(vec![ProviderModel {
+            id: "buzz".to_owned(),
+            label: "buzz".to_owned(),
+        }])
+    }
+
+    async fn inspect_agent(&self, agent_id: Uuid) -> AdapterResult<AgentInspection> {
+        let status = self
+            .status_by_agent
+            .lock()
+            .unwrap()
+            .get(&agent_id)
+            .cloned()
+            .unwrap_or_else(|| "running".to_owned());
+        Ok(AgentInspection {
+            id: agent_id.to_string(),
+            status,
+            provider: "bifrost".to_owned(),
+            model: "buzz".to_owned(),
+            cwd: "/tmp".to_owned(),
+            archived: false,
+            pending_permissions: false,
+            last_usage: None,
+            created_at: None,
+            updated_at: None,
+            workspace_id: None,
+            background: false,
+            labels: std::collections::BTreeMap::new(),
+        })
+    }
+
+    async fn wait_provider_failure(
+        &self,
+        _agent_id: Uuid,
+    ) -> AdapterResult<Option<ProviderFailure>> {
+        Ok(None)
+    }
+
+    async fn stop_agent(&self, _agent_id: Uuid) -> AdapterResult<()> {
+        Ok(())
+    }
+
+    async fn stop_run(&self, _run_id: Uuid) -> AdapterResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    async fn review_inventory(&self) -> AdapterResult<Vec<ReviewInventoryEntry>> {
+        Ok(Vec::new())
+    }
+
+    async fn review_sessions(&self, _run_id: Uuid, _session: Uuid) -> AdapterResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    async fn find_coder(&self, query: &FindSessionQuery) -> AdapterResult<Option<ObservedSession>> {
+        let launched = self.launched.lock().unwrap();
+        let found = launched
+            .iter()
+            .rev()
+            .find(|(_, req)| req.run_id == query.run_id && req.session == query.session)
+            .map(|(id, _)| *id);
+        let Some(id) = found else {
+            return Ok(None);
+        };
+        let status = self
+            .status_by_agent
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| "running".to_owned());
+        Ok(Some(ObservedSession::Found {
+            id,
+            status,
+            recovered_verdict: None,
+            remote_candidate: None,
+            failure: None,
+        }))
+    }
+
+    async fn observe_review(
+        &self,
+        _query: &ObserveReviewQuery,
+    ) -> AdapterResult<Option<ObservedSession>> {
+        Ok(None)
+    }
+
+    async fn agent_logs(&self, agent_id: Uuid, _tail: usize) -> AdapterResult<AgentLogs> {
+        let items = self
+            .logs_by_agent
+            .lock()
+            .unwrap()
+            .get(&agent_id)
+            .cloned()
+            .unwrap_or_default();
+        Ok(AgentLogs {
+            agent_id: Some(agent_id.to_string()),
+            items,
+        })
+    }
+
+    async fn launch_coder(&self, req: &LaunchCoderRequest) -> AdapterResult<Uuid> {
+        let id = Uuid::new_v4();
+        self.launched.lock().unwrap().push((id, req.clone()));
+        self.status_by_agent
+            .lock()
+            .unwrap()
+            .insert(id, "running".to_owned());
+        Ok(id)
+    }
+
+    async fn launch_structured_review(&self, _req: &LaunchReviewRequest) -> AdapterResult<Value> {
+        Err(AdapterError::refused(None, "not used in proposal test"))
+    }
+}
+
+fn extract_bind_nonce_from_prompt(prompt: &str) -> String {
+    let sample = order_up_adapters::buzz::format_job_bind_marker("NONCE");
+    let (prefix, _) = sample.split_once("NONCE").unwrap();
+    let start = prompt
+        .find(prefix)
+        .expect("prompt must contain bind marker")
+        + prefix.len();
+    prompt[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_hexdigit())
+        .collect()
+}
+
+#[tokio::test]
+async fn pipeline_proposal_dispatch_prompt_missing_handoff_recovery_drift_and_ordinary_regression()
+{
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let (base, tree, patch) = init_repo_and_stage_workflow(&repo_dir);
+    let (github_url, _gh_state) = spawn_fake_github(base.clone()).await;
+
+    let private_artifact_dir = tmp.path().join("controller-private-artifacts");
+    std::fs::create_dir_all(&private_artifact_dir).unwrap();
+    let receiver_cli = write_fake_receiver_script(tmp.path());
+    let je_state_dir = tmp.path().join("je-state");
+    std::fs::create_dir_all(&je_state_dir).unwrap();
+    let je_key_file = tmp.path().join("je.key");
+    std::fs::write(&je_key_file, "11".repeat(32)).unwrap();
+
+    let owner_pk = hex::encode(bip340::xonly_pubkey_from_secret(&OWNER_SECRET).unwrap());
+    let agent_pk = hex::encode(bip340::xonly_pubkey_from_secret(&AGENT_SECRET).unwrap());
+    let channel_id = Uuid::from_bytes([0x33; 16]);
+    let thread_root = "44".repeat(32);
+
+    let agents_file = tmp.path().join("buzz-paseo-agents.json");
+    std::fs::write(
+        &agents_file,
+        serde_json::to_vec(&json!([{
+            "id": "bifrost",
+            "label": "Buzz Agent 1",
+            "agent": agent_pk,
+            "channel": channel_id.to_string(),
+            "family": "anthropic",
+            "models": ["buzz"]
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let projects_path = tmp.path().join("projects.toml");
+    std::fs::write(
+        &projects_path,
+        r#"version = 2
+
+[targets.order-up]
+name = "order-up"
+project = "OU"
+repository = "tee8z/order-up"
+branch = "main"
+deployment = "remote"
+
+[targets.order-up.workflow_proposals]
+enabled = true
+max_approval_lifetime_secs = 3600
+"#,
+    )
+    .unwrap();
+
+    let db_path = tmp.path().join("runs.sqlite3");
+    let metrics = Arc::new(ServerMetrics::default());
+    let (write_db, writer) = OrderUpWriteDb::open(&db_path, 32, Some(metrics.clone()))
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    tokio::spawn({
+        let cancel = cancel.clone();
+        async move { writer.run(cancel).await }
+    });
+
+    let cfg: ControllerConfig = serde_json::from_value(json!({
+        "state": tmp.path().join("state"),
+        "runtime": "remote",
+        "owner": "tee8z",
+        "projects_file": projects_path,
+        "buzz_agents_file": agents_file,
+        "repositories": {
+            "order-up": repo_dir,
+        },
+        "job_events": {
+            "receiver_cli_path": receiver_cli,
+            "state_dir": je_state_dir,
+            "key_file": je_key_file,
+            "chat_owner_pubkey": owner_pk,
+            "manager_pubkey": "aa".repeat(32),
+            "relay_url": "wss://relay.example.test",
+            "namespace": "test-ns",
+            "isolated": true
+        },
+        "workflow_proposals": {
+            "enabled": true,
+            "developer": "tee8z",
+            "enrolled_owner_pubkey": owner_pk,
+            "private_artifact_dir": private_artifact_dir,
+        }
+    }))
+    .unwrap();
+
+    let profile_hash = cfg
+        .load_registry()
+        .targets
+        .get("order-up")
+        .unwrap()
+        .digest();
+
+    let fake_paseo = Arc::new(FakeProposalPaseo::default());
+    let mut deps = support::build_hermetic_controller_deps(
+        cfg.clone(),
+        Arc::new(write_db.clone()),
+        tmp.path(),
+    );
+    struct AlwaysReadyVerifier;
+    #[async_trait]
+    impl order_up_adapters::verifier::Verifier for AlwaysReadyVerifier {
+        async fn probe(&self, _probe_name: &str) -> AdapterResult<Option<Value>> {
+            Ok(Some(json!({ "protocol": 2, "stages": true })))
+        }
+        async fn run(
+            &self,
+            _request: &order_up_adapters::verifier::VerifierRequest,
+            _work_dir: &Path,
+            _limits: order_up_adapters::verifier::VerifierLimits,
+            _cancel: CancellationToken,
+        ) -> AdapterResult<order_up_adapters::verifier::VerificationOutcome> {
+            Err(AdapterError::refused(
+                None,
+                "verifier run unused in proposal test",
+            ))
+        }
+    }
+
+    let runner: Arc<dyn order_up_adapters::command::CommandRunner> =
+        Arc::new(order_up_adapters::command::TokioCommandRunner);
+    deps.git = order_up_adapters::git::GitOps::new(runner.clone());
+    deps.runner = runner;
+    deps.paseo = fake_paseo.clone();
+    deps.verifier = Arc::new(AlwaysReadyVerifier);
+    deps.github = Arc::new(
+        HttpGitHubClient::new(HttpGitHubConfig {
+            api_base_url: github_url.clone(),
+            read_only: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+
+    let controller = Arc::new(Controller::new(deps));
+    controller.startup_recover().await.unwrap();
+    let state = build_app_state(
+        tmp.path(),
+        projects_path,
+        &write_db,
+        Arc::clone(&controller),
+        metrics,
+    );
+
+    // 1. Pre-dispatch scope gate: `workflow-proposal` run WITHOUT an active scope stops
+    //    at `needs_you` (`workflow_proposal_scope_unavailable`) and NEVER launches a coder.
+    let unscoped_run = "11111111-1111-4111-8111-111111111111".to_owned();
+    write_db
+        .insert_run(InsertRunRequest {
+            run_id: Some(unscoped_run.clone()),
+            issue_id: 101,
+            identifier: "OU-101".into(),
+            title: "Unscoped workflow proposal".into(),
+            instructions: "Edit workflow".into(),
+            fingerprint: "fp-101".into(),
+            target_id: "order-up".into(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(json!({ "inputs": { "kind": "workflow-proposal" } }).to_string()),
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "queued".into(),
+            initial_summary: String::new(),
+        })
+        .await
+        .unwrap();
+    write_db
+        .update_run_fields(UpdateRunFieldsRequest {
+            run_id: unscoped_run.clone(),
+            stage: None,
+            head: None,
+            tree: None,
+            agent_id: None,
+            summary: None,
+            pr_url: None,
+            base: Some(base.clone()),
+            published_head: None,
+            published_branch: None,
+            stage_hash: None,
+        })
+        .await
+        .unwrap();
+
+    let report = controller.run_tick(cancel.clone(), true).await.unwrap();
+    assert!(
+        fake_paseo.launched.lock().unwrap().is_empty(),
+        "unscoped workflow-proposal run must never launch a coder; report={report:?}"
+    );
+    let stopped_unscoped = write_db
+        .read_handle()
+        .run_by_id(&unscoped_run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stopped_unscoped.stage, "needs_you",
+        "report={report:?}, summary={}",
+        stopped_unscoped.summary
+    );
+    assert!(
+        stopped_unscoped
+            .summary
+            .contains("missing, expired, revoked"),
+        "unexpected summary: {}",
+        stopped_unscoped.summary
+    );
+
+    // 2. Scoped `workflow-proposal` run: dedicated prompt, real bind_job_thread,
+    //    missing private handoff -> persisted `awaiting_delivery` -> later recovery
+    //    via POST /api/v1/workflow-proposals/runs/{run_id}/ingest without re-running coder!
+    let scoped_run = "22222222-2222-4222-8222-222222222222".to_owned();
+    let scoped_branch = order_up_core::workflow_proposals::expected_branch_for_run(&scoped_run);
+    write_db
+        .insert_run(InsertRunRequest {
+            run_id: Some(scoped_run.clone()),
+            issue_id: 102,
+            identifier: "OU-102".into(),
+            title: "Scoped workflow proposal".into(),
+            instructions: "Update CI workflow".into(),
+            fingerprint: "fp-102".into(),
+            target_id: "order-up".into(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(json!({ "inputs": { "kind": "workflow-proposal" } }).to_string()),
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "queued".into(),
+            initial_summary: String::new(),
+        })
+        .await
+        .unwrap();
+    write_db
+        .update_run_fields(UpdateRunFieldsRequest {
+            run_id: scoped_run.clone(),
+            stage: None,
+            head: None,
+            tree: None,
+            agent_id: None,
+            summary: None,
+            pr_url: None,
+            base: Some(base.clone()),
+            published_head: None,
+            published_branch: None,
+            stage_hash: None,
+        })
+        .await
+        .unwrap();
+
+    let (status, scope_json) = send(
+        &state,
+        Method::POST,
+        "/api/v1/workflow-proposals/scopes",
+        Some(json!({
+            "run_id": scoped_run,
+            "attempt": 1,
+            "base": base,
+            "allowed_paths": [".github/workflows/ci.yml"],
+            "expires_at": (FIXED_NOW_UNIX as u64) + 1800,
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "scope_json={scope_json}");
+
+    controller.run_tick(cancel.clone(), true).await.unwrap();
+    let (scoped_agent_id, scoped_prompt) = {
+        let launched = fake_paseo.launched.lock().unwrap();
+        assert_eq!(launched.len(), 1);
+        (launched[0].0, launched[0].1.prompt.clone())
+    };
+    assert!(
+        scoped_prompt.contains("buzz-job-git status")
+            && scoped_prompt.contains("buzz-job-git propose-workflow")
+            && scoped_prompt.contains("order-up-workflow-proposal")
+            && scoped_prompt.contains(".github/workflows/ci.yml"),
+        "proposal prompt must instruct propose-workflow flow"
+    );
+    assert!(
+        !scoped_prompt.contains("do not change protected paths")
+            && !scoped_prompt.contains("buzz-job-git publish -m"),
+        "proposal prompt must NOT emit ordinary protected-path prohibition or publish instruction"
+    );
+
+    // Bind the real nonce emitted in the launched prompt via HTTP `bind-thread`.
+    let nonce = extract_bind_nonce_from_prompt(&scoped_prompt);
+    let (status, bind_json) = send(
+        &state,
+        Method::POST,
+        "/api/v1/job-events/bind-thread",
+        Some(json!({
+            "nonce": nonce,
+            "agent": agent_pk,
+            "channel_id": channel_id.to_string(),
+            "thread_root": thread_root,
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "bind_json={bind_json}");
+    let bound_assignment = write_db
+        .read_handle()
+        .get_workflow_proposal_assignment(&scoped_run, "1")
+        .await
+        .unwrap()
+        .expect("bind-thread must register workflow proposal assignment");
+    assert_eq!(bound_assignment.project, "order-up");
+
+    // Simulate worker finishing with Ghost Kitchen #311 `ProposalStore.public_metadata`
+    // while private files have NOT been delivered yet.
+    let patch_sha256 = sha256_hex(&patch);
+    let gk_proposal_id =
+        sha256_hex(format!("tee8z/order-up\0{base}\0{tree}\0{patch_sha256}").as_bytes());
+    let worker_meta = json!({
+        "status": "proposed",
+        "proposal_id": gk_proposal_id,
+        "repository": "tee8z/order-up",
+        "base_ref": "main",
+        "base": base,
+        "branch": scoped_branch,
+        "run": scoped_run,
+        "paths": [".github/workflows/ci.yml"],
+        "candidate_tree": tree,
+        "patch_sha256": patch_sha256,
+        "patch_bytes": patch.len(),
+        "draft_only": true,
+        "created_at": FIXED_NOW_UNIX,
+        "reviews": [],
+    });
+    fake_paseo.logs_by_agent.lock().unwrap().insert(
+        scoped_agent_id,
+        vec![json!({
+            "type": "assistant_message",
+            "text": format!("Retained proposal.\n```order-up-workflow-proposal\n{}\n```", serde_json::to_string(&worker_meta).unwrap()),
+        })],
+    );
+    fake_paseo
+        .status_by_agent
+        .lock()
+        .unwrap()
+        .insert(scoped_agent_id, "idle".to_owned());
+
+    controller.run_tick(cancel.clone(), true).await.unwrap();
+    let awaiting_run = write_db
+        .read_handle()
+        .run_by_id(&scoped_run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(awaiting_run.stage, "needs_you");
+    assert!(awaiting_run
+        .summary
+        .contains("awaiting private ProposalStore delivery"));
+    let pending = write_db
+        .read_handle()
+        .get_pending_workflow_proposal_delivery(&scoped_run, "1")
+        .await
+        .unwrap()
+        .expect("pending delivery persisted");
+    assert_eq!(pending.status, "awaiting_delivery");
+    assert_eq!(fake_paseo.launched.lock().unwrap().len(), 1);
+
+    // Deliver private ProposalStore files later and recover WITHOUT re-running the coder!
+    let written_id = write_ghost_kitchen_proposal_store_artifact(
+        &private_artifact_dir,
+        &scoped_run,
+        "1",
+        "tee8z/order-up",
+        "main",
+        &base,
+        &scoped_branch,
+        &[".github/workflows/ci.yml"],
+        &tree,
+        &patch,
+    );
+    assert_eq!(written_id, gk_proposal_id);
+
+    let (status, ingested_json) = send(
+        &state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/runs/{scoped_run}/ingest"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "ingested_json={ingested_json}");
+    let ingested: WorkflowProposalMetadata = serde_json::from_value(ingested_json).unwrap();
+    assert_eq!(ingested.state, WorkflowProposalState::Verified);
+    assert_eq!(ingested.candidate.patch_sha256, patch_sha256);
+    assert_eq!(fake_paseo.launched.lock().unwrap().len(), 1);
+
+    // Observer GET stays patch-free; restricted owner review surfaces exact diff preview.
+    let (status, obs_json) = send(
+        &state,
+        Method::GET,
+        &format!("/api/v1/workflow-proposals/{}", ingested.proposal_id),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!obs_json.to_string().contains("patch_utf8"));
+    let (status, rev_json) = send(
+        &state,
+        Method::GET,
+        &format!("/api/v1/workflow-proposals/{}/review", ingested.proposal_id),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rev: WorkflowProposalOwnerReviewResponse = serde_json::from_value(rev_json).unwrap();
+    assert_eq!(rev.patch_sha256, patch_sha256);
+    assert!(rev.patch_utf8.contains(".github/workflows/ci.yml"));
+
+    // 3. Malformed worker metadata (including raw `patch_hex` in chat) is rejected cleanly.
+    let bad_meta_run = "33333333-3333-4333-8333-333333333333".to_owned();
+    write_db
+        .insert_run(InsertRunRequest {
+            run_id: Some(bad_meta_run.clone()),
+            issue_id: 103,
+            identifier: "OU-103".into(),
+            title: "Malformed workflow proposal".into(),
+            instructions: "Update CI workflow".into(),
+            fingerprint: "fp-103".into(),
+            target_id: "order-up".into(),
+            profile_hash: profile_hash.clone(),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(json!({ "inputs": { "kind": "workflow-proposal" } }).to_string()),
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "queued".into(),
+            initial_summary: String::new(),
+        })
+        .await
+        .unwrap();
+    write_db
+        .update_run_fields(UpdateRunFieldsRequest {
+            run_id: bad_meta_run.clone(),
+            stage: None,
+            head: None,
+            tree: None,
+            agent_id: None,
+            summary: None,
+            pr_url: None,
+            base: Some(base.clone()),
+            published_head: None,
+            published_branch: None,
+            stage_hash: None,
+        })
+        .await
+        .unwrap();
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        "/api/v1/workflow-proposals/scopes",
+        Some(json!({
+            "run_id": bad_meta_run,
+            "attempt": 1,
+            "base": base,
+            "allowed_paths": [".github/workflows/ci.yml"],
+            "expires_at": (FIXED_NOW_UNIX as u64) + 1800,
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    controller.run_tick(cancel.clone(), true).await.unwrap();
+    let bad_agent_id = fake_paseo.launched.lock().unwrap().last().unwrap().0;
+    fake_paseo.logs_by_agent.lock().unwrap().insert(
+        bad_agent_id,
+        vec![json!({
+            "type": "assistant_message",
+            "text": "```order-up-workflow-proposal\n{\"status\":\"proposed\",\"patch_hex\":\"deadbeef\"}\n```",
+        })],
+    );
+    fake_paseo
+        .status_by_agent
+        .lock()
+        .unwrap()
+        .insert(bad_agent_id, "idle".to_owned());
+    controller.run_tick(cancel.clone(), true).await.unwrap();
+    let bad_run_row = write_db
+        .read_handle()
+        .run_by_id(&bad_meta_run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bad_run_row.stage, "needs_you");
+    assert!(bad_run_row.summary.contains("did not return valid bounded"));
+
+    // 4. Ordinary job regression: no `workflow-proposal` task_spec keeps ordinary
+    //    protected-path prohibition, `buzz-job-git publish` prompt, and zero assignment.
+    let ordinary_run = "44444444-4444-4444-8444-444444444444".to_owned();
+    write_db
+        .insert_run(InsertRunRequest {
+            run_id: Some(ordinary_run.clone()),
+            issue_id: 104,
+            identifier: "OU-104".into(),
+            title: "Ordinary feature task".into(),
+            instructions: "Update README".into(),
+            fingerprint: "fp-104".into(),
+            target_id: "order-up".into(),
+            profile_hash,
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: None,
+            feedback_parent: None,
+            attach_kind: None,
+            initial_stage: "queued".into(),
+            initial_summary: String::new(),
+        })
+        .await
+        .unwrap();
+    write_db
+        .update_run_fields(UpdateRunFieldsRequest {
+            run_id: ordinary_run.clone(),
+            stage: None,
+            head: None,
+            tree: None,
+            agent_id: None,
+            summary: None,
+            pr_url: None,
+            base: Some(base.clone()),
+            published_head: None,
+            published_branch: None,
+            stage_hash: None,
+        })
+        .await
+        .unwrap();
+    controller.run_tick(cancel.clone(), true).await.unwrap();
+    let ord_prompt = fake_paseo
+        .launched
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .1
+        .prompt
+        .clone();
+    assert!(ord_prompt.contains("do not change protected paths"));
+    assert!(ord_prompt.contains("buzz-job-git publish -m"));
+    assert!(!ord_prompt.contains("buzz-job-git propose-workflow"));
+    let ord_nonce = extract_bind_nonce_from_prompt(&ord_prompt);
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        "/api/v1/job-events/bind-thread",
+        Some(json!({
+            "nonce": ord_nonce,
+            "agent": agent_pk,
+            "channel_id": channel_id.to_string(),
+            "thread_root": thread_root,
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(write_db
+        .read_handle()
+        .get_workflow_proposal_assignment(&ordinary_run, "1")
+        .await
+        .unwrap()
+        .is_none());
+
+    cancel.cancel();
 }

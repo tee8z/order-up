@@ -3714,6 +3714,48 @@ pub async fn get_workflow_proposal(
     }
 }
 
+/// `GET /api/v1/workflow-proposals/{id}/review` — restricted owner review read
+/// path surfacing exact candidate digests and a bounded diff preview prior to
+/// signing `kind: 24212` (never grants publication permission).
+pub async fn get_workflow_proposal_review(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return controller_unavailable_response();
+    };
+    match controller.get_workflow_proposal_owner_review(&id).await {
+        Ok(Some(review)) => json_ok(review),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "workflow proposal not found"})),
+        )
+            .into_response(),
+        Err(err) => workflow_proposal_error_response(err),
+    }
+}
+
+/// `POST /api/v1/workflow-proposals/runs/{run_id}/ingest` — recovers a pending
+/// workflow proposal delivery once private `ProposalStore` files arrive later,
+/// without re-running the coder or automatically handing off.
+pub async fn ingest_pending_workflow_proposal(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+) -> Response {
+    let Some(ref controller) = state.controller else {
+        return controller_unavailable_response();
+    };
+    match controller
+        .ingest_pending_workflow_proposal(&run_id, workflow_now_unix(&state))
+        .await
+    {
+        Ok(meta) => (StatusCode::CREATED, Json(meta)).into_response(),
+        Err(err) => workflow_proposal_error_response(err),
+    }
+}
+
 /// `POST /api/v1/workflow-proposals/{id}/approve` — verifies and durably consumes
 /// an authentic owner-signed `kind: 24212` v2 approval event once.
 pub async fn approve_workflow_proposal(

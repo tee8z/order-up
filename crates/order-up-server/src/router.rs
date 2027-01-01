@@ -275,8 +275,16 @@ pub fn router(state: AppState) -> Router {
             post(api::submit_workflow_proposal),
         )
         .route(
+            "/api/v1/workflow-proposals/runs/{run_id}/ingest",
+            post(api::ingest_pending_workflow_proposal),
+        )
+        .route(
             "/api/v1/workflow-proposals/{id}",
             get(api::get_workflow_proposal),
+        )
+        .route(
+            "/api/v1/workflow-proposals/{id}/review",
+            get(api::get_workflow_proposal_review),
         )
         .route(
             "/api/v1/workflow-proposals/{id}/approve",

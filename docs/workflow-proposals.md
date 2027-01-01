@@ -56,11 +56,17 @@ Authenticated controller endpoints (guarded by `x-order-up-local` and
 - `POST /api/v1/workflow-proposals/scopes`: records an explicit owner-scoped
   authorization for `(run_id, attempt, base, allowed_paths, expires_at)`. Never
   inferred from task text or worker input.
+- `POST /api/v1/workflow-proposals/runs/{run_id}/ingest`: recovers a pending
+  `workflow-proposal` delivery once private `ProposalStore` files arrive later,
+  without re-running the coder or automatically handing off.
 - `POST /api/v1/workflow-proposals`: binds authoritative run, active attempt,
   trusted assignment, target, base, managed branch, and exact allowed paths;
   supports private artifact intake (`artifact_ref`) and verifies candidate.
 - `GET /api/v1/workflow-proposals/{id}`: returns sanitized metadata and audit
   entries only (no patch bytes).
+- `GET /api/v1/workflow-proposals/{id}/review`: restricted owner review path
+  returning exact candidate digests and a bounded diff preview before signing
+  `kind: 24212` (grants zero publication capability).
 - `POST /api/v1/workflow-proposals/{id}/approve`: verifies and durably consumes
   an authentic post-proposal owner-signed `kind: 24212` v2 event once.
 - `POST /api/v1/workflow-proposals/{id}/handoff`: rechecks active attempt,
@@ -70,12 +76,25 @@ Authenticated controller endpoints (guarded by `x-order-up-local` and
   `publish_uncertain`, or `failed` proposals using independent read-only forge
   evidence (exact parent OID, tree OID, signed head, branch, draft, canonical PR).
 
-During hosted coder dispatch, an active owner-scoped grant attaches to
-`PendingJobBind`. Ordinary jobs receive no workflow scope and remain unchanged.
+Proposal runs use task kind `workflow-proposal`. Before dispatch, the controller
+gates on isolated remote mode, controller and target opt-in, and an active
+non-expired `WorkflowProposalScope` matching the pinned base and attempt. Missing
+or expired scope stops the proposal cleanly without falling through to ordinary
+publication.
+
+Scoped proposal prompts instruct `buzz-job-git status` verification, checkout,
+edits strictly inside approved paths, isolated tests, and
+`buzz-job-git propose-workflow` (never `buzz-job-git publish`). The worker returns
+only bounded metadata in a fenced `order-up-workflow-proposal` block.
+
 After `bind_job_thread` verifies the real `(agent, channel_id, thread_root)`,
-the controller registers the bound `WorkflowProposalAssignment`. Cancellation,
-closure, replacement, retry, or launch withdrawal revokes active scopes and
-assignments atomically.
+the controller registers `WorkflowProposalAssignment` with the canonical
+sanitized `project`. On completion, the controller cross-checks metadata against
+the assignment, persists `workflow_proposal_pending_deliveries` if private files
+have not arrived yet, and surfaces verified candidates for restricted owner
+review without automatic handoff. Ordinary jobs receive no workflow scope and
+remain unchanged. Cancellation, closure, replacement, retry, or launch
+withdrawal revokes active scopes and assignments atomically.
 
 ## Production Adapters and Private Artifact Handoff
 

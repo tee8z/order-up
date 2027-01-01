@@ -76,6 +76,7 @@ CREATE TABLE workflow_proposal_assignments (
     agent_pubkey TEXT NOT NULL,
     channel_id TEXT NOT NULL,
     thread_root TEXT NOT NULL,
+    project TEXT NOT NULL DEFAULT '',
     repository TEXT NOT NULL,
     base_ref TEXT NOT NULL,
     base TEXT NOT NULL,
@@ -97,5 +98,25 @@ CREATE TABLE workflow_proposal_scopes (
     allowed_paths_json TEXT NOT NULL,
     expires_at INTEGER NOT NULL,
     active INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (run_id, attempt)
+);
+
+CREATE TABLE workflow_proposal_pending_deliveries (
+    run_id TEXT NOT NULL,
+    attempt TEXT NOT NULL,
+    gk_proposal_id TEXT NOT NULL,
+    repository TEXT NOT NULL,
+    base_ref TEXT NOT NULL,
+    base TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    paths_json TEXT NOT NULL,
+    candidate_tree TEXT NOT NULL,
+    patch_sha256 TEXT NOT NULL,
+    patch_bytes INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    controller_proposal_id TEXT,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
     PRIMARY KEY (run_id, attempt)
 );

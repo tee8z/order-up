@@ -3854,6 +3854,17 @@ impl OrderUpWriteDb {
         Ok(())
     }
 
+    /// Persists bounded metadata from a completed isolated `propose-workflow` job.
+    #[sole_writer::write(conn, _now)]
+    pub async fn upsert_pending_workflow_proposal_delivery(
+        &self,
+        pending: order_up_core::workflow_proposals::PendingWorkflowProposalDelivery,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::upsert_pending_workflow_proposal_delivery(conn, &pending)
+            .await?;
+        Ok(())
+    }
+
     /// Revokes all active workflow proposal scopes and assignments for `run_id`.
     #[sole_writer::write(conn, _now)]
     pub async fn revoke_workflow_proposals_for_run(
