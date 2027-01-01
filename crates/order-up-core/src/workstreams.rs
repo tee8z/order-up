@@ -10,6 +10,7 @@ use crate::config::ProjectRegistry;
 use crate::format_utc_seconds;
 use crate::kinds::type_of_stage;
 use crate::model::{RunRow, RunTransitionRow};
+use crate::needs_you::is_pr_review_run;
 
 pub const STAGES: &[&str] = &[
     "shaping",
@@ -62,14 +63,28 @@ pub fn stage_of(stage: &str, deployed: bool, reached: &[String]) -> &'static str
         .unwrap_or("shaping")
 }
 
+// Both pass and changes requested finish a standalone review with "done".
+// Only a merge event can move that review's track past review.
+fn run_track(run: &RunRow, outcome: &str, reached: &[String]) -> &'static str {
+    if outcome == "done"
+        && is_pr_review_run(run.task_spec.as_deref())
+        && !reached.iter().any(|stage| stage == "merged")
+    {
+        return "review";
+    }
+    stage_of(outcome, false, reached)
+}
+
 /// Exact port of `workstreams.py::waiting_on_owner`.
 pub fn waiting_on_owner(stage: &str) -> bool {
     STALLED.contains(&stage) || OWNER_WAIT.contains(&stage)
 }
 
-/// Exact port of `workstreams.py::is_implementation`.
+/// Check runs, feedback and standalone PR reviews do not own the implementation.
 pub fn is_implementation(run: &RunRow) -> bool {
-    run.stage_id.is_empty() && run.feedback_parent.as_deref().is_none_or(str::is_empty)
+    run.stage_id.is_empty()
+        && run.feedback_parent.as_deref().is_none_or(str::is_empty)
+        && !is_pr_review_run(run.task_spec.as_deref())
 }
 
 /// Exact port of `workstreams.py::lane`.
@@ -86,21 +101,22 @@ pub fn placing(run: &RunRow) -> (&str, i64) {
     (run.created.as_str(), run.attempt)
 }
 
-/// Exact port of `workstreams.py::current_runs`.
+/// Keep the latest run in each lane, separating standalone PR reviews from implementation.
 pub fn current_runs(runs: &[RunRow]) -> Vec<&RunRow> {
     current_runs_iter(runs)
 }
 
 pub(crate) fn current_runs_iter<'a>(runs: impl IntoIterator<Item = &'a RunRow>) -> Vec<&'a RunRow> {
-    let mut order: Vec<(&'a str, &'a str, &'a str)> = Vec::new();
-    let mut newest: HashMap<(&'a str, &'a str, &'a str), &'a RunRow> = HashMap::new();
+    let mut order = Vec::new();
+    let mut newest: HashMap<_, &'a RunRow> = HashMap::new();
     let mut loose = Vec::new();
     for run in runs {
         if run.identifier.is_empty() {
             loose.push(run);
             continue;
         }
-        let key = lane(run);
+        // A review can share all three lane fields with its implementation.
+        let key = (lane(run), is_pr_review_run(run.task_spec.as_deref()));
         match newest.get(&key) {
             None => {
                 order.push(key);
@@ -376,7 +392,7 @@ pub fn build_workstream_history(
                 .map(|s| s.stage.clone())
                 .unwrap_or_else(|| run.stage.clone());
             let reached: Vec<String> = steps.iter().map(|s| s.stage.clone()).collect();
-            let stage = stage_of(&outcome, false, &reached).to_owned();
+            let stage = run_track(run, &outcome, &reached).to_owned();
             let summary = if current {
                 truncate_chars(&run.summary, 600)
             } else {
@@ -573,7 +589,7 @@ pub fn build_stored_board(
     let mut needs_you: Vec<Value> = Vec::new();
 
     for &run in &primary_runs {
-        let stage = stage_of(&run.stage, false, &[]);
+        let stage = run_track(run, &run.stage, &[]);
         let idx = stage_index(stage);
         let run_needs_you = !run.is_cancelled() && waiting_on_owner(&run.stage);
         let issue_ref = (!run.identifier.is_empty()).then_some(run.identifier.as_str());
@@ -737,6 +753,116 @@ mod tests {
             published_branch: None,
             order_id: None,
         }
+    }
+
+    fn review_run() -> RunRow {
+        let mut run = sample_run("review", "DEMO-1", "demo", "done");
+        run.pr_url = Some("https://github.com/example/demo/pull/7".to_owned());
+        run.task_spec = Some(json!({
+            "inputs": {"kind": crate::lessons::PR_REVIEW_TASK, "pr_number": 7, "pr_url": run.pr_url}
+        }).to_string());
+        run
+    }
+
+    fn demo_board(runs: &[RunRow]) -> StoredBoard {
+        build_stored_board(
+            runs,
+            &ProjectRegistry::default(),
+            "operator",
+            &Default::default(),
+            "DEMO",
+            datetime!(2026-12-04 19:00 UTC),
+            &Default::default(),
+        )
+    }
+
+    #[test]
+    fn completed_pr_review_stays_on_review_track_for_both_verdicts() {
+        for verdict in ["pass", "changes"] {
+            let mut review = review_run();
+            review.summary = format!("Independent review of PR #7: **{verdict}**");
+            let board = demo_board(&[review]);
+            let row = &board.projects[0]["workstreams"][0];
+            assert_eq!(row["status"], "done");
+            assert_eq!(row["stage"], "review");
+            assert_eq!(
+                row["track"],
+                json!({"stage": "review", "index": 3, "stages": STAGES})
+            );
+            assert_eq!(row["prs"][0], "https://github.com/example/demo/pull/7");
+            assert_eq!(row["needsYou"], false);
+            assert!(board.needs_you.is_empty());
+        }
+    }
+
+    #[test]
+    fn newer_review_cannot_hide_the_implementation_or_its_merge() {
+        let mut review = review_run();
+        review.created = "2026-12-04T18:05:00+00:00".to_owned();
+        review.updated = "2026-12-04T18:15:00+00:00".to_owned();
+        for (stage, track, status) in [
+            ("coding", "coding", "active"),
+            ("pr_open", "pr", "active"),
+            ("merged", "merged", "done"),
+            ("done", "merged", "done"),
+        ] {
+            let implementation = sample_run("implementation", "DEMO-1", "demo", stage);
+            let mut runs = [review.clone(), implementation];
+            for _ in 0..2 {
+                let board = demo_board(&runs);
+                let rows = board.projects[0]["workstreams"].as_array().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["runId"], "implementation");
+                assert_eq!(rows[0]["status"], status);
+                assert_eq!(rows[0]["stage"], track);
+                assert_eq!(rows[0]["track"]["stage"], track);
+                assert_eq!(rows[0]["laneRuns"], json!(["review"]));
+                runs.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn review_awaiting_input_stays_in_attention_alongside_the_implementation() {
+        let mut review = review_run();
+        review.stage = "needs_you".to_owned();
+        let implementation = sample_run("implementation", "DEMO-1", "demo", "coding");
+        let board = demo_board(&[review, implementation]);
+        assert_eq!(
+            board.projects[0]["workstreams"][0]["runId"],
+            "implementation"
+        );
+        assert_eq!(board.needs_you_count, 1);
+        assert_eq!(board.needs_you[0]["runId"], "review");
+    }
+
+    #[test]
+    fn review_history_preserves_outcome_and_separate_merge_evidence() {
+        let mut review = review_run();
+        review.attempt = 2;
+        let transitions =
+            [(1, "reviewing"), (1, "done"), (2, "merged"), (2, "done")].map(|(attempt, stage)| {
+                RunTransitionRow {
+                    run_id: review.id.clone(),
+                    attempt,
+                    stage: stage.to_owned(),
+                    stamp: None,
+                }
+            });
+        let history = build_workstream_history(
+            "DEMO-1",
+            &[review],
+            &transitions,
+            &["staging".to_owned()],
+            &HashMap::new(),
+            datetime!(2026-12-04 19:00 UTC),
+        )
+        .unwrap();
+        assert_eq!(history.attempts.len(), 2);
+        assert_eq!(history.attempts[0].stage, "review");
+        assert_eq!(history.attempts[0].outcome, "done");
+        assert_eq!(history.attempts[1].stage, "merged");
+        assert_eq!(history.live, ["staging"]);
     }
 
     #[test]

@@ -125,7 +125,7 @@ const SIGNAL_RANK: Record<AndonSignal, number> = {
 /** Summarize a ticket's live threads + board row into a single sidebar Andon lamp + sort rank. */
 export function summarizeSidebarTicket(
   threads: readonly Agent[],
-  row: (Row & { status?: string | null }) | null,
+  row: Row | null,
 ): SidebarTicketSummary {
   let best: AndonSignal = "idle";
   let activeCount = 0;
@@ -156,7 +156,8 @@ export function summarizeSidebarTicket(
     stageLabel = shown.label;
     if (row.needsYou) {
       promote("decision");
-    } else if (row.track.stage === "coding" || row.track.stage === "verifying" || row.track.stage === "review") {
+    } else if (row.track.stage === "coding" || row.track.stage === "verifying" ||
+        (row.track.stage === "review" && row.status !== "done")) {
       promote("moving");
     } else if (row.track.stage === "shaping") {
       promote("waiting");
