@@ -35,6 +35,7 @@ pub(crate) async fn link(
     new_id: &str,
     now: OffsetDateTime,
 ) -> Result<bool> {
+    crate::controller_store::ControllerStore::ensure_not_closing(conn, old_id).await?;
     let read = OrderUpReadStore;
     let old = read
         .run_by_id(conn, old_id)
@@ -186,6 +187,7 @@ pub(crate) async fn settle(
          JOIN run_paseo_bindings b USING(owner,paseo_server_id,conversation_agent_id)
          WHERE b.run_id=? AND r.id!=b.run_id AND r.target_id=? AND r.updated<=?
            AND r.stage IN ('needs_you','failed','interrupted')
+           AND NOT EXISTS (SELECT 1 FROM pending_pr_closes WHERE run_id=r.id)
            AND (r.pr_url=? OR EXISTS (SELECT 1 FROM run_thread_events e
               WHERE e.run_id=r.id AND e.kind='replacement_linked'
                 AND e.attempt=r.attempt AND json_extract(e.payload_json,'$.replacement_run_id')=b.run_id))",

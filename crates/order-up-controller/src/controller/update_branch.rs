@@ -1,4 +1,4 @@
-//! Explicit `update_branch` RPC bound to the signed, originating Paseo conversation,
+//! Explicit `update_branch`, `close_pr` and `reconcile_pr_close` RPCs bound to the signed originating conversation,
 //! plus read-only delayed reconciliation across controller ticks and restarts.
 //!
 //! Invokes GitHub's Update Pull Request Branch API (`PUT /pulls/{number}/update-branch`
@@ -23,13 +23,18 @@ use order_up_core::{
         PR_REVIEW_TASK,
     },
     model::RunRow,
-    settings::{PaseoReleaseSetting, PASEO_RELEASE},
 };
 use order_up_db::{
     MarkPrBranchUpdateUnresolvedRequest, PendingPrBranchUpdate, PendingPrBranchUpdateStatus,
     RecordPrBranchUpdatePendingRequest, RecordPrBranchUpdatedRequest, ACTIVE_STAGES,
 };
 use serde_json::{json, Value};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Action<'a> {
+    Update,
+    Close { recovery_head: Option<&'a str> },
+}
 
 const MAX_TASK_SPEC_DEPTH: usize = 32;
 
@@ -74,7 +79,7 @@ fn is_active_flag_value(v: &Value) -> bool {
 fn inspect_task_spec_value(value: &Value, depth: usize) -> Result<()> {
     ensure!(
         depth <= MAX_TASK_SPEC_DEPTH,
-        "Task metadata exceeds maximum nesting depth; refusing update_branch"
+        "Task metadata exceeds maximum nesting depth; refusing this PR operation"
     );
     match value {
         Value::Object(map) => {
@@ -87,11 +92,11 @@ fn inspect_task_spec_value(value: &Value, depth: usize) -> Result<()> {
                                 kind,
                                 PR_REVIEW_TASK | BOOTSTRAP_VERIFICATION_TASK | FRICTION_UPKEEP_TASK
                             ),
-                            "Review-only, bootstrap, or upkeep runs cannot use update_branch"
+                            "Review-only, bootstrap, or upkeep runs cannot use this PR operation"
                         );
                         ensure!(
                             !kind.to_ascii_lowercase().contains("release"),
-                            "Release work cannot use update_branch"
+                            "Release work cannot use this PR operation"
                         );
                     }
                 }
@@ -101,12 +106,12 @@ fn inspect_task_spec_value(value: &Value, depth: usize) -> Result<()> {
                     || lower.starts_with("stack_"))
                     && is_active_flag_value(val)
                 {
-                    bail!("Runs with pinned parents cannot use update_branch");
+                    bail!("Runs with pinned parents cannot use this PR operation");
                 }
                 if (RELEASE_TASK_KEYS.contains(&lower.as_str()) || lower.contains("release"))
                     && is_active_flag_value(val)
                 {
-                    bail!("Release work cannot use update_branch");
+                    bail!("Release work cannot use this PR operation");
                 }
                 inspect_task_spec_value(val, depth + 1)?;
             }
@@ -125,11 +130,11 @@ fn inspect_task_spec_value(value: &Value, depth: usize) -> Result<()> {
 fn check_run_task_eligibility(run: &RunRow) -> Result<()> {
     ensure!(
         run.feedback_parent.is_none(),
-        "Pinned parent or child feedback runs cannot use update_branch"
+        "Pinned parent or child feedback runs cannot use this PR operation"
     );
     ensure!(
         run.stage_id.is_empty(),
-        "Staged or release pipeline runs cannot use update_branch"
+        "Staged or release pipeline runs cannot use this PR operation"
     );
     if let Some(kind) = run_task_kind(run.task_spec.as_deref()) {
         ensure!(
@@ -137,11 +142,11 @@ fn check_run_task_eligibility(run: &RunRow) -> Result<()> {
                 kind.as_str(),
                 PR_REVIEW_TASK | BOOTSTRAP_VERIFICATION_TASK | FRICTION_UPKEEP_TASK
             ),
-            "Review-only, bootstrap, or upkeep runs cannot use update_branch"
+            "Review-only, bootstrap, or upkeep runs cannot use this PR operation"
         );
         ensure!(
             !kind.to_ascii_lowercase().contains("release"),
-            "Release work cannot use update_branch"
+            "Release work cannot use this PR operation"
         );
     }
     if let Some(raw_spec) = run
@@ -151,10 +156,10 @@ fn check_run_task_eligibility(run: &RunRow) -> Result<()> {
         .filter(|s| !s.is_empty())
     {
         let parsed: Value = serde_json::from_str(raw_spec)
-            .context("Malformed task_spec metadata; refusing update_branch")?;
+            .context("Malformed task_spec metadata; refusing this PR operation")?;
         ensure!(
             parsed.is_object(),
-            "Malformed non-object task_spec metadata; refusing update_branch"
+            "Malformed non-object task_spec metadata; refusing this PR operation"
         );
         inspect_task_spec_value(&parsed, 0)?;
     }
@@ -430,30 +435,9 @@ fn is_deterministic_write_refusal(err: &AdapterError) -> bool {
 
 impl Controller {
     async fn check_verified_paseo_peer(&self) -> Result<()> {
-        let raw = self
-            .deps
-            .db
-            .setting_value(PASEO_RELEASE.as_str())
-            .await?
-            .context("Paseo peer compatibility state is unknown; refusing update_branch")?;
-        let setting: PaseoReleaseSetting = serde_json::from_value(raw)
-            .context("Paseo peer compatibility state is malformed; refusing update_branch")?;
-        let running = setting
-            .running
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
-        let verified = setting
-            .verified
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
         ensure!(
-            running.is_some()
-                && verified.is_some()
-                && setting.verified_match
-                && setting.refused_clients.is_empty(),
-            "Paseo peer is unknown, outdated, or refused; upgrade before requesting update_branch"
+            self.deps.db.paseo_permits_pr_mutation().await?,
+            "Paseo peer is unknown, outdated, or refused; upgrade before requesting this PR operation"
         );
         Ok(())
     }
@@ -665,13 +649,24 @@ impl Controller {
         Ok(confirmed)
     }
 
-    pub(super) async fn rpc_update_branch(
+    pub(super) async fn rpc_owned_pr(
         &self,
         req: &UpdateBranchRpcRequest,
         origin: Option<VerifiedPaseoOrigin>,
+        action: Action<'_>,
     ) -> Result<Value> {
         let (_, head) = req.validate()?;
         let origin = origin.context("A signed Paseo conversation is required")?;
+        let closing = match action {
+            Action::Update => false,
+            Action::Close { .. } => {
+                ensure!(
+                    !origin.owner.is_empty() && origin.owner == self.deps.config.owner,
+                    "Only the configured owner can close a PR"
+                );
+                true
+            }
+        };
         self.require_source_chat(&req.run_id, &origin).await?;
         self.check_verified_paseo_peer().await?;
 
@@ -683,25 +678,22 @@ impl Controller {
             .context("Run not found")?;
         ensure!(
             !run.is_cancelled()
-                && matches!(
-                    run.stage.as_str(),
-                    "pr_open" | "needs_you" | "failed" | "interrupted"
-                ),
-            "Run is cancelled, active, or already terminal and cannot use update_branch"
-        );
-        ensure!(
-            !db.is_run_superseded(&run.id, run.attempt).await?,
-            "Run has been superseded by a newer replacement run"
+                && ((closing && run.stage == "closed")
+                    || matches!(
+                        run.stage.as_str(),
+                        "pr_open" | "needs_you" | "failed" | "interrupted"
+                    )),
+            "Run is cancelled, active, or already terminal and cannot use this PR operation"
         );
         check_run_task_eligibility(&run)?;
         ensure!(
             !run.profile_hash.is_empty(),
-            "Run target policy digest is unknown; refusing update_branch"
+            "Run target policy digest is unknown; refusing this PR operation"
         );
         ensure!(
             run.head.as_deref() == Some(head)
                 && run.published_head.as_deref().is_none_or(|ph| ph == head),
-            "Run head changed; refresh the original run before calling update_branch"
+            "Run head changed; refresh the original run before retrying"
         );
 
         let registry = self
@@ -715,15 +707,15 @@ impl Controller {
             .context("Target not enrolled")?;
         ensure!(
             !profile.uses_git_queue(),
-            "update_branch requires a pull-request forge target"
+            "This operation requires a pull-request forge target"
         );
         ensure!(
             run.profile_hash == profile.digest(),
-            "Target policy changed; refresh the run before calling update_branch"
+            "Target policy changed; refresh the run before retrying"
         );
         ensure!(
             !is_release_branch_name(&profile.branch),
-            "Release branch targets cannot use update_branch"
+            "Release branch targets cannot use this PR operation"
         );
 
         let cfg = &self.deps.config;
@@ -734,7 +726,7 @@ impl Controller {
         );
         ensure!(
             !cfg.land_dry_run,
-            "Landing is in dry-run mode. No live branch update was requested."
+            "Landing is in dry-run mode. No live PR change was requested."
         );
         ensure!(
             !self.deps.github.is_read_only_for(&profile.repository),
@@ -780,9 +772,20 @@ impl Controller {
             .lock((repo.to_ascii_lowercase(), number))
             .await;
 
+        let superseded = db.is_run_superseded(&run.id, run.attempt).await?;
+        let held = closing
+            && db
+                .has_pending_pr_close(repo, i64::try_from(number)?, &run)
+                .await?;
+        ensure!(
+            !superseded || held,
+            "Run has been superseded by a newer replacement run"
+        );
+
         // Block repeat writes when a pending/unresolved branch-update intent already exists;
         // perform read-only reconciliation instead of calling GitHub write again.
         if let Some(existing) = db.pending_pr_branch_update(&run.id, run.attempt).await? {
+            ensure!(action == Action::Update, "Branch update is pending");
             return match self.reconcile_intent_locked(&existing, false).await? {
                 BranchUpdateReconcileOutcome::Confirmed {
                     new_head,
@@ -830,10 +833,24 @@ impl Controller {
             };
         }
 
+        let _admission = if closing {
+            Some((
+                db.land_admission(repo, number)
+                    .try_lock_owned()
+                    .context("Landing admission in progress")?,
+                db.branch_admission(&run.target_id, branch)
+                    .try_lock_owned()
+                    .context("Branch admission in progress")?,
+            ))
+        } else {
+            None
+        };
         let active = db.runs_in_stages(ACTIVE_STAGES).await?;
-        ensure!(
+        let conflicting_owner =
             conflicting_revision_owner(&active, Some(&run.id), &run.target_id, url, branch)
-                .is_none(),
+                .is_some();
+        ensure!(
+            !conflicting_owner || held,
             "Another active run is working on this PR"
         );
         let normalized_url = normalize_pr_url(url);
@@ -849,18 +866,18 @@ impl Controller {
                         && other.published_branch.as_deref() == Some(branch)))
         });
         ensure!(
-            !newer_peer,
+            !newer_peer || held,
             "A newer run now owns this PR; use the latest run instead"
         );
 
         if let Some(entry) = db.latest_land_entry_for_pr(repo, number).await? {
             ensure!(
                 !entry.state.is_active(),
-                "PR is currently queued in the Land Queue; refusing update_branch"
+                "PR is currently queued in the Land Queue; refusing this PR operation"
             );
             ensure!(
                 entry.depends_on_pr.is_none() && entry.stack_base.is_none(),
-                "PR is stacked on a pinned parent PR in the Land Queue; refusing update_branch"
+                "PR is stacked on a pinned parent PR in the Land Queue; refusing this PR operation"
             );
         }
         let git_queued = db.active_git_queue().await?.iter().any(|e| {
@@ -872,9 +889,193 @@ impl Controller {
         });
         ensure!(
             !git_queued,
-            "Run is currently queued in The Pass; refusing update_branch"
+            "Run is currently queued in The Pass; refusing this PR operation"
         );
 
+        if let Action::Close { recovery_head } = action {
+            let owners = db.read_handle().runs_for_canonical_pr(repo, number).await?;
+            // A newer owner blocks all writes by the old run, but cannot
+            // inherit or prevent read-only resolution of its durable hold.
+            let owns_pr = !superseded
+                && !conflicting_owner
+                && !newer_peer
+                && owners.first().is_some_and(|r| r.id == run.id)
+                && !owners.iter().skip(1).any(|r| {
+                    r.created == run.created || (!r.is_cancelled() && r.stage == "pr_open")
+                });
+            ensure!(owns_pr || held, "PR ownership is ambiguous or stale");
+            // A separate signed request can identify a changed head only for
+            // terminal settlement. It must never authorize a GitHub write.
+            if recovery_head.is_some() {
+                ensure!(held, "No pending close for this publication");
+            }
+            let reconcile_only =
+                recovery_head.is_some() || (held && (!owns_pr || run.stage == "closed"));
+            ensure!(
+                run.published_head.as_deref() == Some(head)
+                    && number > 0
+                    && url
+                        .eq_ignore_ascii_case(&format!("https://github.com/{repo}/pull/{number}")),
+                "Missing or ambiguous publication identity"
+            );
+            let verify = |live: &PrBranchUpdateInfo| -> Result<()> {
+                ensure!(
+                    live.url.eq_ignore_ascii_case(url)
+                        && live.number == number
+                        && live.is_cross_repository == Some(false)
+                        && live.head_ref_name == branch
+                        && live.head_ref_oid == recovery_head.unwrap_or(head)
+                        && (recovery_head.is_none() || live.state == PullRequestState::Closed)
+                        && live.base_ref_name == profile.branch
+                        && live.default_branch_name.as_ref() == Some(&profile.branch)
+                        && live.state != PullRequestState::Merged
+                        && live.auto_merge_enabled == Some(false)
+                        && live.in_merge_queue == Some(false),
+                    "PR identity, head or landing state does not permit close"
+                );
+                Ok(())
+            };
+            let info = self.deps.github.inspect_pr_for_close(repo, number).await?;
+            verify(&info)?;
+            let current = db
+                .read_handle()
+                .run_by_id(&run.id)
+                .await?
+                .context("Run disappeared")?;
+            ensure!(
+                current.attempt == run.attempt
+                    && current.stage == run.stage
+                    && !current.is_cancelled()
+                    && current.head == run.head
+                    && current.published_head == run.published_head
+                    && current.published_branch == run.published_branch
+                    && current.pr_url == run.pr_url
+                    && (reconcile_only || !db.is_run_superseded(&run.id, run.attempt).await?)
+                    && db.active_land_conflict(&run.id).await?.is_none()
+                    && !db.active_land_queue().await?.iter().any(|e| (e
+                        .repository
+                        .eq_ignore_ascii_case(repo)
+                        && e.pr_number == number)
+                        || e.run_id.as_deref() == Some(&run.id)),
+                "Run changed or landing is active"
+            );
+            let open = info.state == PullRequestState::Open;
+            ensure!(
+                !open || (!reconcile_only && run.stage != "closed"),
+                "Cannot write to a retired or superseded PR"
+            );
+            let fresh = !reconcile_only
+                && run.stage != "closed"
+                && db
+                    .reserve_pr_close(repo.into(), i64::try_from(number)?, run.clone())
+                    .await?;
+            // GitHub can close the PR between inspections. Once a terminal
+            // state is observed, only confirmed receipt settlement can release
+            // the hold. Never PATCH a PR already closed by another actor.
+            let changed = if open {
+                let latest = self.deps.github.inspect_pr_for_close(repo, number).await?;
+                let preflight = verify(&latest).and_then(|()| {
+                    ensure!(
+                        latest.is_draft == info.is_draft,
+                        "PR changed during close preparation"
+                    );
+                    Ok(())
+                });
+                if let Err(err) = preflight {
+                    if fresh && latest.state == PullRequestState::Open {
+                        db.release_rejected_close(run.id.clone()).await?;
+                    }
+                    return Err(err);
+                }
+                latest.state == PullRequestState::Open
+            } else {
+                false
+            };
+            if changed {
+                // Preflight awaited network I/O. Recheck mutable policy and ownership
+                // before sending the write, retaining the original reservation on uncertainty.
+                ensure!(
+                    !self.git_paused().await?,
+                    "Execution is on hold or the builder is reserved"
+                );
+                self.require_source_chat(&run.id, &origin).await?;
+                let targets = cfg
+                    .try_load_registry()
+                    .context("Target policy unreadable")?;
+                ensure!(
+                    targets
+                        .targets
+                        .get(&run.target_id)
+                        .is_some_and(|p| p.digest() == run.profile_hash)
+                        && !self.deps.github.is_read_only_for(repo)
+                        && db
+                            .pending_pr_branch_update(&run.id, run.attempt)
+                            .await?
+                            .is_none(),
+                    "Close authorization changed"
+                );
+                ensure!(
+                    !db.reserve_pr_close(repo.into(), i64::try_from(number)?, run.clone())
+                        .await?,
+                    "Close reservation changed"
+                );
+                if let Err(err) = self.deps.github.close_pr(repo, number).await {
+                    if fresh && matches!(err.status_code(), Some(401 | 403 | 404 | 422)) {
+                        db.release_rejected_close(run.id.clone()).await?;
+                    }
+                    return Err(err.into());
+                }
+                let after = self.deps.github.inspect_pr_for_close(repo, number).await?;
+                verify(&after)?;
+                ensure!(
+                    after.state == PullRequestState::Closed && after.is_draft == info.is_draft,
+                    "PR close not confirmed"
+                );
+            }
+            let receipt = self
+                .deps
+                .github
+                .fetch_pr_lifecycle(repo, number, time::OffsetDateTime::now_utc())
+                .await?;
+            ensure!(
+                receipt.url.eq_ignore_ascii_case(url)
+                    && receipt.repository.eq_ignore_ascii_case(repo)
+                    && receipt.number == number
+                    && receipt.merged_at.is_none(),
+                "Invalid closed PR receipt"
+            );
+            let closed = receipt.closed_at.context("Missing GitHub closure time")?;
+            if recovery_head.is_some() {
+                verify(&self.deps.github.inspect_pr_for_close(repo, number).await?)?;
+            }
+            use order_up_core::format_utc_seconds;
+            let delivery = order_up_db::UpsertDeliveryPrRequest {
+                issue_ref: run.identifier.clone(),
+                repository: repo.into(),
+                number: i64::try_from(number)?,
+                opened_at: format_utc_seconds(receipt.opened_at),
+                merged_at: None,
+                closed_at: Some(format_utc_seconds(closed)),
+                url: url.into(),
+                observed_at: format_utc_seconds(receipt.observed_at),
+            };
+            if run.stage != "closed" || reconcile_only {
+                ensure!(
+                    db.settle_owner_close(run.clone(), delivery).await?,
+                    "Run changed before reconciliation"
+                );
+            }
+            if let Some(closed_head) = recovery_head {
+                return Ok(json!({
+                    "ok":true, "action":"reconcile_pr_close", "status":"already_closed",
+                    "confirmed":true, "changed":false, "merged":false, "run_id":run.id,
+                    "pr_url":url, "branch":branch, "head":head, "closed_head":closed_head
+                }));
+            }
+            return Ok(
+                json!({"ok":true,"action":"close_pr","status": if changed { "closed" } else { "already_closed" },"confirmed":true,"changed":changed,"run_id":run.id,"pr_url":url,"branch":branch,"head":head,"merged":false}),
+            );
+        }
         let info = self
             .deps
             .github

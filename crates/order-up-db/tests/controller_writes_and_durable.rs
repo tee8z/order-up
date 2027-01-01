@@ -599,6 +599,148 @@ async fn wait_for_prior_writes(db: &OrderUpWriteDb) {
 }
 
 #[tokio::test]
+async fn pending_close_blocks_publication_replay_and_resume_after_restart() {
+    use sqlx::Connection;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("publication.sqlite3");
+    let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
+    let (_, cached) = replay_requests();
+    let replay = ClaimPublicationRequest {
+        run_id: "new-claim".into(),
+        repository: "another/repo".into(),
+        ..cached.clone()
+    };
+    let unrelated = ClaimPublicationRequest {
+        run_id: "different-branch".into(),
+        branch: "order-up/unrelated".into(),
+        ..cached.clone()
+    };
+    for (id, claim, target) in [
+        (200, &cached, "alias"),
+        (201, &replay, "order-up"),
+        (202, &unrelated, "order-up"),
+    ] {
+        db.insert_run(InsertRunRequest {
+            run_id: Some(claim.run_id.clone()),
+            target_id: target.into(),
+            ..sample_run_req(id, &format!("LAB-{id}"), "publish_queued")
+        })
+        .await
+        .unwrap();
+        db.update_run_fields(UpdateRunFieldsRequest {
+            run_id: claim.run_id.clone(),
+            head: Some(claim.head.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    let original = db.claim_publication_durable(cached.clone()).await.unwrap();
+    // The journal rejects a different payload for the same operation ID
+    // before admission. An identical replay still returns the original receipt.
+    let changed = ClaimPublicationRequest {
+        branch: unrelated.branch.clone(),
+        ..cached.clone()
+    };
+    let err = db.claim_publication_durable(changed).await.unwrap_err();
+    assert!(matches!(
+        err,
+        OrderWriteError::Durable(sole_writer::durable::SubmitError::Conflict)
+    ));
+    assert_eq!(
+        db.claim_publication_durable(cached.clone()).await.unwrap(),
+        original
+    );
+    close_writer(writer).await;
+    drop(db);
+
+    // Simulate a previous writer leaving a successful claim and an unresolved
+    // close. The cached claim matches only by repository, the new one by target.
+    let mut conn = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new().filename(&path),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO pending_pr_closes(repository, pr_number, run_id, target_id, branch)
+         VALUES ('Example/Order-Up', 42, 'owner', 'order-up', ?)",
+    )
+    .bind(&cached.branch)
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+
+    let (db, writer) = OrderUpWriteDb::open(&path, 16, None).await.unwrap();
+    for result in [
+        db.claim_publication_durable(cached.clone())
+            .await
+            .map(|_| ()),
+        db.resume_publishing(cached.run_id, cached.head).await,
+    ] {
+        assert!(matches!(
+            result,
+            Err(OrderWriteError::Domain(
+                order_up_core::OrderUpError::Conflict(_)
+            ))
+        ));
+    }
+
+    // Submit directly to exercise the writer even when preflight would refuse.
+    let command = DurableSplitCommand::ClaimPublication(replay.clone());
+    let op_id = command.operation_id();
+    db.submit_durable_split(command).await.unwrap();
+    wait_for_prior_writes(&db).await;
+    let receipt = db.durable_split_status(op_id).await.unwrap().unwrap();
+    assert_eq!(receipt.state, DurableState::Rejected);
+    assert_eq!(receipt.error_code.as_deref(), Some("conflict"));
+    assert!(db
+        .publication_claim(&replay.run_id)
+        .await
+        .unwrap()
+        .is_none());
+    let run = db
+        .read_handle()
+        .run_by_id(&replay.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.stage, "publish_queued");
+    assert!(run.published_branch.is_none());
+
+    let receipt = db
+        .claim_publication_durable(unrelated.clone())
+        .await
+        .unwrap();
+    assert_eq!(receipt.state, DurableState::Succeeded);
+
+    // Keep the journal payload identical and change only the live claim.
+    // Replaying the receipt must not recreate a claim that was removed.
+    db.delete_publication_claim(unrelated.run_id.clone())
+        .await
+        .unwrap();
+    let err = db
+        .claim_publication_durable(unrelated.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            OrderWriteError::Domain(order_up_core::OrderUpError::Conflict(reason))
+                if reason == "Publication claim changed"
+        ),
+        "{err}"
+    );
+    assert!(db
+        .publication_claim(&unrelated.run_id)
+        .await
+        .unwrap()
+        .is_none());
+    close_writer(writer).await;
+}
+
+#[tokio::test]
 async fn durable_outbox_and_publication_claims_survive_crash_replay_and_deduplicate() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("durable.sqlite3");

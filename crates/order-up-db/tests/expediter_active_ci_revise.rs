@@ -26,6 +26,9 @@ use sqlx::{sqlite::SqliteConnectOptions, Connection, Row, SqliteConnection};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+#[path = "support/pending_close.rs"]
+mod pending_close;
+
 async fn setup() -> (TempDir, OrderUpWriteDb, Writer, SqliteConnection) {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("runs.sqlite3");
@@ -555,22 +558,33 @@ async fn ci_revise_admit_happy_path_idempotency_restart_durability_cap_and_coold
     assert_eq!(sweep1_at, t1_unix);
     assert_eq!(props1.len(), 1);
 
-    let req1 = AdmitAutoReviseRunRequest::try_new_ci_at_nanos(
-        build_ci_admit_input(
-            "child-1",
-            "parent-42",
-            &head1,
-            "cargo-test",
-            "alice",
-            600,
-            2,
-            600,
-            t1_unix,
-            seq1,
-        ),
-        t1_nanos,
-    )
-    .unwrap();
+    let request = || {
+        AdmitAutoReviseRunRequest::try_new_ci_at_nanos(
+            build_ci_admit_input(
+                "child-1",
+                "parent-42",
+                &head1,
+                "cargo-test",
+                "alice",
+                600,
+                2,
+                600,
+                t1_unix,
+                seq1,
+            ),
+            t1_nanos,
+        )
+        .unwrap()
+    };
+    close_writer(writer).await;
+    drop(db);
+    pending_close::assert_held_after_restart(&_dir, &mut conn, "parent-42", 42, BRANCH, request)
+        .await;
+    let (db, writer) = OrderUpWriteDb::open(&_dir.path().join("runs.sqlite3"), 32, None)
+        .await
+        .unwrap();
+    db.mutations().clock().pin(Some(t1_dt));
+    let req1 = request();
     let out1 = db.admit_auto_revise_run(req1).await.unwrap();
     assert!(matches!(
         out1,

@@ -792,6 +792,20 @@ pub async fn admit_auto_revise_run(
     {
         return Ok(AutoReviseAdmitOutcome::ParentStale);
     }
+    // Both triggers share this writer transaction with close reservation. After a
+    // restart, a retained ambiguous close still owns each of these identities.
+    if crate::controller_store::pr_mutation_blocked_by_close(
+        conn,
+        Some(&req.parent_run_id),
+        req.repository.trim(),
+        req.pr_number,
+        &req.target_id,
+        &req.head_branch,
+    )
+    .await?
+    {
+        return Ok(AutoReviseAdmitOutcome::ParentStale);
+    }
     let parent_row = sqlx::query(
         "SELECT stage, attempt, cancel, target_id, pr_url, published_branch, published_head, head, summary
          FROM runs

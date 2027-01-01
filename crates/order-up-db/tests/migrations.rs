@@ -2439,3 +2439,27 @@ async fn migration_0041_admits_tie_breaker_session_usage_and_trace_retrieval() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn pending_close_prevents_downgrade() {
+    let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    let up = include_str!("../migrations/0046_pending_pr_closes.up.sql");
+    let down = include_str!("../migrations/0046_pending_pr_closes.down.sql");
+    sqlx::raw_sql(up).execute(&mut conn).await.unwrap();
+    sqlx::query("INSERT INTO pending_pr_closes VALUES ('acme/demo',42,'run','target','branch')")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    assert!(sqlx::raw_sql(down).execute(&mut *tx).await.is_err());
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        sqlx::query("DELETE FROM pending_pr_closes")
+            .execute(&mut conn)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    sqlx::raw_sql(down).execute(&mut conn).await.unwrap();
+}

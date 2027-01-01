@@ -428,6 +428,22 @@ impl GitHub for DryRunGitHub {
         ))
     }
 
+    async fn inspect_pr_for_close(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> AdapterResult<PrBranchUpdateInfo> {
+        self.inner.inspect_pr_for_close(repository, number).await
+    }
+
+    async fn close_pr(&self, repository: &str, number: u64) -> AdapterResult<()> {
+        self.suppress("close_pr", format!("{repository}#{number}"));
+        Err(AdapterError::refused(
+            None,
+            format!("{DRY_RUN_SIMULATED}: closing a PR is not allowed in dry-run"),
+        ))
+    }
+
     async fn inspect_pr_for_branch_update(
         &self,
         repository: &str,
@@ -534,6 +550,21 @@ mod tests {
 
     #[async_trait]
     impl GitHub for FakeForge {
+        async fn inspect_pr_for_close(
+            &self,
+            repository: &str,
+            number: u64,
+        ) -> AdapterResult<PrBranchUpdateInfo> {
+            Err(AdapterError::unavailable(format!(
+                "inspection of {repository}#{number}"
+            )))
+        }
+
+        async fn close_pr(&self, _: &str, _: u64) -> AdapterResult<()> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
         async fn view_pr(&self, _: &str) -> AdapterResult<PullRequestView> {
             unimplemented!()
         }
@@ -774,6 +805,24 @@ mod tests {
             forge.pr.lock().unwrap().as_ref().unwrap().state,
             PullRequestState::Open
         );
+    }
+
+    #[tokio::test]
+    async fn dry_run_passes_through_close_inspection_and_records_only_the_suppressed_write() {
+        let forge = FakeForge::with(approved_pr());
+        let g = guard(&forge, DryRunOptions::default());
+        let read = g.inspect_pr_for_close("example/demo", 7).await.unwrap_err();
+        assert!(read.to_string().contains("inspection of example/demo#7"));
+        let write = g.close_pr("example/demo", 7).await.unwrap_err();
+        assert!(write.to_string().contains(DRY_RUN_SIMULATED));
+        assert_eq!(
+            g.ledger().events(),
+            vec![DryRunEvent::SuppressedWrite {
+                op: "close_pr",
+                target: "example/demo#7".into(),
+            }]
+        );
+        assert_eq!(forge.writes.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

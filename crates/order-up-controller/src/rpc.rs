@@ -251,6 +251,32 @@ pub struct UpdateBranchRpcRequest {
     pub head: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcilePrCloseRpcRequest {
+    pub run_id: String,
+    pub head: String,
+    pub closed_head: String,
+}
+
+impl ReconcilePrCloseRpcRequest {
+    /// Validate both the original publication and the separately confirmed closed head.
+    pub fn validate(self) -> Result<(UpdateBranchRpcRequest, String)> {
+        let original = UpdateBranchRpcRequest {
+            run_id: self.run_id,
+            head: self.head,
+        };
+        original.validate()?;
+        if self.closed_head == original.head
+            || !order_up_core::is_valid_git_sha1(&self.closed_head)
+            || self.closed_head.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            bail!("Expected a distinct lowercase closed head SHA");
+        }
+        Ok((original, self.closed_head))
+    }
+}
+
 impl UpdateBranchRpcRequest {
     /// Validate that `run_id` is a canonical non-nil UUID and `head` is a full
     /// lowercase 40-hex commit SHA.
@@ -492,6 +518,8 @@ pub enum ControllerRpcRequest {
     MergePr(PaseoPrRpcRequest),
     ResumePr(PaseoPrRpcRequest),
     UpdateBranch(UpdateBranchRpcRequest),
+    ClosePr(UpdateBranchRpcRequest),
+    ReconcilePrClose(ReconcilePrCloseRpcRequest),
     DraftDescription(DraftDescriptionRpcRequest),
     EditDraftDescription(Box<EditDraftDescriptionRpcRequest>),
     LinkReplacement(LinkReplacementRpcRequest),
@@ -577,6 +605,8 @@ impl ControllerRpcRequest {
                 | "merge_pr"
                 | "resume_pr"
                 | "update_branch"
+                | "close_pr"
+                | "reconcile_pr_close"
                 | "draft_description"
                 | "edit_draft_description"
                 | "link_replacement"
@@ -645,6 +675,8 @@ mod tests {
             "merge_pr",
             "resume_pr",
             "update_branch",
+            "close_pr",
+            "reconcile_pr_close",
             "draft_description",
             "enqueue",
         ] {
@@ -729,6 +761,37 @@ mod tests {
             parsed,
             ControllerRpcRequest::ResolveDecisionChat(_)
         ));
+    }
+
+    #[test]
+    fn reconcile_pr_close_requires_a_valid_original_and_distinct_lowercase_closed_head() {
+        let req = ReconcilePrCloseRpcRequest {
+            run_id: uuid::Uuid::new_v4().to_string(),
+            head: "a".repeat(40),
+            closed_head: "b".repeat(40),
+        };
+        let (original, closed) = req.clone().validate().unwrap();
+        assert_eq!(original.head, req.head);
+        assert_eq!(closed, req.closed_head);
+        for closed_head in [
+            req.head.clone(),
+            "B".repeat(40),
+            "b".repeat(39),
+            "x".repeat(40),
+        ] {
+            assert!(ReconcilePrCloseRpcRequest {
+                closed_head,
+                ..req.clone()
+            }
+            .validate()
+            .is_err());
+        }
+        assert!(ReconcilePrCloseRpcRequest {
+            run_id: uuid::Uuid::nil().to_string(),
+            ..req
+        }
+        .validate()
+        .is_err());
     }
 
     #[test]

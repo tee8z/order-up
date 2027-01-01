@@ -8,6 +8,7 @@
 //! or [`crate::durable_splits::OrderUpDurableCommands`].
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1119,12 +1120,26 @@ impl<'a> PrUrlWrite<'a> {
     /// Bytes that did not change keep a newer parser's result. A result of
     /// this or an older parser is replaced, which repairs a row left behind by
     /// an earlier release.
-    pub(crate) async fn finish(self, conn: &mut SqliteConnection) -> Result<()> {
+    pub(crate) async fn finish(
+        self,
+        conn: &mut SqliteConnection,
+        store: &ControllerStore,
+    ) -> Result<()> {
         if !crate::scorers::has_table(conn, "run_pr_observations").await? {
             return Ok(());
         }
         let after = stored_pr_url(conn, self.run_id).await?;
         if after != self.before {
+            ControllerStore::ensure_not_closing(conn, self.run_id).await?;
+            // Every publication path uses this writer transaction. If it
+            // precedes reservation, reserve_pr_close sees the new owner.
+            // Otherwise the close guard prevents a transfer during preflight.
+            store.ensure_pr_admission(
+                after
+                    .as_ref()
+                    .and_then(|(_, raw)| raw.as_deref())
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok()),
+            )?;
             sqlx::query("DELETE FROM run_pr_observations WHERE run_id = ?")
                 .bind(self.run_id)
                 .execute(&mut *conn)
@@ -1197,9 +1212,20 @@ async fn apply_pr_observation(
     Ok(applied.rows_affected())
 }
 
+#[derive(Debug, Eq, PartialEq, Hash)]
+enum AdmissionKey {
+    PullRequest(String, u64),
+    Branch(String, String),
+}
+
+type LandAdmissions = std::sync::Mutex<
+    std::collections::HashMap<AdmissionKey, std::sync::Weak<tokio::sync::Mutex<()>>>,
+>;
+
 /// Pure SQLite store for controller mutations.
 #[derive(Debug, Clone, Default)]
 pub struct ControllerStore {
+    land_admissions: Arc<LandAdmissions>,
     read: OrderUpReadStore,
     orders: OrderUpWriteStore,
 }
@@ -1529,9 +1555,210 @@ async fn is_provably_unlaunched_over_limit_cook_cleanup(
     Ok(has_owner_call_evidence)
 }
 
+pub(crate) async fn paseo_permits_pr_mutation(conn: &mut SqliteConnection) -> Result<bool> {
+    use order_up_core::settings::{PaseoReleaseSetting, PASEO_RELEASE};
+    let raw = OrderUpReadStore
+        .setting_raw(conn, PASEO_RELEASE.as_str())
+        .await?;
+    Ok(PaseoReleaseSetting::permits_pr_mutation(raw.as_deref()))
+}
+
+/// A sibling may already have committed its update before close admission.
+/// Unlike the reconciliation scan, malformed evidence cannot be skipped here.
+pub(crate) async fn close_blocked_by_branch_update(
+    conn: &mut SqliteConnection,
+    run: &RunRow,
+    repository: &str,
+    number: i64,
+) -> Result<bool> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM settings WHERE key LIKE ?")
+            .bind(format!("{PENDING_PR_BRANCH_UPDATE_PREFIX}%"))
+            .fetch_all(conn)
+            .await
+            .map_err(db_err)?;
+    for (key, raw) in rows {
+        let update: PendingPrBranchUpdate = serde_json::from_str(&raw).map_err(|_| {
+            OrderUpError::Conflict("Malformed pending PR branch-update state".into())
+        })?;
+        if key != pending_pr_branch_update_key(&update.run_id, update.attempt)
+            || update.run_id == run.id
+            || (update.repository.eq_ignore_ascii_case(repository)
+                && i64::try_from(update.pr_number).ok() == Some(number))
+            || (update.target_id == run.target_id
+                && run.published_branch.as_deref() == Some(update.branch.as_str()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Both sides of the close/revision interlock must agree on task identity.
+pub(crate) fn revision_identity(
+    task: Option<&str>,
+) -> Result<Option<(order_up_core::forge::PrRef, String)>> {
+    use order_up_core::lessons::{parse_pr_revise_task, ParsedPrReviseTask};
+    let Some(raw) = task.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(None);
+    };
+    let invalid = || OrderUpError::Conflict("Cannot establish queued revision identity".into());
+    order_up_core::expediter::parse_json_no_duplicate_keys(raw).map_err(|_| invalid())?;
+    match parse_pr_revise_task(Some(raw)) {
+        ParsedPrReviseTask::NotRevise => Ok(None),
+        ParsedPrReviseTask::Invalid(_) => Err(invalid()),
+        ParsedPrReviseTask::Valid(r) => {
+            let pr = order_up_core::forge::PrRef::parse_github_pr(&r.pr_url)
+                .filter(|pr| pr.number() == r.pr_number)
+                .ok_or_else(invalid)?;
+            Ok(Some((pr, r.head_branch)))
+        }
+    }
+}
+
+/// Check all durable close identities on the writer admitting a revision or branch update.
+/// Manual revisions may have no parent, so PR and branch are independent keys.
+pub(crate) async fn pr_mutation_blocked_by_close(
+    conn: &mut SqliteConnection,
+    parent: Option<&str>,
+    repository: &str,
+    number: u64,
+    target: &str,
+    branch: &str,
+) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pending_pr_closes
+         WHERE run_id = ? OR (repository = ? AND pr_number = ?)
+            OR (target_id = ? AND branch = ?))",
+    )
+    .bind(parent)
+    .bind(repository)
+    .bind(
+        i64::try_from(number)
+            .map_err(|_| OrderUpError::InvalidData("PR number exceeds SQLite range".to_owned()))?,
+    )
+    .bind(target)
+    .bind(branch)
+    .fetch_one(conn)
+    .await
+    .map_err(db_err)
+}
+
 impl ControllerStore {
     pub fn new(read: OrderUpReadStore, orders: OrderUpWriteStore) -> Self {
-        Self { read, orders }
+        Self {
+            read,
+            orders,
+            land_admissions: Default::default(),
+        }
+    }
+
+    // Changing a URL and promoting an existing sibling to pr_open both
+    // establish ownership. The writer serializes either with reservation.
+    fn ensure_pr_admission(&self, url: Option<&str>) -> Result<()> {
+        if let Some(pr) = url.and_then(|url| {
+            order_up_core::forge::PrRef::parse_github_canonical(
+                &url.trim().trim_end_matches('/').to_ascii_lowercase(),
+            )
+        }) {
+            let admission = self.land_admission(pr.repo().path().as_str(), pr.number());
+            if admission.try_lock().is_err() {
+                return Err(OrderUpError::Conflict(
+                    "PR admission already in progress".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_branch_admission(&self, target: &str, branch: Option<&str>) -> Result<()> {
+        if let Some(branch) = branch {
+            if self.branch_admission(target, branch).try_lock().is_err() {
+                return Err(OrderUpError::Conflict(
+                    "PR admission already in progress".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    async fn ensure_revision_admission(
+        &self,
+        conn: &mut SqliteConnection,
+        target: &str,
+        parent: Option<&str>,
+        task: Option<&str>,
+    ) -> Result<()> {
+        let (pr, branch) = match revision_identity(task) {
+            Ok(Some(identity)) => identity,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                // Preserve legacy task handling outside close admission. An
+                // ambiguous task cannot prove disjointness from a durable hold.
+                let held: bool =
+                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_pr_closes)")
+                        .fetch_one(conn)
+                        .await
+                        .map_err(db_err)?;
+                return if held { Err(error) } else { Ok(()) };
+            }
+        };
+        self.ensure_pr_admission(Some(&pr.canonical_url()))?;
+        self.ensure_branch_admission(target, Some(&branch))?;
+        if pr_mutation_blocked_by_close(
+            conn,
+            parent,
+            pr.repo().path().as_str(),
+            pr.number(),
+            target,
+            &branch,
+        )
+        .await?
+        {
+            return Err(OrderUpError::Conflict(
+                "PR close pending reconciliation".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn ensure_run_admission(&self, conn: &mut SqliteConnection, run: &RunRow) -> Result<()> {
+        self.ensure_pr_admission(run.pr_url.as_deref())?;
+        self.ensure_branch_admission(&run.target_id, run.published_branch.as_deref())?;
+        self.ensure_revision_admission(
+            conn,
+            &run.target_id,
+            run.feedback_parent.as_deref(),
+            run.task_spec.as_deref(),
+        )
+        .await
+    }
+
+    pub(crate) fn land_admission(&self, repo: &str, number: u64) -> Arc<tokio::sync::Mutex<()>> {
+        self.admission(AdmissionKey::PullRequest(repo.to_ascii_lowercase(), number))
+    }
+
+    pub(crate) fn branch_admission(
+        &self,
+        target: &str,
+        branch: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        self.admission(AdmissionKey::Branch(target.into(), branch.into()))
+    }
+
+    fn admission(&self, key: AdmissionKey) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .land_admissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        locks.retain(|_, v| v.strong_count() > 0);
+        let slot = locks.entry(key).or_default();
+        if let Some(lock) = slot.upgrade() {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        *slot = Arc::downgrade(&lock);
+        lock
     }
 
     pub async fn set_setting(
@@ -1627,6 +1854,13 @@ impl ControllerStore {
         req: &InsertRunRequest,
         now: OffsetDateTime,
     ) -> Result<InsertRunOutcome> {
+        self.ensure_revision_admission(
+            conn,
+            &req.target_id,
+            req.feedback_parent.as_deref(),
+            req.task_spec.as_deref(),
+        )
+        .await?;
         let run_id = req
             .run_id
             .clone()
@@ -1671,7 +1905,7 @@ impl ControllerStore {
             db_err(err)
         })?;
         if inserted.rows_affected() != 0 {
-            url_write.finish(conn).await?;
+            url_write.finish(conn, self).await?;
         }
 
         if req.initial_stage == "needs_you" {
@@ -1786,6 +2020,13 @@ impl ControllerStore {
             .run_by_id(conn, &req.run_id)
             .await?
             .ok_or_else(|| OrderUpError::NotFound(format!("run `{}` not found", req.run_id)))?;
+
+        if ACTIVE_STAGES.contains(&req.stage.as_str()) {
+            self.ensure_run_admission(conn, &run).await?;
+        }
+        if run.stage != req.stage {
+            Self::ensure_not_closing(conn, &run.id).await?;
+        }
 
         // Includes live question replies and retained PR verification. Direct
         // retry SQL uses the same guard before incrementing the attempt.
@@ -1940,6 +2181,35 @@ impl ControllerStore {
         req: &UpdateRunFieldsRequest,
         now: OffsetDateTime,
     ) -> Result<()> {
+        if req.stage.is_some()
+            || req.head.is_some()
+            || req.pr_url.is_some()
+            || req.published_head.is_some()
+            || req.published_branch.is_some()
+        {
+            if let Some((target, branch, task, parent)) =
+                sqlx::query_as::<_, (String, Option<String>, Option<String>, Option<String>)>(
+                    "SELECT target_id, published_branch, task_spec, feedback_parent FROM runs WHERE id=?",
+                )
+                .bind(&req.run_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(db_err)?
+            {
+                self.ensure_branch_admission(&target, branch.as_deref())?;
+                self.ensure_branch_admission(&target, req.published_branch.as_deref())?;
+                self.ensure_revision_admission(conn, &target, parent.as_deref(), task.as_deref()).await?;
+            }
+            let existing = stored_pr_url(conn, &req.run_id).await?;
+            self.ensure_pr_admission(
+                existing
+                    .as_ref()
+                    .and_then(|(_, raw)| raw.as_deref())
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok()),
+            )?;
+            self.ensure_pr_admission(req.pr_url.as_deref())?;
+            Self::ensure_not_closing(conn, &req.run_id).await?;
+        }
         let stamp = format_utc_seconds(now);
         let url_write = match req.pr_url {
             Some(_) => Some(PrUrlWrite::begin(conn, &req.run_id).await?),
@@ -1976,7 +2246,7 @@ impl ControllerStore {
         .await
         .map_err(db_err)?;
         if let Some(url_write) = url_write.filter(|_| updated.rows_affected() != 0) {
-            url_write.finish(conn).await?;
+            url_write.finish(conn, self).await?;
         }
         Ok(())
     }
@@ -2023,7 +2293,8 @@ impl ControllerStore {
                 AND attempt = ?4
                 AND stage = 'pr_open'
                 AND head IS ?5
-                AND published_head IS ?6",
+                AND published_head IS ?6
+                AND NOT EXISTS (SELECT 1 FROM pending_pr_closes WHERE run_id = ?3)",
         )
         .bind(observed_head)
         .bind(&stamp)
@@ -2063,6 +2334,38 @@ impl ControllerStore {
         Ok(())
     }
 
+    // Preserve the original close snapshot until terminal reconciliation.
+    pub(crate) async fn ensure_not_closing(
+        conn: &mut SqliteConnection,
+        run_id: &str,
+    ) -> Result<()> {
+        // Legacy field writers also operate against rolled-back schemas.
+        // A missing table on a migrated database must still fail closed.
+        if !crate::scorers::has_table(conn, "pending_pr_closes").await? {
+            let migrated: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM _sqlx_migrations WHERE version >= 46)",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db_err)?;
+            if !migrated {
+                return Ok(());
+            }
+        }
+        let closing: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_pr_closes WHERE run_id=?)")
+                .bind(run_id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(db_err)?;
+        if closing {
+            return Err(OrderUpError::Conflict(
+                "PR close pending reconciliation".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn request_cancel(
         &self,
         conn: &mut SqliteConnection,
@@ -2074,6 +2377,7 @@ impl ControllerStore {
             .run_by_id(conn, run_id)
             .await?
             .ok_or_else(|| OrderUpError::NotFound(format!("run `{run_id}` not found")))?;
+        Self::ensure_not_closing(conn, run_id).await?;
         let uncancellable = matches!(
             run.stage.as_str(),
             "publishing" | "publication_retry" | "publication_attention" | "pr_open"
@@ -2157,6 +2461,7 @@ impl ControllerStore {
         let previous = sqlx::query(
             "SELECT r.* FROM runs r
              WHERE r.id = ? AND r.attempt = ? AND r.stage = 'needs_you' AND r.cancel = 0
+               AND NOT EXISTS (SELECT 1 FROM pending_pr_closes WHERE run_id = r.id)
                AND (SELECT MAX(id) FROM delivery_events
                     WHERE run_id = r.id AND attempt = r.attempt) = ?
                AND COALESCE((SELECT q.status FROM run_questions q
@@ -2274,11 +2579,13 @@ impl ControllerStore {
         expected_fingerprint: &str,
         now: OffsetDateTime,
     ) -> Result<()> {
+        Self::ensure_not_closing(conn, run_id).await?;
         let run = self
             .read
             .run_by_id(conn, run_id)
             .await?
             .ok_or_else(|| OrderUpError::NotFound(format!("run `{run_id}` not found")))?;
+        self.ensure_run_admission(conn, &run).await?;
         crate::dream_batches::check_retry(conn, &run).await?;
         if run.retained_review_interruption() {
             return Err(OrderUpError::InvalidInput(
@@ -2500,6 +2807,7 @@ impl ControllerStore {
         req: &QueueLandConflictRecoveryRequest,
         now: OffsetDateTime,
     ) -> Result<QueueLandConflictOutcome> {
+        Self::ensure_not_closing(conn, &req.run_id).await?;
         if req.max_recoveries <= 0 {
             return Ok(QueueLandConflictOutcome::Skipped("disabled"));
         }
@@ -2652,7 +2960,7 @@ impl ControllerStore {
         .await
         .map_err(db_err)?;
         if updated.rows_affected() != 0 {
-            url_write.finish(conn).await?;
+            url_write.finish(conn, self).await?;
         }
         self.record_run_event(
             conn,
@@ -2768,6 +3076,20 @@ impl ControllerStore {
         intent: &PendingPrBranchUpdate,
         _now: OffsetDateTime,
     ) -> Result<()> {
+        if pr_mutation_blocked_by_close(
+            conn,
+            Some(&intent.run_id),
+            &intent.repository,
+            intent.pr_number,
+            &intent.target_id,
+            &intent.branch,
+        )
+        .await?
+        {
+            return Err(OrderUpError::Conflict(
+                "PR close pending reconciliation".into(),
+            ));
+        }
         let key = pending_pr_branch_update_key(&intent.run_id, intent.attempt);
         let exists: bool =
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM settings WHERE key = ?1)")
@@ -3066,6 +3388,8 @@ impl ControllerStore {
         observer: Option<&crate::paseo_threads::ResumeObserver>,
         now: OffsetDateTime,
     ) -> Result<()> {
+        self.ensure_run_admission(conn, expected).await?;
+        Self::ensure_not_closing(conn, &expected.id).await?;
         let current = self.read.run_by_id(conn, &expected.id).await?;
         if current.as_ref() != Some(expected) {
             return Err(OrderUpError::Conflict(
@@ -3540,6 +3864,65 @@ impl ControllerStore {
         Ok(())
     }
 
+    pub(crate) async fn ensure_publication_admission(
+        &self,
+        conn: &mut SqliteConnection,
+        run: &RunRow,
+        repository: &str,
+        branch: &str,
+    ) -> Result<()> {
+        self.ensure_branch_admission(&run.target_id, Some(branch))?;
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pending_pr_closes
+              WHERE run_id=? OR (branch=? AND (target_id=? OR repository=?)))",
+        )
+        .bind(&run.id)
+        .bind(branch)
+        .bind(&run.target_id)
+        .bind(repository)
+        .fetch_one(conn)
+        .await
+        .map_err(db_err)?;
+        if blocked {
+            return Err(OrderUpError::Conflict(
+                "PR close pending reconciliation".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn validate_publication_claim(
+        &self,
+        conn: &mut SqliteConnection,
+        req: &ClaimPublicationRequest,
+    ) -> Result<()> {
+        let run = self
+            .read
+            .run_by_id(conn, &req.run_id)
+            .await?
+            .ok_or_else(|| OrderUpError::NotFound(format!("run `{}` not found", req.run_id)))?;
+        // The journal checks the original payload, but a live claim
+        // can change or disappear after that receipt was written.
+        let matches: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM publication_claims
+             WHERE run_id = ? AND head = ? AND repository = ? COLLATE NOCASE
+               AND branch = ? AND base_ref = ?)",
+        )
+        .bind(&req.run_id)
+        .bind(&req.head)
+        .bind(&req.repository)
+        .bind(&req.branch)
+        .bind(&req.base_ref)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if !matches {
+            return Err(OrderUpError::Conflict("Publication claim changed".into()));
+        }
+        self.ensure_publication_admission(conn, &run, &req.repository, &req.branch)
+            .await
+    }
+
     pub async fn claim_publication(
         &self,
         conn: &mut SqliteConnection,
@@ -3551,6 +3934,8 @@ impl ControllerStore {
             .run_by_id(conn, &req.run_id)
             .await?
             .ok_or_else(|| OrderUpError::NotFound(format!("run `{}` not found", req.run_id)))?;
+        self.ensure_publication_admission(conn, &run, &req.repository, &req.branch)
+            .await?;
         if run.is_cancelled() {
             if run.stage == "publishing" {
                 return Err(OrderUpError::Conflict(
@@ -3618,17 +4003,18 @@ impl ControllerStore {
         head: &str,
         now: OffsetDateTime,
     ) -> Result<()> {
-        let claim = sqlx::query("SELECT head FROM publication_claims WHERE run_id = ?")
-            .bind(run_id)
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(db_err)?;
-        let Some(claim_row) = claim else {
+        let claim = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT head, repository, branch FROM publication_claims WHERE run_id = ?",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        let Some((claim_head, repository, branch)) = claim else {
             return Err(OrderUpError::Conflict(
                 "No active publication claim for this run".to_owned(),
             ));
         };
-        let claim_head: String = claim_row.get("head");
         if claim_head != head {
             return Err(OrderUpError::Conflict(
                 "Publication claim head differs from the candidate commit".to_owned(),
@@ -3639,6 +4025,8 @@ impl ControllerStore {
             .run_by_id(conn, run_id)
             .await?
             .ok_or_else(|| OrderUpError::NotFound(format!("run `{run_id}` not found")))?;
+        self.ensure_publication_admission(conn, &run, &repository, &branch)
+            .await?;
         if run.is_cancelled() {
             return Err(OrderUpError::Conflict(
                 "Inspect the interrupted publication on GitHub before resuming it.".to_owned(),
@@ -3674,6 +4062,10 @@ impl ControllerStore {
         req: &CompletePublicationRequest,
         now: OffsetDateTime,
     ) -> Result<()> {
+        // A delayed durable completion can target a run already in pr_open.
+        // Guard before changing its URL even if the stage would not change.
+        self.ensure_pr_admission(Some(&req.pr_url))?;
+        Self::ensure_not_closing(conn, &req.run_id).await?;
         // Validate run existence before mutating `runs` or `publication_claims`.
         self.read
             .run_by_id(conn, &req.run_id)
@@ -3687,7 +4079,7 @@ impl ControllerStore {
             .await
             .map_err(db_err)?;
         if updated.rows_affected() != 0 {
-            url_write.finish(conn).await?;
+            url_write.finish(conn, self).await?;
         }
         sqlx::query("DELETE FROM publication_claims WHERE run_id = ?")
             .bind(&req.run_id)
@@ -3803,6 +4195,17 @@ impl ControllerStore {
         req: &RecordTerminalPrRequest,
         now: OffsetDateTime,
     ) -> Result<bool> {
+        // Generic watcher and scorer observations cannot settle an owner
+        // close. Only settle_owner_close removes the hold in its transaction.
+        let held: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pending_pr_closes WHERE run_id=?)")
+                .bind(&req.run_id)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(db_err)?;
+        if held {
+            return Ok(false);
+        }
         let url_write = PrUrlWrite::begin(conn, &req.run_id).await?;
         let accepted = sqlx::query(
             "UPDATE runs SET pr_url = ?
@@ -3821,7 +4224,7 @@ impl ControllerStore {
         if accepted == 0 {
             return Ok(false);
         }
-        url_write.finish(conn).await?;
+        url_write.finish(conn, self).await?;
 
         for sql in [
             "DELETE FROM pr_ci_observations WHERE run_id = ? AND attempt = ?",
@@ -4022,7 +4425,7 @@ impl ControllerStore {
             .await
             .map_err(db_err)?;
         if updated.rows_affected() != 0 {
-            url_write.finish(conn).await?;
+            url_write.finish(conn, self).await?;
         }
         let content = format!(
             "A previously abandoned draft appeared on GitHub ({state_lower}): {url}\n\n<!-- kitchen:{}:{}:late-publication -->",
@@ -4784,6 +5187,71 @@ impl ControllerStore {
                 Ok((next_observed, outcome))
             }
         }
+    }
+
+    /// Both normal and retired close recovery release a hold in the same
+    /// transaction. A stale receipt must roll that transaction back. A confirmed
+    /// terminal observation wins a second-resolution tie with an open one.
+    pub(crate) async fn persist_held_receipt(
+        &self,
+        conn: &mut SqliteConnection,
+        req: &UpsertDeliveryPrRequest,
+    ) -> Result<()> {
+        if req.closed_at.is_none()
+            || req.merged_at.is_some()
+            || !req.url.eq_ignore_ascii_case(&format!(
+                "https://github.com/{}/pull/{}",
+                req.repository, req.number
+            ))
+        {
+            return Err(OrderUpError::Conflict("Invalid terminal receipt".into()));
+        }
+        // A PR can be linked to multiple issues. Consult every observation
+        // inside the same transaction that consumes the hold.
+        let conflict: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM order_up_delivery_prs
+             WHERE repository = ? COLLATE NOCASE AND number = ?
+               AND (merged_at IS NOT NULL OR observed_at > ?))",
+        )
+        .bind(&req.repository)
+        .bind(req.number)
+        .bind(&req.observed_at)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        if conflict {
+            return Err(OrderUpError::Conflict(
+                "Conflicting terminal receipt".into(),
+            ));
+        }
+        let persisted: bool = sqlx::query_scalar(
+            "INSERT INTO order_up_delivery_prs
+             (issue_ref, repository, number, opened_at, merged_at, closed_at, url, observed_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(issue_ref, repository, number) DO UPDATE SET
+                 opened_at = excluded.opened_at, merged_at = excluded.merged_at,
+                 closed_at = excluded.closed_at, url = excluded.url, observed_at = excluded.observed_at
+             WHERE excluded.observed_at >= order_up_delivery_prs.observed_at
+               AND order_up_delivery_prs.merged_at IS NULL
+             RETURNING closed_at IS ? AND merged_at IS ?",
+        )
+        .bind(&req.issue_ref)
+        .bind(&req.repository)
+        .bind(req.number)
+        .bind(&req.opened_at)
+        .bind(&req.merged_at)
+        .bind(&req.closed_at)
+        .bind(&req.url)
+        .bind(&req.observed_at)
+        .bind(&req.closed_at)
+        .bind(&req.merged_at)
+        .fetch_optional(conn).await.map_err(db_err)?.unwrap_or(false);
+        if !persisted {
+            return Err(OrderUpError::Conflict(
+                "Conflicting terminal receipt".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub async fn upsert_delivery_pr(
@@ -6274,12 +6742,56 @@ impl ControllerStore {
         Ok(row.map(|r| change_identity_from_row(&r)))
     }
 
+    async fn landing_blocked_by_close(
+        conn: &mut SqliteConnection,
+        repository: &str,
+        number: i64,
+        run_id: Option<&str>,
+    ) -> Result<bool> {
+        // A previously inspected enqueue may resume after a failed readback
+        // or a restart. Check the PR even for requests without a run ID.
+        // A newer sibling can still be pr_open after the old owner settled.
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pending_pr_closes
+                WHERE (repository=? AND pr_number=?) OR run_id=?)
+             OR EXISTS(SELECT 1 FROM runs WHERE id=? AND stage IN ('closed','merged'))
+             OR EXISTS(SELECT 1 FROM order_up_delivery_prs
+                WHERE repository=?1 COLLATE NOCASE AND number=?2 AND (closed_at IS NOT NULL OR merged_at IS NOT NULL))
+             OR COALESCE((SELECT stage IN ('closed','merged') FROM runs
+                WHERE lower(rtrim(pr_url,'/'))=?5 AND pr_url IS NOT NULL
+                ORDER BY created DESC, rowid DESC LIMIT 1), 0)",
+        )
+        .bind(repository)
+        .bind(number)
+        .bind(run_id)
+        .bind(run_id)
+        .bind(format!(
+            "https://github.com/{}/pull/{}",
+            repository.to_ascii_lowercase(),
+            number
+        ))
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+        Ok(blocked)
+    }
+
     pub async fn enqueue_land_pr(
         &self,
         conn: &mut SqliteConnection,
         req: &EnqueueLandRequest,
         now: OffsetDateTime,
     ) -> Result<EnqueueLandOutcome> {
+        let blocked = Self::landing_blocked_by_close(
+            conn,
+            &req.repository,
+            req.pr_number as i64,
+            req.run_id.as_deref(),
+        )
+        .await?;
+        if blocked {
+            return Err(OrderUpError::InvalidInput("PR closing or terminal".into()));
+        }
         let existing = sqlx::query(
             "SELECT id, repository, target_id, pr_number, pr_url, branch, base_branch,
                     queued_head, rebased_head, patch_id, run_id, state, reason,
@@ -6800,6 +7312,19 @@ impl ControllerStore {
         max_recoveries: u32,
         now: OffsetDateTime,
     ) -> Result<Option<u32>> {
+        let Some((repo, number, run_id)) = sqlx::query_as::<_, (String, i64, Option<String>)>(
+            "SELECT repository,pr_number,run_id FROM land_queue WHERE id=? AND state='dequeued'",
+        )
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(db_err)?
+        else {
+            return Ok(None);
+        };
+        if Self::landing_blocked_by_close(conn, &repo, number, run_id.as_deref()).await? {
+            return Ok(None);
+        }
         let requests_key = format!("land_merge_recovery_requests:{id}");
         let raw_used: Option<String> =
             sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
@@ -8046,6 +8571,14 @@ impl ControllerStore {
         .await?;
         Ok(outcome)
     }
+}
+
+#[test]
+fn revision_identity_treats_blank_task_specs_as_absent() {
+    for task in [None, Some(""), Some("  \n\t")] {
+        assert!(revision_identity(task).unwrap().is_none());
+    }
+    assert!(revision_identity(Some(" { ")).is_err());
 }
 
 #[cfg(test)]

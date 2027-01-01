@@ -29,8 +29,8 @@ use crate::github::{
     OwnerReviewSummary, OwnerReviewsAccumulator, PrBranchUpdateAccepted, PrBranchUpdateInfo,
     PrLifecycleReceipt, PrMergeMethod, PullRequestState, PullRequestView, RequiredCiAccumulator,
     RequiredCiPageStep, RequiredCiReport, TestOutcome, BRANCH_PREFIXES, BRANCH_UPDATE_PR_GRAPHQL,
-    LANDING_PR_GRAPHQL, LOG_TAIL_BYTES, MARK_PR_READY_GRAPHQL, MAX_PAGINATION_PAGES,
-    PR_READY_STATE_GRAPHQL, REQUIRED_CHECKS_GRAPHQL,
+    CLOSE_PR_GRAPHQL, LANDING_PR_GRAPHQL, LOG_TAIL_BYTES, MARK_PR_READY_GRAPHQL,
+    MAX_PAGINATION_PAGES, PR_READY_STATE_GRAPHQL, REQUIRED_CHECKS_GRAPHQL,
 };
 
 pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
@@ -1424,6 +1424,23 @@ impl GitHub for HttpGitHubClient {
         verify_mark_pr_ready_response(&mutated)
     }
 
+    async fn inspect_pr_for_close(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> AdapterResult<PrBranchUpdateInfo> {
+        let (owner, name, _) = parse_repo_slug(repository)?;
+        validate_graphql_pr_number(number)?;
+        let parsed = self
+            .graphql(
+                repository,
+                CLOSE_PR_GRAPHQL,
+                json!({ "owner": owner, "name": name, "number": number }),
+            )
+            .await?;
+        crate::github::parse_close_pr(&parsed, number)
+    }
+
     async fn inspect_pr_for_branch_update(
         &self,
         repository: &str,
@@ -1452,6 +1469,19 @@ impl GitHub for HttpGitHubClient {
             }
         }
         Ok(info)
+    }
+
+    async fn close_pr(&self, repository: &str, number: u64) -> AdapterResult<()> {
+        parse_repo_slug(repository)?;
+        validate_graphql_pr_number(number)?;
+        self.require_write(repository, "close pull request")?;
+        self.send_write_request(
+            Method::PATCH,
+            &format!("repos/{repository}/pulls/{number}"),
+            Some(json!({"state":"closed"})),
+        )
+        .await?;
+        Ok(())
     }
 
     async fn update_pr_branch(
@@ -2661,6 +2691,7 @@ mod tests {
                                         "url": "https://github.com/acme/demo/pull/42",
                                         "number": 42,
                                         "state": "OPEN",
+                                        "merged": false,
                                         "isDraft": true,
                                         "isCrossRepository": false,
                                         "headRefName": "order-up/feat",
@@ -2702,6 +2733,14 @@ mod tests {
                 get(move |headers: AxumHeaderMap| async move {
                     assert_eq!(headers["authorization"], "Bearer read-tok");
                     Json(json!({ "status": "diverged", "ahead_by": 1, "behind_by": 3 }))
+                }),
+            )
+            .route(
+                "/repos/acme/demo/pulls/42",
+                axum::routing::patch(|headers:AxumHeaderMap,Json(payload):Json<Value>|async move{
+                    assert_eq!(headers["authorization"],"Bearer write-tok");
+                    assert_eq!(payload,json!({"state":"closed"}));
+                    Json(json!({}))
                 }),
             )
             .route(
@@ -2757,6 +2796,31 @@ mod tests {
         });
         let client = HttpGitHubClient::new(rw_cfg).unwrap();
 
+        assert!(ro_client
+            .close_pr("acme/demo", 42)
+            .await
+            .unwrap_err()
+            .is_refused());
+        assert!(client
+            .close_pr("acme/..", 42)
+            .await
+            .unwrap_err()
+            .is_refused());
+        for number in [0, u64::MAX] {
+            assert!(matches!(
+                client.close_pr("acme/demo", number).await,
+                Err(AdapterError::Malformed { .. })
+            ));
+        }
+        client.close_pr("acme/demo", 42).await.unwrap();
+        assert_eq!(
+            client
+                .inspect_pr_for_close("acme/demo", 42)
+                .await
+                .unwrap()
+                .head_ref_oid,
+            head
+        );
         let info = client
             .inspect_pr_for_branch_update("acme/demo", 42)
             .await

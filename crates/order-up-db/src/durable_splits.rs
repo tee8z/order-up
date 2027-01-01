@@ -106,6 +106,12 @@ pub struct OrderUpDurableCommands {
     controller: ControllerStore,
 }
 
+impl OrderUpDurableCommands {
+    pub(crate) fn new(store: OrderUpWriteStore, controller: ControllerStore) -> Self {
+        Self { store, controller }
+    }
+}
+
 impl MessageCodec for OrderUpDurableCommands {
     fn queue(&self) -> &'static str {
         ORDER_SPLITS_QUEUE

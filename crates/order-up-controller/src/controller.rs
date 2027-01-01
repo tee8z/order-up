@@ -5064,7 +5064,33 @@ impl Controller {
                     .await
             }
             ControllerRpcRequest::UpdateBranch(req) => {
-                Box::pin(self.rpc_update_branch(&req, origin.verified_paseo_origin)).await
+                Box::pin(self.rpc_owned_pr(
+                    &req,
+                    origin.verified_paseo_origin,
+                    update_branch::Action::Update,
+                ))
+                .await
+            }
+            ControllerRpcRequest::ClosePr(req) => {
+                Box::pin(self.rpc_owned_pr(
+                    &req,
+                    origin.verified_paseo_origin,
+                    update_branch::Action::Close {
+                        recovery_head: None,
+                    },
+                ))
+                .await
+            }
+            ControllerRpcRequest::ReconcilePrClose(req) => {
+                let (original, closed_head) = req.validate()?;
+                Box::pin(self.rpc_owned_pr(
+                    &original,
+                    origin.verified_paseo_origin,
+                    update_branch::Action::Close {
+                        recovery_head: Some(&closed_head),
+                    },
+                ))
+                .await
             }
             ControllerRpcRequest::DraftDescription(req) => {
                 Box::pin(self.rpc_draft_action(
