@@ -68,6 +68,32 @@ pub const DEFAULT_LINT_GRADUATION_DECAY_DAYS: u32 = 30;
 /// SQL retention window for observed `work_lessons`).
 pub const MAX_LINT_GRADUATION_DECAY_DAYS: u32 = 90;
 
+/// Default opt-in setting for scheduled test-suite weeding audits during dreams sweeps.
+pub const DEFAULT_TEST_WEEDING_ENABLED: bool = false;
+
+/// Default maximum test-suite weeding cleanup proposals queued per target per sweep.
+pub const DEFAULT_TEST_WEEDING_MAX_PER_SWEEP: u32 = 1;
+
+/// Upper bound accepted for `test_weeding_max_per_sweep` (at most one active
+/// weeding cleanup draft PR per target per sweep).
+pub const MAX_TEST_WEEDING_MAX_PER_SWEEP: u32 = 1;
+
+/// Default cooldown window (days) between scheduled test-suite weeding proposals
+/// for the same audit snapshot or after an explicit human close.
+pub const DEFAULT_TEST_WEEDING_COOLDOWN_DAYS: u32 = 14;
+
+/// Upper bound accepted for `test_weeding_cooldown_days`.
+pub const MAX_TEST_WEEDING_COOLDOWN_DAYS: u32 = 90;
+
+/// Default slow-test threshold (ms) for scheduled test-suite weeding audits.
+pub const DEFAULT_TEST_WEEDING_SLOW_MS: u64 = 5_000;
+
+/// Minimum allowed `test_weeding_slow_ms`.
+pub const MIN_TEST_WEEDING_SLOW_MS: u64 = 100;
+
+/// Maximum allowed `test_weeding_slow_ms`.
+pub const MAX_TEST_WEEDING_SLOW_MS: u64 = 300_000;
+
 const fn default_dreams_enabled() -> bool {
     true
 }
@@ -108,6 +134,22 @@ const fn default_lint_graduation_decay_days() -> u32 {
     DEFAULT_LINT_GRADUATION_DECAY_DAYS
 }
 
+const fn default_test_weeding_enabled() -> bool {
+    DEFAULT_TEST_WEEDING_ENABLED
+}
+
+const fn default_test_weeding_max_per_sweep() -> u32 {
+    DEFAULT_TEST_WEEDING_MAX_PER_SWEEP
+}
+
+const fn default_test_weeding_cooldown_days() -> u32 {
+    DEFAULT_TEST_WEEDING_COOLDOWN_DAYS
+}
+
+const fn default_test_weeding_slow_ms() -> u64 {
+    DEFAULT_TEST_WEEDING_SLOW_MS
+}
+
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
@@ -143,6 +185,14 @@ pub struct TargetDreamsConfig {
     pub lint_graduation_max_per_sweep: u32,
     #[serde(default = "default_lint_graduation_decay_days")]
     pub lint_graduation_decay_days: u32,
+    #[serde(default = "default_test_weeding_enabled")]
+    pub test_weeding: bool,
+    #[serde(default = "default_test_weeding_max_per_sweep")]
+    pub test_weeding_max_per_sweep: u32,
+    #[serde(default = "default_test_weeding_cooldown_days")]
+    pub test_weeding_cooldown_days: u32,
+    #[serde(default = "default_test_weeding_slow_ms")]
+    pub test_weeding_slow_ms: u64,
 }
 
 impl Default for TargetDreamsConfig {
@@ -158,6 +208,10 @@ impl Default for TargetDreamsConfig {
             lint_graduation: default_lint_graduation_enabled(),
             lint_graduation_max_per_sweep: default_lint_graduation_max_per_sweep(),
             lint_graduation_decay_days: default_lint_graduation_decay_days(),
+            test_weeding: default_test_weeding_enabled(),
+            test_weeding_max_per_sweep: default_test_weeding_max_per_sweep(),
+            test_weeding_cooldown_days: default_test_weeding_cooldown_days(),
+            test_weeding_slow_ms: default_test_weeding_slow_ms(),
         }
     }
 }
@@ -198,6 +252,23 @@ impl TargetDreamsConfig {
         if !(1..=MAX_LINT_GRADUATION_DECAY_DAYS).contains(&self.lint_graduation_decay_days) {
             return Err(OrderUpError::Config(format!(
                 "dreams.lint_graduation_decay_days must be between 1 and {MAX_LINT_GRADUATION_DECAY_DAYS}"
+            )));
+        }
+        if !(1..=MAX_TEST_WEEDING_MAX_PER_SWEEP).contains(&self.test_weeding_max_per_sweep) {
+            return Err(OrderUpError::Config(format!(
+                "dreams.test_weeding_max_per_sweep must be between 1 and {MAX_TEST_WEEDING_MAX_PER_SWEEP}"
+            )));
+        }
+        if !(1..=MAX_TEST_WEEDING_COOLDOWN_DAYS).contains(&self.test_weeding_cooldown_days) {
+            return Err(OrderUpError::Config(format!(
+                "dreams.test_weeding_cooldown_days must be between 1 and {MAX_TEST_WEEDING_COOLDOWN_DAYS}"
+            )));
+        }
+        if !(MIN_TEST_WEEDING_SLOW_MS..=MAX_TEST_WEEDING_SLOW_MS)
+            .contains(&self.test_weeding_slow_ms)
+        {
+            return Err(OrderUpError::Config(format!(
+                "dreams.test_weeding_slow_ms must be between {MIN_TEST_WEEDING_SLOW_MS} and {MAX_TEST_WEEDING_SLOW_MS}"
             )));
         }
         Ok(())
@@ -584,5 +655,44 @@ enabled = false
             ..TargetDreamsConfig::default()
         };
         assert!(over_decay.validate().is_err());
+    }
+
+    #[test]
+    fn test_weeding_dreams_config_defaults_and_bounds() {
+        let cfg = TargetDreamsConfig::default();
+        assert!(!cfg.test_weeding);
+        assert_eq!(cfg.test_weeding_max_per_sweep, 1);
+        assert_eq!(cfg.test_weeding_cooldown_days, 14);
+        assert_eq!(cfg.test_weeding_slow_ms, 5_000);
+        assert!(cfg.validate().is_ok());
+
+        for bad in [
+            TargetDreamsConfig {
+                test_weeding_max_per_sweep: 0,
+                ..TargetDreamsConfig::default()
+            },
+            TargetDreamsConfig {
+                test_weeding_max_per_sweep: 2,
+                ..TargetDreamsConfig::default()
+            },
+            TargetDreamsConfig {
+                test_weeding_cooldown_days: 0,
+                ..TargetDreamsConfig::default()
+            },
+            TargetDreamsConfig {
+                test_weeding_cooldown_days: 91,
+                ..TargetDreamsConfig::default()
+            },
+            TargetDreamsConfig {
+                test_weeding_slow_ms: 99,
+                ..TargetDreamsConfig::default()
+            },
+            TargetDreamsConfig {
+                test_weeding_slow_ms: 300_001,
+                ..TargetDreamsConfig::default()
+            },
+        ] {
+            assert!(bad.validate().is_err());
+        }
     }
 }

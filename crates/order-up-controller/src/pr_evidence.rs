@@ -25,6 +25,20 @@ const UNRUN_LIMITATION_TRIGGERS: &[&str] = &[
     "scheduled",
 ];
 
+/// Before/after test-suite metrics rendered on scheduled `test-weeding` draft PRs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestWeedingPrMetrics {
+    pub baseline_test_count: usize,
+    pub after_test_count: Option<usize>,
+    pub baseline_duration_ms: Option<u64>,
+    pub after_duration_ms: Option<u64>,
+    pub findings_count: usize,
+    pub max_removed_tests_per_pr: usize,
+    pub require_mutation_non_regression: bool,
+    pub require_crap_non_regression: bool,
+    pub category_counts: BTreeMap<String, usize>,
+}
+
 /// All inputs required to render a structured draft PR body.
 #[derive(Debug, Clone)]
 pub struct PrBodyInput<'a> {
@@ -41,6 +55,7 @@ pub struct PrBodyInput<'a> {
     pub changed_files: Option<usize>,
     pub unrun_trigger_stages: BTreeMap<String, Vec<String>>,
     pub stage_matrix_counts: BTreeMap<String, usize>,
+    pub test_weeding: Option<&'a TestWeedingPrMetrics>,
 }
 
 /// Collects `stage_key -> env_matrix.len()` for stages declaring a bounded `env_matrix`.
@@ -665,6 +680,12 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
                 .to_owned(),
         );
     }
+    if input.test_weeding.is_some() {
+        limitations.push(
+            "Scheduled test-suite weeding cleanup proposals always open as draft PRs for human review; verify mutation score (where configured), CRAP ceilings, and behavioral coverage before merging."
+                .to_owned(),
+        );
+    }
     if !irreversible_assumptions.is_empty() {
         let mut block = String::from("Irreversible assumption(s) flagged:");
         for item in &irreversible_assumptions {
@@ -770,6 +791,57 @@ pub(crate) fn render_pr_body_with_criteria(input: &PrBodyInput<'_>, instructions
         None => {
             out.push_str("- Checked before verification (`TEST_INTEGRITY` passed).\n");
         }
+    }
+
+    if let Some(tw) = input.test_weeding {
+        out.push_str("\n## Test-suite weeding audit\n");
+        let after_tests = tw
+            .after_test_count
+            .map(|after| {
+                let delta = after as isize - tw.baseline_test_count as isize;
+                let sign = if delta > 0 { "+" } else { "" };
+                format!("`{after}` ({sign}{delta})")
+            })
+            .unwrap_or_else(|| "unavailable".to_owned());
+        let before_runtime = tw
+            .baseline_duration_ms
+            .map(|ms| format!("`{ms} ms`"))
+            .unwrap_or_else(|| "unavailable".to_owned());
+        let after_runtime = match (tw.baseline_duration_ms, tw.after_duration_ms) {
+            (Some(before), Some(after)) => {
+                let delta = after as i128 - before as i128;
+                let sign = if delta > 0 { "+" } else { "" };
+                format!("`{after} ms` ({sign}{delta} ms)")
+            }
+            (None, Some(after)) => format!("`{after} ms`"),
+            (_, None) => "unavailable".to_owned(),
+        };
+        out.push_str("| Metric | Before | After |\n| --- | --- | --- |\n");
+        out.push_str(&format!(
+            "| Declared tests | `{}` | {after_tests} |\n",
+            tw.baseline_test_count
+        ));
+        out.push_str(&format!(
+            "| Wall-clock test runtime | {before_runtime} | {after_runtime} |\n"
+        ));
+        if !tw.category_counts.is_empty() {
+            let cats: Vec<String> = tw
+                .category_counts
+                .iter()
+                .map(|(k, v)| format!("`{}`: {v}", sanitize_cell(k)))
+                .collect();
+            out.push_str(&format!(
+                "- Audited findings (`{}` total): {}.\n",
+                tw.findings_count,
+                cats.join(", ")
+            ));
+        }
+        out.push_str(&format!(
+            "- Safety invariants: draft-only PR (max `{}` removed test(s) allowed, `0` added skips), mutation non-regression required=`{}`, CRAP non-regression required=`{}`.\n",
+            tw.max_removed_tests_per_pr,
+            tw.require_mutation_non_regression,
+            tw.require_crap_non_regression
+        ));
     }
 
     if let Some(trace) = runtime_trace_summary {
@@ -1136,6 +1208,7 @@ mod tests {
             changed_files: Some(2),
             unrun_trigger_stages: unrun,
             stage_matrix_counts: matrix_counts,
+                test_weeding: None,
         },"[AC-date] private text [check:verification/test]\n- [AC-save] save [check:browser/save]\n[AC-skip] [check:verification/wasm]\n[AC-gap] private text\n[AC-other] [check:verification/missing]");
 
         assert!(body.contains("| `AC-date` | `verification/test` | PASS |"));
@@ -1208,6 +1281,7 @@ mod tests {
             changed_files: None,
             unrun_trigger_stages: BTreeMap::new(),
             stage_matrix_counts: BTreeMap::new(),
+            test_weeding: None,
         });
         assert!(!body.contains("| PASS |"), "body:\n{body}");
         assert!(
@@ -1269,6 +1343,7 @@ mod tests {
             changed_files: None,
             unrun_trigger_stages: BTreeMap::new(),
             stage_matrix_counts: matrix_counts,
+            test_weeding: None,
         });
         assert!(body.contains("| `remote-ci` | PASS |"), "body:\n{body}");
         assert!(!body.contains("| `quick` · `fmt` |"), "body:\n{body}");
@@ -1336,6 +1411,7 @@ mod tests {
                 changed_files: None,
                 unrun_trigger_stages: BTreeMap::new(),
                 stage_matrix_counts: BTreeMap::new(),
+                test_weeding: None,
             },
             &instructions,
         );
@@ -1440,6 +1516,7 @@ mod tests {
                 changed_files: Some(1),
                 unrun_trigger_stages: BTreeMap::new(),
                 stage_matrix_counts: BTreeMap::new(),
+                test_weeding: None,
             },
             "",
         );
@@ -1490,6 +1567,7 @@ mod tests {
                 changed_files: Some(1),
                 unrun_trigger_stages: BTreeMap::new(),
                 stage_matrix_counts: BTreeMap::new(),
+                test_weeding: None,
             },
             "",
         );
@@ -1560,6 +1638,7 @@ mod tests {
                 changed_files: Some(2),
                 unrun_trigger_stages: BTreeMap::new(),
                 stage_matrix_counts: BTreeMap::new(),
+                test_weeding: None,
             },
             "",
         );
@@ -1625,6 +1704,7 @@ mod tests {
                 changed_files: Some(1),
                 unrun_trigger_stages: BTreeMap::new(),
                 stage_matrix_counts: BTreeMap::new(),
+                test_weeding: None,
             },
             "",
         );
@@ -1668,6 +1748,7 @@ mod tests {
                     changed_files: Some(1),
                     unrun_trigger_stages: BTreeMap::new(),
                     stage_matrix_counts: BTreeMap::new(),
+                    test_weeding: None,
                 },
                 "",
             );
@@ -1724,6 +1805,7 @@ mod tests {
                 changed_files: Some(1),
                 unrun_trigger_stages: BTreeMap::new(),
                 stage_matrix_counts: BTreeMap::new(),
+                test_weeding: None,
             },
             "",
         );
@@ -1799,6 +1881,7 @@ mod tests {
                 changed_files: Some(2),
                 unrun_trigger_stages: BTreeMap::new(),
                 stage_matrix_counts: BTreeMap::new(),
+                test_weeding: None,
             },
             "",
         );
@@ -1857,6 +1940,7 @@ mod tests {
                 changed_files: Some(3),
                 unrun_trigger_stages: BTreeMap::new(),
                 stage_matrix_counts: BTreeMap::new(),
+                test_weeding: None,
             },
             "[AC-proof] Verify rule tests and base scan [check:lint-proof]",
         );
@@ -1870,6 +1954,67 @@ mod tests {
         );
         assert!(
             body.contains("Graduated declarative lint rules are proposed as a draft PR"),
+            "body:\n{body}"
+        );
+    }
+
+    #[test]
+    fn renders_test_weeding_before_after_counts_and_runtime_on_pr_body() {
+        let records = PrEvidenceRecords {
+            rounds: Vec::new(),
+            verifier_inputs: None,
+            verifier_result: None,
+        };
+        let mut category_counts = BTreeMap::new();
+        category_counts.insert("internal_coupling".to_owned(), 2);
+        category_counts.insert("slow_or_redundant".to_owned(), 1);
+        let tw = TestWeedingPrMetrics {
+            baseline_test_count: 120,
+            after_test_count: Some(116),
+            baseline_duration_ms: Some(18_500),
+            after_duration_ms: Some(11_200),
+            findings_count: 3,
+            max_removed_tests_per_pr: 10,
+            require_mutation_non_regression: true,
+            require_crap_non_regression: true,
+            category_counts,
+        };
+        let body = render_pr_body(&PrBodyInput {
+            title: "Weed brittle/low-signal tests (3 audit finding(s))",
+            identifier: "WEED-1",
+            head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            tree: "cccccccccccccccccccccccccccccccccccccccc",
+            base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            deployment: "Manual.",
+            consolidation_note: "",
+            records: &records,
+            evidence_unavailable: false,
+            test_integrity: None,
+            changed_files: Some(2),
+            unrun_trigger_stages: BTreeMap::new(),
+            stage_matrix_counts: BTreeMap::new(),
+            test_weeding: Some(&tw),
+        });
+        assert!(
+            body.contains("## Test-suite weeding audit"),
+            "body:\n{body}"
+        );
+        assert!(
+            body.contains("| Declared tests | `120` | `116` (-4) |"),
+            "body:\n{body}"
+        );
+        assert!(
+            body.contains("| Wall-clock test runtime | `18500 ms` | `11200 ms` (-7300 ms) |"),
+            "body:\n{body}"
+        );
+        assert!(
+            body.contains("mutation non-regression required=`true`"),
+            "body:\n{body}"
+        );
+        assert!(
+            body.contains(
+                "Scheduled test-suite weeding cleanup proposals always open as draft PRs"
+            ),
             "body:\n{body}"
         );
     }

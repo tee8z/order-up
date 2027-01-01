@@ -631,6 +631,51 @@ impl Default for TracePolicy {
     }
 }
 
+/// Default playground/internal path globs checked by `[test_weeding]`.
+pub const DEFAULT_TEST_WEEDING_PLAYGROUND_PATHS: &[&str] = &[
+    "examples/**",
+    "playground/**",
+    "scratch/**",
+    "demos/**",
+    "sandbox/**",
+];
+
+/// Optional base-branch-locked `[test_weeding]` policy controlling scheduled
+/// read-only test-suite weeding audits and cleanup proposal bounds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestWeedingPolicy {
+    pub enabled: bool,
+    pub max_findings: usize,
+    pub slow_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub critical_paths: Vec<String>,
+    pub playground_paths: Vec<String>,
+    pub require_mutation_non_regression: bool,
+    pub require_crap_non_regression: bool,
+    pub max_removed_tests_per_pr: usize,
+}
+
+impl Default for TestWeedingPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_findings: 10,
+            slow_ms: 5_000,
+            exclude_paths: Vec::new(),
+            critical_paths: Vec::new(),
+            playground_paths: DEFAULT_TEST_WEEDING_PLAYGROUND_PATHS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            require_mutation_non_regression: true,
+            require_crap_non_regression: true,
+            max_removed_tests_per_pr: 10,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StagePlan {
     pub base: Option<String>,
@@ -656,6 +701,9 @@ pub struct StagePlan {
     /// Optional base-branch-locked runtime trace capture configuration (`[trace]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace: Option<TracePolicy>,
+    /// Optional base-branch-locked scheduled test-suite weeding audit policy (`[test_weeding]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_weeding: Option<TestWeedingPolicy>,
     pub hash: String,
 }
 
@@ -1834,6 +1882,7 @@ pub fn policy_digest_with_review_checks(
         scope,
         review_checks,
         None,
+        None,
     )
 }
 
@@ -1847,6 +1896,7 @@ fn policy_digest_full(
     scope: Option<&ScopeConfig>,
     review_checks: &[ReviewCheck],
     trace: Option<&TracePolicy>,
+    test_weeding: Option<&TestWeedingPolicy>,
 ) -> String {
     let quick_order: Vec<String> = stage_order
         .iter()
@@ -1967,6 +2017,15 @@ fn policy_digest_full(
         obj.insert("trace".into(), trace_json);
         declared = Value::Object(obj);
     }
+    if let Some(weeding_cfg) = test_weeding {
+        let weeding_json = canonicalize_value(
+            &serde_json::to_value(weeding_cfg).expect("canonical test_weeding JSON"),
+        );
+        let mut obj = Map::new();
+        obj.insert("gate".into(), declared);
+        obj.insert("test_weeding".into(), weeding_json);
+        declared = Value::Object(obj);
+    }
 
     let bytes = serde_json::to_vec(&canonicalize_value(&declared)).expect("canonical JSON");
     hex::encode(Sha256::digest(bytes))
@@ -2001,6 +2060,13 @@ impl OrderedToml {
     fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -2168,6 +2234,7 @@ pub fn parse_manifest(
             scope: None,
             review_checks: Vec::new(),
             trace: None,
+            test_weeding: None,
             hash,
         });
     };
@@ -2188,6 +2255,7 @@ pub fn parse_manifest(
         "app",
         "review_checks",
         "trace",
+        "test_weeding",
         "worktree",
         // Ignore landing preferences in candidate-controlled files. Only the
         // trusted target registry can change eligibility for The Pass.
@@ -2217,6 +2285,7 @@ pub fn parse_manifest(
     let mut inherited_app: Option<(Value, Vec<String>)> = None;
     let mut inherited_scope: Option<ScopeConfig> = None;
     let mut inherited_review_checks: Vec<ReviewCheck> = Vec::new();
+    let mut inherited_test_weeding: Option<TestWeedingPolicy> = None;
 
     let project_type = toml_val
         .get("type")
@@ -2245,6 +2314,9 @@ pub fn parse_manifest(
         }
         if let Some(rc_toml) = type_toml.get("review_checks") {
             inherited_review_checks = validate_review_checks(pt, &rc_toml.to_json()?)?;
+        }
+        if let Some(tw_toml) = type_toml.get("test_weeding") {
+            inherited_test_weeding = Some(validate_test_weeding_section(pt, tw_toml, None)?);
         }
         if let Some(st_tbl) = type_toml.get("stages").and_then(OrderedToml::as_table) {
             for (k, v) in st_tbl {
@@ -2353,6 +2425,15 @@ pub fn parse_manifest(
         None => None,
     };
 
+    let test_weeding = match toml_val.get("test_weeding") {
+        Some(tw) => Some(validate_test_weeding_section(
+            name,
+            tw,
+            inherited_test_weeding.as_ref(),
+        )?),
+        None => inherited_test_weeding,
+    };
+
     let hash = policy_digest_full(
         &stage_order,
         &phase_order,
@@ -2362,6 +2443,7 @@ pub fn parse_manifest(
         scope.as_ref(),
         &review_checks,
         trace.as_ref(),
+        test_weeding.as_ref(),
     );
     Ok(StagePlan {
         base,
@@ -2376,8 +2458,120 @@ pub fn parse_manifest(
         scope,
         review_checks,
         trace,
+        test_weeding,
         hash,
     })
+}
+
+fn validate_test_weeding_section(
+    manifest_name: &str,
+    value: &OrderedToml,
+    inherited: Option<&TestWeedingPolicy>,
+) -> Result<TestWeedingPolicy> {
+    let tbl = value
+        .as_table()
+        .ok_or_else(|| anyhow!("Unsupported {manifest_name}: [test_weeding] must be a table"))?;
+    let mut policy = inherited.cloned().unwrap_or_default();
+    let allowed: BTreeSet<&str> = [
+        "enabled",
+        "max_findings",
+        "slow_ms",
+        "exclude_paths",
+        "critical_paths",
+        "playground_paths",
+        "require_mutation_non_regression",
+        "require_crap_non_regression",
+        "max_removed_tests_per_pr",
+    ]
+    .into_iter()
+    .collect();
+    for (k, v) in tbl {
+        ensure!(
+            allowed.contains(k.as_str()),
+            "Unsupported {manifest_name}: unknown [test_weeding] field `{k}`"
+        );
+        match k.as_str() {
+            "enabled" => {
+                policy.enabled = v.as_bool().ok_or_else(|| {
+                    anyhow!("Unsupported {manifest_name}: [test_weeding].enabled must be a boolean")
+                })?;
+            }
+            "max_findings" => {
+                let n = v.as_int().ok_or_else(|| {
+                    anyhow!(
+                        "Unsupported {manifest_name}: [test_weeding].max_findings must be an integer"
+                    )
+                })?;
+                ensure!(
+                    (1..=50).contains(&n),
+                    "Unsupported {manifest_name}: [test_weeding].max_findings must be between 1 and 50"
+                );
+                policy.max_findings = n as usize;
+            }
+            "slow_ms" => {
+                let n = v.as_int().ok_or_else(|| {
+                    anyhow!(
+                        "Unsupported {manifest_name}: [test_weeding].slow_ms must be an integer"
+                    )
+                })?;
+                ensure!(
+                    (100..=300_000).contains(&n),
+                    "Unsupported {manifest_name}: [test_weeding].slow_ms must be between 100 and 300000"
+                );
+                policy.slow_ms = n as u64;
+            }
+            "exclude_paths" => {
+                let val = v.to_json()?;
+                let paths = validate_path_globs_list("[test_weeding] exclude_paths", &val, true)?;
+                ensure!(
+                    paths.len() <= 32,
+                    "Unsupported {manifest_name}: [test_weeding].exclude_paths exceeds 32 entries"
+                );
+                policy.exclude_paths = paths;
+            }
+            "critical_paths" => {
+                let val = v.to_json()?;
+                let paths = validate_path_globs_list("[test_weeding] critical_paths", &val, true)?;
+                ensure!(
+                    paths.len() <= 32,
+                    "Unsupported {manifest_name}: [test_weeding].critical_paths exceeds 32 entries"
+                );
+                policy.critical_paths = paths;
+            }
+            "playground_paths" => {
+                let val = v.to_json()?;
+                let paths =
+                    validate_path_globs_list("[test_weeding] playground_paths", &val, true)?;
+                ensure!(
+                    paths.len() <= 32,
+                    "Unsupported {manifest_name}: [test_weeding].playground_paths exceeds 32 entries"
+                );
+                policy.playground_paths = paths;
+            }
+            "require_mutation_non_regression" => {
+                policy.require_mutation_non_regression = v.as_bool().ok_or_else(|| {
+                    anyhow!("Unsupported {manifest_name}: [test_weeding].require_mutation_non_regression must be a boolean")
+                })?;
+            }
+            "require_crap_non_regression" => {
+                policy.require_crap_non_regression = v.as_bool().ok_or_else(|| {
+                    anyhow!("Unsupported {manifest_name}: [test_weeding].require_crap_non_regression must be a boolean")
+                })?;
+            }
+            "max_removed_tests_per_pr" => {
+                let n = v.as_int().ok_or_else(|| {
+                    anyhow!("Unsupported {manifest_name}: [test_weeding].max_removed_tests_per_pr must be an integer")
+                })?;
+                ensure!(
+                    (1..=50).contains(&n),
+                    "Unsupported {manifest_name}: [test_weeding].max_removed_tests_per_pr must be between 1 and 50"
+                );
+                policy.max_removed_tests_per_pr = n as usize;
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(policy)
 }
 
 fn validate_trace_section(manifest_name: &str, value: &OrderedToml) -> Result<TracePolicy> {
@@ -3945,6 +4139,57 @@ slow_ms = 12
             format!("{base_doc}\n[trace]\nenv_prefix = \"bad-prefix\"\n"),
             format!("{base_doc}\n[trace]\nplain_fields = \"token\"\n"),
             format!("{base_doc}\n[trace]\nslow_ms = 999999\n"),
+        ] {
+            assert!(
+                parse_manifest(Some(&invalid), None, Some(MANIFEST), None, None).is_err(),
+                "expected error for {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_parses_and_validates_optional_test_weeding_section() {
+        let base_doc = r#"
+version = 2
+[stages.unit]
+name = "Unit"
+trigger = ["verification"]
+argv = ["cargo", "test"]
+"#;
+        let plain = parse_manifest(Some(base_doc), None, Some(MANIFEST), None, None).unwrap();
+        assert_eq!(plain.test_weeding, None);
+
+        let with_weeding = format!(
+            r#"{base_doc}
+[test_weeding]
+enabled = true
+max_findings = 8
+slow_ms = 3000
+exclude_paths = ["vendor/**"]
+critical_paths = ["crates/core/**"]
+playground_paths = ["examples/**", "demos/**"]
+require_mutation_non_regression = true
+require_crap_non_regression = true
+max_removed_tests_per_pr = 5
+"#
+        );
+        let weeded = parse_manifest(Some(&with_weeding), None, Some(MANIFEST), None, None).unwrap();
+        let tw = weeded.test_weeding.expect("parsed [test_weeding]");
+        assert!(tw.enabled);
+        assert_eq!(tw.max_findings, 8);
+        assert_eq!(tw.slow_ms, 3000);
+        assert_eq!(tw.exclude_paths, vec!["vendor/**"]);
+        assert_eq!(tw.critical_paths, vec!["crates/core/**"]);
+        assert_eq!(tw.playground_paths, vec!["examples/**", "demos/**"]);
+        assert_eq!(tw.max_removed_tests_per_pr, 5);
+        assert_ne!(plain.hash, weeded.hash);
+
+        for invalid in [
+            format!("{base_doc}\n[test_weeding]\nunknown = true\n"),
+            format!("{base_doc}\n[test_weeding]\nmax_findings = 0\n"),
+            format!("{base_doc}\n[test_weeding]\nslow_ms = 10\n"),
+            format!("{base_doc}\n[test_weeding]\nmax_removed_tests_per_pr = 99\n"),
+            format!("{base_doc}\n[test_weeding]\nexclude_paths = [\"../escape\"]\n"),
         ] {
             assert!(
                 parse_manifest(Some(&invalid), None, Some(MANIFEST), None, None).is_err(),

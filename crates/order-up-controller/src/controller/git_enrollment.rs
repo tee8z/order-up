@@ -22,7 +22,7 @@ use order_up_core::{
     land_queue::LandQueueEntry,
     lessons::{
         run_task_kind, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, LINT_GRADUATION_TASK,
-        PR_REVIEW_TASK,
+        PR_REVIEW_TASK, TEST_WEEDING_TASK,
     },
     model::RunRow,
 };
@@ -237,6 +237,7 @@ fn is_approval_paseo_excluded_task(run: &RunRow) -> bool {
             BOOTSTRAP_VERIFICATION_TASK
                 | FRICTION_UPKEEP_TASK
                 | LINT_GRADUATION_TASK
+                | TEST_WEEDING_TASK
                 | PR_REVIEW_TASK
         )
     )
@@ -246,7 +247,7 @@ fn eligible(run: &RunRow, profile: &TargetProfile) -> bool {
     !run.is_cancelled()
         && !matches!(
             run_task_kind(run.task_spec.as_deref()).as_deref(),
-            Some(BOOTSTRAP_VERIFICATION_TASK | LINT_GRADUATION_TASK)
+            Some(BOOTSTRAP_VERIFICATION_TASK | LINT_GRADUATION_TASK | TEST_WEEDING_TASK)
         )
         && if profile.uses_git_queue() {
             run.stage == "ready"
@@ -3376,6 +3377,21 @@ mod tests {
         .remove("demo")
         .unwrap();
 
+        assert!(is_approval_paseo_excluded_task(&run));
+        assert!(!eligible(&run, &profile));
+
+        // Scheduled test-suite weeding draft PRs are also strictly excluded from
+        // auto-promotion and auto-landing.
+        run.task_spec = Some(
+            json!({
+                "inputs": {
+                    "kind": TEST_WEEDING_TASK,
+                    "target_id": "demo",
+                    "audit_fingerprint": "f".repeat(64),
+                }
+            })
+            .to_string(),
+        );
         assert!(is_approval_paseo_excluded_task(&run));
         assert!(!eligible(&run, &profile));
 

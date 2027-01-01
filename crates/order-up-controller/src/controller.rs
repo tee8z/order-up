@@ -47,9 +47,10 @@ use order_up_core::forge::PrRef;
 use order_up_core::land_queue::{stack_parent_for_enqueue, would_create_stack_cycle};
 use order_up_core::lessons::{
     friction_upkeep_fingerprint, lint_graduation_clusters, lint_graduation_rule_ref,
-    rule_promotions, run_task_kind, skill_consolidate_lesson_ids, ConsolidationBrief,
-    BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, LINT_GRADUATION_TASK, PR_REVIEW_TASK,
-    PR_REVISE_TASK, REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
+    rule_promotions, run_task_kind, skill_consolidate_lesson_ids, test_weeding_issue_uuid,
+    test_weeding_retry_run_id, ConsolidationBrief, BOOTSTRAP_VERIFICATION_TASK,
+    FRICTION_UPKEEP_TASK, LINT_GRADUATION_TASK, PR_REVIEW_TASK, PR_REVISE_TASK,
+    REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK, TEST_WEEDING_TASK,
 };
 use order_up_core::provider_onboarding::{
     PersistedOnboardingSession, ProviderConnectionSnapshot, ProviderHostMode, ProviderInstanceId,
@@ -542,6 +543,21 @@ pub struct LintGraduationTriageSummary {
     pub exhausted_failed: usize,
     pub skipped_cap: usize,
     pub skipped_git_queue: bool,
+}
+
+/// Summary of one scheduled read-only test-suite weeding audit pass for a target.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TestWeedingTriageSummary {
+    pub target_id: String,
+    pub findings_found: usize,
+    pub baseline_test_count: usize,
+    pub queued_runs: Vec<String>,
+    pub deduped_existing: usize,
+    pub cooling_down_failed: usize,
+    pub exhausted_failed: usize,
+    pub skipped_cap: usize,
+    pub skipped_git_queue: bool,
+    pub skipped_no_mirror: bool,
 }
 
 /// Cooldown after a terminal lint-graduation failure before retrying the same rule.
@@ -2203,6 +2219,20 @@ impl Controller {
                     "order-up-controller: scheduled lint graduation triage failed for target"
                 );
             }
+            if let Err(err) = self
+                .triage_test_weeding_for_target(
+                    &target_id,
+                    &registry.targets[&target_id],
+                    &dreams_cfg,
+                )
+                .await
+            {
+                tracing::warn!(
+                    target = %target_id,
+                    error = %err,
+                    "order-up-controller: scheduled test-suite weeding audit failed for target"
+                );
+            }
             match self
                 .queue_skill_consolidate_for_target(SkillConsolidateQueueRequest {
                     trigger: order_up_db::DreamTrigger::Scheduled,
@@ -2366,6 +2396,299 @@ impl Controller {
             .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
         self.triage_lint_graduation_for_target(target_id, profile, &profile.dreams)
             .await
+    }
+
+    /// Execute scheduled read-only test-suite weeding audit for a single enrolled
+    /// target (used by Dreams sweeps, deterministic tests, and on-demand inspection).
+    pub async fn run_test_weeding_for_target_now(
+        &self,
+        target_id: &str,
+    ) -> Result<TestWeedingTriageSummary> {
+        Self::ensure_direct_queue_allowed()?;
+        let registry = self.deps.config.load_registry();
+        let profile = registry
+            .targets
+            .get(target_id)
+            .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
+        self.triage_test_weeding_for_target(target_id, profile, &profile.dreams)
+            .await
+    }
+
+    /// Run a read-only test-suite weeding audit against the target's frozen base
+    /// commit and persisted per-test runtime telemetry, queuing at most one bounded
+    /// draft `test-weeding` cleanup PR when findings surface.
+    async fn triage_test_weeding_for_target(
+        &self,
+        target_id: &str,
+        profile: &order_up_core::config::TargetProfile,
+        dreams_cfg: &order_up_core::config::TargetDreamsConfig,
+    ) -> Result<TestWeedingTriageSummary> {
+        const MAX_TEST_WEEDING_RETRIES_PER_EVIDENCE: usize = 1;
+        const TEST_WEEDING_FAILURE_COOLDOWN_SECS: i64 = 6 * 3600;
+
+        let mut summary = TestWeedingTriageSummary {
+            target_id: target_id.to_owned(),
+            ..Default::default()
+        };
+        if profile.uses_git_queue() {
+            summary.skipped_git_queue = true;
+            return Ok(summary);
+        }
+
+        let mirror = order_up_adapters::git::mirror_path(
+            &self.deps.config.state,
+            target_id,
+            &profile.repository,
+            &profile.branch,
+        );
+        let repair = mirror.with_extension("repair");
+        if !mirror.is_dir() || repair.exists() {
+            summary.skipped_no_mirror = true;
+            return Ok(summary);
+        }
+        let Ok(mirror_guard) = order_up_adapters::git::MirrorLock::try_acquire(
+            &mirror,
+            order_up_adapters::git::MirrorLockMode::Shared,
+        ) else {
+            summary.skipped_no_mirror = true;
+            return Ok(summary);
+        };
+        // Re-check under the shared lock so a mirror rebuilt or flagged for repair
+        // between the fast check and flock acquisition is never scanned.
+        if !mirror.is_dir() || repair.exists() {
+            summary.skipped_no_mirror = true;
+            return Ok(summary);
+        }
+
+        let branch_ref = format!("refs/heads/{}", profile.branch);
+        let Ok(base_rev) = self.deps.git.rev_parse(&mirror, &branch_ref).await else {
+            summary.skipped_no_mirror = true;
+            return Ok(summary);
+        };
+
+        let fallback = self.deps.config.resolve_target_manifest(profile);
+        let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
+        let policy_plan = crate::stages::plan_from_repo_with_fallback(
+            self.deps.runner.as_ref(),
+            &mirror,
+            &base_rev,
+            self.deps.config.types_dir.as_deref(),
+            fallback_ref,
+        )
+        .await?;
+
+        let opt_in =
+            dreams_cfg.test_weeding || policy_plan.test_weeding.as_ref().is_some_and(|w| w.enabled);
+        if !opt_in {
+            return Ok(summary);
+        }
+
+        let effective_policy = match policy_plan.test_weeding {
+            Some(mut p) => {
+                p.enabled = true;
+                p
+            }
+            None => order_up_policy::stages::TestWeedingPolicy {
+                enabled: true,
+                slow_ms: dreams_cfg.test_weeding_slow_ms,
+                ..order_up_policy::stages::TestWeedingPolicy::default()
+            },
+        };
+
+        let now = self.deps.db.now();
+        let now_unix = now.unix_timestamp();
+        let now_ns = now.unix_timestamp_nanos().clamp(0, i64::MAX as i128) as i64;
+        let db_timings = order_up_db::health::repo_test_case_timings(
+            self.deps.db.read_handle().readers(),
+            &profile.repository,
+            now_ns,
+            dreams_cfg.test_weeding_cooldown_days,
+            250,
+        )
+        .await
+        .unwrap_or_default();
+        let telemetry: Vec<order_up_policy::test_weeding::ObservedTestTelemetry> = db_timings
+            .into_iter()
+            .map(|t| order_up_policy::test_weeding::ObservedTestTelemetry {
+                suite: t.suite,
+                case_name: t.case_name,
+                avg_duration_ms: t.avg_duration_ms,
+                max_duration_ms: t.max_duration_ms,
+                flaky_count: t.flaky_count,
+                run_count: t.run_count,
+            })
+            .collect();
+
+        let mut report = order_up_policy::test_weeding::scan_test_weeding_in_repo(
+            self.deps.runner.as_ref(),
+            &mirror,
+            &base_rev,
+            &telemetry,
+            &effective_policy,
+        )
+        .await?;
+        drop(mirror_guard);
+        // Use the apples-to-apples per-run suite average from `test_case_results`
+        // (matching `run_test_case_duration_ms` on the PR) rather than a top-N case sum.
+        report.baseline_duration_ms = order_up_db::health::repo_baseline_test_suite_duration_ms(
+            self.deps.db.read_handle().readers(),
+            &profile.repository,
+            now_ns,
+            dreams_cfg.test_weeding_cooldown_days,
+        )
+        .await
+        .ok()
+        .flatten();
+        summary.findings_found = report.findings.len();
+        summary.baseline_test_count = report.baseline_test_count;
+        if report.findings.is_empty() {
+            return Ok(summary);
+        }
+
+        // At most one active test-weeding run per target at a time.
+        let active_runs = self.deps.db.runs_in_stages(ACTIVE_STAGES).await?;
+        if active_runs.iter().any(|r| {
+            r.target_id == target_id
+                && run_task_kind(r.task_spec.as_deref()).as_deref() == Some(TEST_WEEDING_TASK)
+        }) {
+            summary.deduped_existing += 1;
+            return Ok(summary);
+        }
+
+        // Synthetic issue is scoped per target so `prior_runs` captures both exact-snapshot
+        // dedupe and target-level post-close/post-merge cooldown across fingerprint changes.
+        let issue_uuid = test_weeding_issue_uuid(target_id);
+        let synthetic_issue_id = synthetic_trackerless_issue_id(issue_uuid);
+        let prior_runs: Vec<_> = self
+            .deps
+            .db
+            .read_handle()
+            .runs_for_issue(synthetic_issue_id)
+            .await?
+            .into_iter()
+            .filter(|r| {
+                r.target_id == target_id
+                    && run_task_kind(r.task_spec.as_deref()).as_deref() == Some(TEST_WEEDING_TASK)
+            })
+            .collect();
+
+        if prior_runs
+            .iter()
+            .any(|r| ACTIVE_STAGES.contains(&r.stage.as_str()))
+        {
+            summary.deduped_existing += 1;
+            return Ok(summary);
+        }
+
+        let cooldown_cutoff_unix = now_unix.saturating_sub(
+            i64::from(dreams_cfg.test_weeding_cooldown_days.max(1)).saturating_mul(86_400),
+        );
+        let evidence_run_ids: Vec<(Uuid, String)> = (0..=MAX_TEST_WEEDING_RETRIES_PER_EVIDENCE)
+            .map(|attempt| {
+                let id =
+                    test_weeding_retry_run_id(target_id, &report.audit_fingerprint, attempt as u32);
+                (id, id.to_string())
+            })
+            .collect();
+        let prior_ids: BTreeSet<&str> = prior_runs.iter().map(|r| r.id.as_str()).collect();
+
+        // Dedup if (a) this exact audit snapshot was already done/merged/closed, or
+        // (b) any weeding PR for this target was closed/done/merged within cooldown_days.
+        let blocked_by_completed_or_cooldown = prior_runs.iter().any(|r| {
+            matches!(r.stage.as_str(), "done" | "merged" | "closed")
+                && (evidence_run_ids.iter().any(|(_, id)| id == &r.id)
+                    || parse_run_timestamp_unix(&r.updated)
+                        .or_else(|| parse_run_timestamp_unix(&r.created))
+                        .is_some_and(|ts| ts >= cooldown_cutoff_unix))
+        });
+        if blocked_by_completed_or_cooldown {
+            summary.deduped_existing += 1;
+            return Ok(summary);
+        }
+
+        let Some((run_uuid, _)) = evidence_run_ids
+            .iter()
+            .find(|(_, id_str)| !prior_ids.contains(id_str.as_str()))
+            .cloned()
+        else {
+            summary.exhausted_failed += 1;
+            return Ok(summary);
+        };
+
+        let latest_failed_unix = prior_runs
+            .iter()
+            .filter(|r| {
+                !ACTIVE_STAGES.contains(&r.stage.as_str())
+                    && !matches!(r.stage.as_str(), "done" | "merged" | "closed")
+            })
+            .filter_map(|r| {
+                parse_run_timestamp_unix(&r.updated)
+                    .or_else(|| parse_run_timestamp_unix(&r.created))
+            })
+            .max();
+        if let Some(failed_ts) = latest_failed_unix {
+            if now_unix.saturating_sub(failed_ts) < TEST_WEEDING_FAILURE_COOLDOWN_SECS {
+                summary.cooling_down_failed += 1;
+                return Ok(summary);
+            }
+        }
+
+        let title = format!(
+            "Weed brittle/low-signal tests ({} audit finding(s))",
+            report.findings.len()
+        );
+        let instructions = report.render_cleanup_instructions(target_id, &effective_policy);
+        let task_spec = serde_json::to_string(&json!({
+            "inputs": {
+                "kind": TEST_WEEDING_TASK,
+                "target_id": target_id,
+                "audit_fingerprint": report.audit_fingerprint,
+                "baseline_test_count": report.baseline_test_count,
+                "baseline_duration_ms": report.baseline_duration_ms,
+                "findings_count": report.findings.len(),
+                "max_removed_tests_per_pr": effective_policy.max_removed_tests_per_pr,
+                "require_mutation_non_regression": effective_policy.require_mutation_non_regression,
+                "require_crap_non_regression": effective_policy.require_crap_non_regression,
+                "category_counts": report.category_counts,
+            }
+        }))?;
+        let ids = TrackerlessIds {
+            prefix: "WEED",
+            run: run_uuid,
+            issue: issue_uuid,
+        };
+        match self
+            .enqueue_trackerless_run(
+                target_id,
+                title,
+                instructions,
+                None,
+                ids,
+                Some("upkeep".to_owned()),
+                Some(task_spec),
+                format!(
+                    "Queued scheduled test-suite weeding audit draft PR for `{target_id}` ({} finding(s), {} baseline tests).",
+                    report.findings.len(),
+                    report.baseline_test_count
+                ),
+            )
+            .await
+        {
+            Ok((outcome, _)) => {
+                summary.queued_runs.push(outcome.run_id);
+            }
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<OrderWriteError>(),
+                    Some(OrderWriteError::Domain(OrderUpError::Conflict(_)))
+                ) =>
+            {
+                summary.deduped_existing += 1;
+            }
+            Err(err) => return Err(err),
+        }
+
+        Ok(summary)
     }
 
     /// Surface corroborated `deterministic_check_candidate` lesson clusters for

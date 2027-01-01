@@ -48235,4 +48235,264 @@ mod unlaunched_over_limit_coder_cleanup_tests {
 
         close_writer(h.writer).await;
     }
+
+    #[tokio::test]
+    async fn scheduled_test_weeding_audits_frozen_mirror_dedupes_and_respects_cooldown() {
+        let h = setup_harness(CoderBehavior::AddRoutineUpkeepFiles, true).await;
+        let t0 = time::macros::datetime!(2026-12-20 12:00 UTC);
+        h.db.mutations().clock().pin(Some(t0));
+
+        // Build a bare mirror at the controller's expected mirror_path containing
+        // brittle snapshot, mock-heavy, and playground tests + [test_weeding] policy.
+        let reg = h.controller.config().load_registry();
+        let profile = reg.targets.get("demo").unwrap();
+        let mirror = order_up_adapters::git::mirror_path(
+            &h.controller.config().state,
+            "demo",
+            &profile.repository,
+            &profile.branch,
+        );
+        let work_seed = h.controller.config().state.join("seed-weeding-repo");
+        std::fs::create_dir_all(work_seed.join("web/__tests__")).unwrap();
+        std::fs::create_dir_all(work_seed.join("playground")).unwrap();
+        let git_in = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "commit.gpgsign=false", "-C"])
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_in(&work_seed, &["init", "-q", "-b", &profile.branch]);
+        std::fs::write(
+            work_seed.join(".order-up.toml"),
+            r#"
+version = 2
+[stages.unit]
+name = "Unit"
+trigger = ["verification"]
+argv = ["true"]
+
+[test_weeding]
+enabled = true
+max_findings = 10
+slow_ms = 5000
+playground_paths = ["playground/**"]
+max_removed_tests_per_pr = 5
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            work_seed.join("web/__tests__/card.test.tsx"),
+            "it('renders', () => { expect(el.innerHTML).toMatchSnapshot(); });\n",
+        )
+        .unwrap();
+        std::fs::write(
+            work_seed.join("playground/demo_test.rs"),
+            "#[test] fn t1() {}\n#[test] fn t2() {}\n#[test] fn t3() {}\n#[test] fn t4() {}\n",
+        )
+        .unwrap();
+        git_in(&work_seed, &["add", "."]);
+        git_in(
+            &work_seed,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "seed",
+            ],
+        );
+        std::fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+        git_in(
+            &work_seed,
+            &[
+                "clone",
+                "--bare",
+                "-q",
+                work_seed.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+
+        // Locked mirror or repair-flagged mirror must be skipped cleanly without scanning.
+        {
+            let _exclusive = order_up_adapters::git::MirrorLock::try_acquire(
+                &mirror,
+                order_up_adapters::git::MirrorLockMode::Exclusive,
+            )
+            .unwrap();
+            let locked = h
+                .controller
+                .run_test_weeding_for_target_now("demo")
+                .await
+                .unwrap();
+            assert!(locked.skipped_no_mirror);
+            assert!(locked.queued_runs.is_empty());
+        }
+        let repair_flag = mirror.with_extension("repair");
+        std::fs::write(&repair_flag, b"repair").unwrap();
+        let repairing = h
+            .controller
+            .run_test_weeding_for_target_now("demo")
+            .await
+            .unwrap();
+        assert!(repairing.skipped_no_mirror);
+        assert!(repairing.queued_runs.is_empty());
+        std::fs::remove_file(&repair_flag).unwrap();
+
+        // Sweep 1: enabled via base-frozen `.order-up.toml` [test_weeding]; queues 1 draft run.
+        let s1 = h
+            .controller
+            .run_test_weeding_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s1.findings_found, 2);
+        assert_eq!(s1.baseline_test_count, 5);
+        assert_eq!(s1.queued_runs.len(), 1);
+        let run1_id = s1.queued_runs[0].clone();
+
+        let run1 =
+            h.db.read_handle()
+                .run_by_id(&run1_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(run1.identifier.starts_with("WEED-"));
+        assert_eq!(
+            order_up_core::lessons::run_task_kind(run1.task_spec.as_deref()).as_deref(),
+            Some(order_up_core::lessons::TEST_WEEDING_TASK)
+        );
+        let tw_inputs =
+            order_up_core::lessons::test_weeding_inputs(run1.task_spec.as_deref()).unwrap();
+        assert_eq!(tw_inputs.baseline_test_count, 5);
+        assert_eq!(tw_inputs.findings_count, 2);
+        assert_eq!(tw_inputs.max_removed_tests_per_pr, 5);
+
+        // Sweep 2 while run1 is active: deduped (never queues duplicate active weeding PRs).
+        let s2 = h
+            .controller
+            .run_test_weeding_for_target_now("demo")
+            .await
+            .unwrap();
+        assert!(s2.queued_runs.is_empty());
+        assert_eq!(s2.deduped_existing, 1);
+
+        // Mark run1 as failed -> immediate sweep is in 6h cooldown; after 7h retry #1 queues.
+        h.db.record_run_event(RecordRunEventRequest {
+            run_id: run1_id.clone(),
+            stage: "failed".into(),
+            summary: "Transient failure".into(),
+            stamp: None,
+            notice: None,
+            emit_outbox: false,
+        })
+        .await
+        .unwrap();
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::hours(2)));
+        let s3 = h
+            .controller
+            .run_test_weeding_for_target_now("demo")
+            .await
+            .unwrap();
+        assert!(s3.queued_runs.is_empty());
+        assert_eq!(s3.cooling_down_failed, 1);
+
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::hours(7)));
+        let s4 = h
+            .controller
+            .run_test_weeding_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s4.queued_runs.len(), 1);
+        let run2_id = s4.queued_runs[0].clone();
+        assert_ne!(run2_id, run1_id);
+
+        // Explicit human close on run2 suppresses re-opening for this snapshot.
+        h.db.record_run_event(RecordRunEventRequest {
+            run_id: run2_id,
+            stage: "closed".into(),
+            summary: "Closed by reviewer".into(),
+            stamp: None,
+            notice: None,
+            emit_outbox: false,
+        })
+        .await
+        .unwrap();
+        let s5 = h
+            .controller
+            .run_test_weeding_for_target_now("demo")
+            .await
+            .unwrap();
+        assert!(s5.queued_runs.is_empty());
+        assert_eq!(s5.deduped_existing, 1);
+
+        // Even when a brand new finding changes `audit_fingerprint` (cross-fingerprint),
+        // target-level `test_weeding_cooldown_days` (14d) blocks immediate re-opening,
+        // and once 15d elapse a fresh weeding run queues cleanly.
+        std::fs::write(
+            work_seed.join("web/__tests__/extra.test.tsx"),
+            "it('extra', () => { expect(el.innerHTML).toMatchSnapshot(); });\n",
+        )
+        .unwrap();
+        git_in(&work_seed, &["add", "."]);
+        git_in(
+            &work_seed,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "new finding",
+            ],
+        );
+        git_in(
+            &work_seed,
+            &["push", "-q", mirror.to_str().unwrap(), &profile.branch],
+        );
+
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::days(3)));
+        let s6 = h
+            .controller
+            .run_test_weeding_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s6.findings_found, 3);
+        assert!(
+            s6.queued_runs.is_empty(),
+            "cooldown must still block new fingerprint within 14d"
+        );
+        assert_eq!(s6.deduped_existing, 1);
+
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::days(15)));
+        let s7 = h
+            .controller
+            .run_test_weeding_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s7.findings_found, 3);
+        assert_eq!(s7.queued_runs.len(), 1);
+
+        close_writer(h.writer).await;
+    }
 }
