@@ -250,6 +250,11 @@ pub struct ControllerConfig {
     /// untrusted external GitHub PR feedback before Land Queue merges.
     #[serde(default)]
     pub external_feedback: order_up_core::external_feedback::ExternalFeedbackConfig,
+    /// Dedicated, default-off GitHub App adapter configuration for owner-approved
+    /// staging image builds (`buzz_agent` and `private_worker`).
+    #[serde(default)]
+    pub staging_image_builds:
+        order_up_adapters::staging_image_build::StagingImageBuildAdapterConfig,
 }
 
 /// Policy governing automatic bounded coder recovery on transient failures

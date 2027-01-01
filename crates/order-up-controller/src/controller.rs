@@ -106,6 +106,7 @@ mod git_enrollment;
 mod publication_status;
 pub mod repair_events;
 mod reply_delivery;
+pub mod staging_image_builds;
 mod update_branch;
 pub(crate) use git_enrollment::{
     auto_enroll_open_pr, verify_land_policy, verify_land_policy_for_merge,
@@ -684,6 +685,9 @@ pub struct Controller {
     /// Optional injected isolated read-only evaluator for external PR feedback.
     external_feedback_evaluator:
         Option<Arc<dyn crate::land_queue::external_feedback::ExternalFeedbackEvaluator>>,
+    /// Dedicated default-off GitHub App adapter for owner-approved staging image builds.
+    staging_image_build_github:
+        Arc<dyn order_up_adapters::staging_image_build::StagingImageBuildGitHub>,
     /// Event-driven wakeup handle for [`Controller::serve_with_lock`].
     wake: Arc<Notify>,
 }
@@ -897,9 +901,29 @@ impl Controller {
                 }
             }
         });
+        let staging_image_build_github: Arc<
+            dyn order_up_adapters::staging_image_build::StagingImageBuildGitHub,
+        > = if deps.config.staging_image_builds.enabled {
+            match order_up_adapters::staging_image_build::HttpStagingImageBuildGitHub::new(
+                deps.config.staging_image_builds.clone(),
+            ) {
+                Ok(client) => Arc::new(client),
+                Err(error) => {
+                    tracing::warn!(%error, "failed to initialize staging image build GitHub App adapter; failing closed");
+                    Arc::new(
+                        order_up_adapters::staging_image_build::DisabledStagingImageBuildGitHub::default(),
+                    )
+                }
+            }
+        } else {
+            Arc::new(
+                order_up_adapters::staging_image_build::DisabledStagingImageBuildGitHub::default(),
+            )
+        };
         Self {
             land_dry_run_github,
             external_feedback_evaluator: None,
+            staging_image_build_github,
             fleet: Default::default(),
             review_authority: None,
             deps: Arc::new(deps),
@@ -1449,6 +1473,16 @@ impl Controller {
         evaluator: Arc<dyn crate::land_queue::external_feedback::ExternalFeedbackEvaluator>,
     ) -> Self {
         self.external_feedback_evaluator = Some(evaluator);
+        self
+    }
+
+    /// Inject a custom dedicated [`order_up_adapters::staging_image_build::StagingImageBuildGitHub`]
+    /// adapter (for offline tests or custom staging GitHub App transports).
+    pub fn with_staging_image_build_github(
+        mut self,
+        adapter: Arc<dyn order_up_adapters::staging_image_build::StagingImageBuildGitHub>,
+    ) -> Self {
+        self.staging_image_build_github = adapter;
         self
     }
 
