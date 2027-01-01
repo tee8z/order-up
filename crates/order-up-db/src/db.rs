@@ -1143,6 +1143,18 @@ impl OrderUpReadDb {
         res
     }
 
+    pub async fn external_feedback_ledger(
+        &self,
+        repository: &str,
+        pr_number: u64,
+    ) -> Result<order_up_core::external_feedback::ExternalFeedbackLedger> {
+        let mut snap = self.acquire_snapshot().await?;
+        let result =
+            crate::pr_advance::read_feedback_ledger(snap.conn(), repository, pr_number).await;
+        snap.rollback().await;
+        result
+    }
+
     /// Strictly reads `settings["execution_hold"]` from raw JSON text using the
     /// shared duplicate-key-rejecting decoder (fail-closed on active or corrupt).
     pub async fn read_execution_hold_strict(

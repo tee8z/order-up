@@ -201,6 +201,7 @@ impl ControllerDeps {
         if let Some(ref je) = config.job_events {
             crate::job_events::expand_job_events_config(je).validate()?;
         }
+        config.external_feedback.validate()?;
         let paseo: Arc<dyn Paseo> = if let Some(ref buzz) = config.buzz {
             let buzz_cfg = buzz.to_buzz_config(&config.state, config.job_events.as_ref());
             let relay = BuzzRelayClient::new(runner.clone(), buzz_cfg.clone())?;
@@ -680,6 +681,9 @@ pub struct Controller {
     /// Present only when `land_dry_run` is enabled; shared across ticks so the
     /// one-simulated-landing budget survives between Land Queue ticks.
     land_dry_run_github: Option<Arc<crate::land_dry_run::DryRunGitHub>>,
+    /// Optional injected isolated read-only evaluator for external PR feedback.
+    external_feedback_evaluator:
+        Option<Arc<dyn crate::land_queue::external_feedback::ExternalFeedbackEvaluator>>,
     /// Event-driven wakeup handle for [`Controller::serve_with_lock`].
     wake: Arc<Notify>,
 }
@@ -895,6 +899,7 @@ impl Controller {
         });
         Self {
             land_dry_run_github,
+            external_feedback_evaluator: None,
             fleet: Default::default(),
             review_authority: None,
             deps: Arc::new(deps),
@@ -1387,6 +1392,7 @@ impl Controller {
             enforce_signing: self.deps.enforce_signing,
             worktree_hygiene: Arc::clone(&self.worktree_hygiene),
             attempt_ceiling: self.attempt_ceiling(),
+            external_feedback_evaluator: self.external_feedback_evaluator.clone(),
         }
     }
 
@@ -1434,6 +1440,15 @@ impl Controller {
         authority: Arc<dyn buzz_intake::hosted::review::ReviewAuthority>,
     ) -> Self {
         self.review_authority = Some(authority);
+        self
+    }
+
+    /// Install an isolated read-only external-feedback evaluator before starting the scheduler.
+    pub fn with_external_feedback_evaluator(
+        mut self,
+        evaluator: Arc<dyn crate::land_queue::external_feedback::ExternalFeedbackEvaluator>,
+    ) -> Self {
+        self.external_feedback_evaluator = Some(evaluator);
         self
     }
 
@@ -5471,6 +5486,9 @@ impl Controller {
             ControllerRpcRequest::LandQueueAdd(req) => self.rpc_land_queue_add(&req).await,
             ControllerRpcRequest::LandQueueRemove(req) => self.rpc_land_queue_remove(&req).await,
             ControllerRpcRequest::LandQueueStatus(req) => self.rpc_land_queue_status(&req).await,
+            ControllerRpcRequest::LandQueueResolveFeedback(req) => {
+                self.rpc_land_queue_resolve_feedback(&req).await
+            }
             ControllerRpcRequest::PrVerify(req) => self.rpc_pr_verify(&req).await,
             ControllerRpcRequest::BuilderWatcher(req) => self.rpc_builder_watcher(&req).await,
         };
@@ -9068,6 +9086,62 @@ impl Controller {
         Ok(json!({
             "entries": entries,
             "speculative_lanes": speculative_lanes,
+        }))
+    }
+
+    async fn rpc_land_queue_resolve_feedback(
+        &self,
+        request: &crate::rpc::LandQueueResolveFeedbackRpcRequest,
+    ) -> Result<Value> {
+        ensure!(
+            request.pr_number > 0,
+            "Missing positive integer field `pr_number`"
+        );
+        let config = Arc::clone(&self.deps.config);
+        let registry = tokio::task::spawn_blocking(move || config.try_load_registry())
+            .await?
+            .map_err(|_| anyhow!("Cannot verify current target enrollment"))?;
+        let profile = match (request.target_id.as_deref(), request.repository.as_deref()) {
+            (Some(tid), repo) => {
+                let target = registry
+                    .targets
+                    .get(tid)
+                    .ok_or_else(|| anyhow!("Target is not enrolled"))?;
+                ensure!(
+                    repo.is_none_or(|r| target.repository.eq_ignore_ascii_case(r)),
+                    "Repository does not match target"
+                );
+                target
+            }
+            (None, Some(repo)) => registry
+                .targets
+                .values()
+                .find(|p| p.repository.eq_ignore_ascii_case(repo))
+                .ok_or_else(|| anyhow!("Repository is not enrolled in projects.toml"))?,
+            (None, None) => bail!("Provide `repository` or `target_id`"),
+        };
+
+        // The HTTP RPC surface authenticates a single owner. Never take an
+        // adjudicator identity from the request payload.
+        let resolved_by = self.deps.config.owner.trim();
+        ensure!(!resolved_by.is_empty(), "A configured owner is required");
+        let resolution = crate::land_queue::external_feedback::record_trusted_resolution(
+            &self.deps.db,
+            &profile.repository,
+            request.pr_number,
+            &request.head_sha,
+            &request.snapshot_digest,
+            request.decision,
+            resolved_by,
+            &request.reason,
+        )
+        .await?;
+
+        Ok(json!({
+            "status": "resolved",
+            "repository": profile.repository,
+            "pr_number": request.pr_number,
+            "resolution": resolution,
         }))
     }
 

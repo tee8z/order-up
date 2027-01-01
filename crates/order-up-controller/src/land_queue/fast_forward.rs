@@ -117,21 +117,13 @@ pub(super) async fn authorize(
     entry: &LandQueueEntry,
 ) -> Result<()> {
     ensure!(
-        deps.config.load_registry().targets.get(&entry.target_id) == Some(profile),
-        "Target enrollment changed"
-    );
-    ensure!(
         profile.repository.eq_ignore_ascii_case(&entry.repository)
             && entry.base_branch == profile.branch
             && entry.branch != profile.branch,
         "Repository or target changed"
     );
     crate::controller::verify_land_policy(&deps.db, profile, entry).await?;
-    ensure!(
-        !git_queue::paused(&deps.db, deps.config.builder_slot_helper.as_deref()).await?,
-        "Execution is paused"
-    );
-    Ok(())
+    ensure_live_land_target(deps, profile, entry).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -403,7 +395,10 @@ pub(super) async fn land(
                 WaitingPrStatus::ReadyToMerge(_) if !ready => return Ok(AdvanceOutcome::Waiting),
                 WaitingPrStatus::ReadyToMerge(evidence) => evidence,
             };
-        let admission = checks.authorize(deps, &ready_evidence).await?;
+        let admission = match checks.authorize(deps, &ready_evidence, &fresh).await? {
+            Ok(admission) => admission,
+            Err(outcome) => return Ok(outcome),
+        };
         let verified_proof_head = proof["head"]
             .as_str()
             .context("Missing verified fast-forward head")?;
@@ -439,16 +434,35 @@ pub(super) async fn land(
                 })
             })
             .map_err(|err| anyhow::anyhow!("fast-forward typestate violation: {err}"))?;
-        match transition_if_head(
+        let candidate = Candidate {
             deps,
-            entry,
-            LandQueueState::Merging,
-            Some(head),
-            "Fast-forwarding the target to the verified SHA.",
+            profile,
+            repo: &repo,
+            remote: &remote,
+            base,
+            source: head,
             head,
+        }
+        .prepare_base_push()
+        .await?;
+        let transition = match external_feedback::begin_merge(
+            deps,
+            profile,
+            entry,
+            head,
+            &verified_candidate,
+            &fresh,
         )
         .await?
         {
+            Ok(transition) => transition,
+            Err(AdvanceOutcome::Waiting) => return Ok(AdvanceOutcome::Waiting),
+            Err(outcome) => {
+                clear_skill_verification_binding(deps, entry.id).await;
+                return Ok(outcome);
+            }
+        };
+        match transition {
             LandQueueHeadGuardOutcome::Updated => {}
             LandQueueHeadGuardOutcome::NotActive => {
                 clear_skill_verification_binding(deps, entry.id).await;
@@ -466,15 +480,6 @@ pub(super) async fn land(
                 ));
             }
         }
-        let candidate = Candidate {
-            deps,
-            profile,
-            repo: &repo,
-            remote: &remote,
-            base,
-            source: head,
-            head,
-        };
         super::record_verified_landing_head(deps, entry, head).await;
         let outcome = verified_candidate
             .execute_merge(|auth| async move {

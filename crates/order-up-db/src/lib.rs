@@ -114,7 +114,7 @@ pub use paseo_threads::{
 pub use pr_advance::{
     AdmitAutoReviseRunInput, AdmitAutoReviseRunRequest, AdmitCiReviseRunInput,
     AutoReviseAdmitOutcome, AutoReviseCapReached, AutoReviseConflict, AutoReviseCooldown,
-    AutoReviseQueued, ExpediterCiAdmitGuard,
+    AutoReviseQueued, ExpediterCiAdmitGuard, ExternalFeedbackAdmitGuard,
 };
 pub use provider_onboarding::{
     CreateOnboardingSessionOutcome, OnboardingSessionLookup, StoredProviderConnection,

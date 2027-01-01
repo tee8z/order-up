@@ -18,6 +18,7 @@ pub mod dreams;
 pub mod error;
 pub mod evals;
 pub mod expediter;
+pub mod external_feedback;
 pub mod fleet_learning;
 pub mod flow_map;
 pub mod forge;

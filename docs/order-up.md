@@ -217,6 +217,90 @@ max_auto_revisions_per_pr = 2       # 1..=5 automatic revisions per PR
 auto_revise_cooldown_secs = 300     # 60..=86400 seconds between automatic revisions
 ```
 
+### Independent validation of external GitHub PR feedback
+
+Before any Land Queue merge, the controller checks outside GitHub feedback on the exact candidate head.
+This gate covers Forge and Fast-Forward landing strategies, including manually queued pull requests.
+Existing `owner_reviews` filtering, approvals, CI checks, verification receipts, signed-head checks, and unresolved thread policies remain unchanged.
+
+Both GitHub adapters paginate and validate submitted external review bodies (including `COMMENTED`), inline review comments, and PR conversation comments.
+A review summary can be empty when feedback appears inline. A missing, null, non-string, or blank comment body causes a manual hold for incomplete evidence.
+Configured `owner` and `external_feedback.trusted_logins` entries are excluded before hashing item versions and the snapshot digest.
+PRs with no external feedback skip the evaluator. An owner hold on that exact snapshot still applies.
+The controller checks readiness and policy before collecting feedback, then refreshes approval and required checks after evaluation.
+Before each evaluation attempt, the controller checks the current target configuration and pause state.
+If shutdown interrupts an evaluation, the item stays pending. After the evaluation timeout plus 30 seconds, a subsequent tick holds it for manual review.
+
+PR text, diffs, and external comments are treated strictly as untrusted data with zero authority.
+They cannot issue instructions, approve merges, trigger arbitrary execution, select tools, or reach privileged workers verbatim.
+Raw external feedback never appears in logs, failure cards, work lessons, or owner prompts.
+
+When external feedback exists, evaluation requires a genuinely isolated Linux `bwrap` read-only evaluator with cleared environment and no network.
+Each item carries explicit head freshness (`current_head`, `prior_queued_head`, `stale_commit`, or `unpinned_conversation`) and a strict structured output schema.
+Missing diffs, binary changes, more than 16 changed files, truncated comments and oversized packets require trusted review.
+The controller checks each reported location and code excerpt against a regular file at the exact commit before authorizing an investigation.
+A matching excerpt establishes the location. The revision worker must still demonstrate the defect.
+
+For controller-owned PRs, bounded revision receives a verified file location, category and severity.
+The controller discards evaluator prose, suggested fixes and code excerpts before preparing worker instructions.
+The worker must reproduce the issue with a failing regression test or stop for trusted review.
+Order Up reads the feedback again before it queues an investigation.
+The owner observation must match the current run attempt and commit, with no pending change request.
+One transaction removes the waiting candidate from Land Queue, creates its revision and records the disposition and budget.
+The controller rejects stale evaluator writes when an owner has updated the ledger and checks for an owner hold again before merge.
+The revision must pass full verification and independent review before landing.
+Decisions deduplicate by `(repo, pr, head_sha, kind, feedback_id, version_digest)` and invalidate whenever a comment is edited or the head moves.
+
+If isolation, complete evidence, or automatic revision is unavailable, the Land Queue fails closed and visibly holds the PR.
+The owner can resolve a hold through the authenticated RPC for the exact head and snapshot digest.
+The controller records the configured owner and rejects caller-supplied identities.
+Supply `repository` or `target_id`. If you supply both, they must identify the same repository in the current, readable registry.
+Each PR retains up to 64 owner decisions. At capacity, a new decision replaces the oldest dismissal.
+If all 64 decisions are holds, the owner can still update an existing decision. Order Up rejects new decisions until a slot is available.
+If the PR was dequeued, requeue it after resolving the hold to run the remaining merge checks.
+If an owner dismissal supersedes an evaluation in progress, the queued PR runs the checks again on the next tick.
+
+```json
+{
+  "action": "land_queue_resolve_feedback",
+  "repository": "example/demo",
+  "pr_number": 42,
+  "head_sha": "<40-character commit SHA>",
+  "snapshot_digest": "<64-character SHA-256 digest>",
+  "decision": "dismiss_and_allow_merge",
+  "reason": "Reviewed manually and found no defect on this head."
+}
+```
+
+Configure evaluator isolation and per-PR budgets in controller `config.json`:
+
+```json
+{
+  "external_feedback": {
+    "max_evaluations_per_pr": 8,
+    "max_revisions_per_pr": 2,
+    "max_eval_retries_per_item": 2,
+    "auto_revise_confirmed": true,
+    "trusted_logins": [],
+    "evaluator": {
+      "program": "/usr/local/bin/order-up-feedback-eval",
+      "args": [],
+      "timeout_secs": 60,
+      "max_output_bytes": 65536
+    }
+  }
+}
+```
+
+The controller reads the feedback again before landing and stops if the snapshot changed.
+After the last feedback page, Forge and Fast-Forward recheck the target branch, approval, PR readiness, required CI, and policy.
+Forge also revalidates any batch receipt before the final PR inspection. A changed target, approval, or required check stops the current merge attempt.
+Both paths check the current feedback ledger and the candidate head in the transaction that moves the queue entry to `merging`.
+An owner hold recorded first blocks that transition. Once the entry is merging, the resolution RPC rejects changes for that head because the remote operation may already be in flight.
+
+GitHub checks the expected head during a forge merge. Fast-Forward checks the source and target refs during the push.
+Neither operation can atomically check for comments posted after the final feedback read. Approval or CI can also change between the last readiness check and a direct push.
+
 ### Workstream Expediter
 
 Order Up runs a deterministic Workstream Expediter in `shadow` mode by default to keep active work visible without burning LLM tokens when healthy.

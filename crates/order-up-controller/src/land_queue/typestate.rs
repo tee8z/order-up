@@ -322,6 +322,10 @@ impl RebasedCandidate {
                 receipt_head: proof.verified_head,
             });
         }
+        let feedback_snapshot_digest = proof
+            .admission
+            .external_feedback_snapshot_digest()
+            .to_owned();
         if !proof.admission.permits(
             self.entry_id,
             &self.repository,
@@ -389,6 +393,7 @@ impl RebasedCandidate {
             target_branch: self.target_branch,
             expected_head: self.expected_head,
             bound_evidence: proof.base_and_policy,
+            feedback_snapshot_digest,
         })
     }
 }
@@ -433,9 +438,20 @@ pub struct VerifiedCandidate {
     target_branch: String,
     expected_head: String,
     bound_evidence: BaseAndPolicyProof,
+    feedback_snapshot_digest: String,
 }
 
 impl VerifiedCandidate {
+    pub(super) fn bound_evidence(&self) -> &BaseAndPolicyProof {
+        &self.bound_evidence
+    }
+
+    /// Snapshot digest of the external PR feedback validated at admission, used
+    /// for the final pre-merge recheck right before [`Self::execute_merge`].
+    pub(super) fn feedback_snapshot_digest(&self) -> &str {
+        &self.feedback_snapshot_digest
+    }
+
     /// Consumes `self` and executes the single authorized landing attempt.
     pub async fn execute_merge<F, Fut>(self, merge_fn: F) -> MergeExecutionOutcome
     where

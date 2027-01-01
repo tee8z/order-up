@@ -12,7 +12,12 @@ use order_up_core::expediter::{
     ActiveCiAuthorization, ExpediterConfig, ExpediterMode, ExpediterState,
     WORKSTREAM_EXPEDITER_SETTING_KEY,
 };
+use order_up_core::external_feedback::{
+    external_feedback_ledger_key, is_valid_sha256_hex, sha256_hex, ExternalFeedbackDisposition,
+    ExternalFeedbackLedger, FeedbackItemKey, QueuedFeedbackRevision,
+};
 use order_up_core::forge::{PrRef, RepoPath};
+use order_up_core::land_queue::{FailureCard, FailureKind, LandQueueState};
 use order_up_core::lessons::{
     parse_pr_revise_task, pr_review_inputs, pr_revise_inputs, run_task_kind, ParsedPrReviseTask,
     PR_REVIEW_TASK, PR_REVISE_TASK,
@@ -26,7 +31,8 @@ use sqlx::{Row, SqliteConnection};
 use time::OffsetDateTime;
 
 use crate::controller_store::{
-    ControllerStore, InsertRunRequest, RecordRunEventRequest, ACTIVE_STAGES,
+    ControllerStore, InsertRunRequest, LandQueueHeadGuardOutcome, RecordRunEventRequest,
+    UpdateLandQueueStateRequest, ACTIVE_STAGES,
 };
 use crate::paseo_threads::{
     binding_for_run, insert_run_with_paseo_binding, CreatePaseoBindingRequest,
@@ -273,15 +279,84 @@ pub struct AdmitCiReviseRunInput {
     pub now_unix: i64,
 }
 
+pub(crate) async fn read_feedback_ledger(
+    conn: &mut SqliteConnection,
+    repository: &str,
+    pr_number: u64,
+) -> order_up_core::Result<ExternalFeedbackLedger> {
+    let key = external_feedback_ledger_key(repository, pr_number);
+    match crate::expediter::setting_raw_text(conn, &key).await? {
+        None => Ok(ExternalFeedbackLedger::new(repository, pr_number)),
+        Some(raw) => ExternalFeedbackLedger::decode_strict(&raw, repository, pr_number),
+    }
+}
+
+/// Evidence for transferring a waiting candidate to a bounded investigation.
+/// The controller has just checked the snapshot against the forge.
+#[derive(Debug)]
+pub struct ExternalFeedbackAdmitGuard {
+    pub entry_id: i64,
+    pub expected_owner: String,
+    pub snapshot_digest: String,
+    pub expected_ledger: ExternalFeedbackLedger,
+    pub defects:
+        std::collections::BTreeMap<String, order_up_core::external_feedback::SubstantiatedDefect>,
+}
+
+impl ExternalFeedbackAdmitGuard {
+    pub fn batch_key(&self) -> String {
+        // Each item key already includes repo, PR, head, source, id and version.
+        let keys = self.defects.keys().cloned().collect::<Vec<_>>().join(",");
+        sha256_hex(format!("ext-fb-revise-v1|{keys}").as_bytes())
+    }
+
+    async fn matches_pending(
+        &self,
+        conn: &mut SqliteConnection,
+        req: &AdmitAutoReviseRunRequest,
+    ) -> bool {
+        let Ok(ledger) = read_feedback_ledger(conn, &req.repository, req.pr_number).await else {
+            return false;
+        };
+        ledger == self.expected_ledger
+            && ledger
+                .resolution_for(&req.tracked_head, &self.snapshot_digest)
+                .is_none()
+            && self.defects.iter().all(|(key, defect)| {
+                let Some(record) = ledger.records.get(key) else {
+                    return false;
+                };
+                matches!(
+                    record.disposition,
+                    ExternalFeedbackDisposition::PendingValidation(_)
+                ) && record.head_sha == req.tracked_head
+                    && record.kind == defect.kind
+                    && record.feedback_id == defect.feedback_id
+                    && record.version_digest == defect.version_digest
+                    && FeedbackItemKey::new(
+                        &req.repository,
+                        req.pr_number,
+                        &req.tracked_head,
+                        record.kind,
+                        record.feedback_id,
+                        &record.version_digest,
+                    )
+                    .is_ok_and(|item| item.dedup_key() == *key)
+            })
+    }
+}
+
 #[derive(Debug)]
 enum AutoReviseTrigger {
     OwnerChanges { review_count: usize },
     CiFailure(ExpediterCiAdmitGuard),
+    ExternalFeedback(Box<ExternalFeedbackAdmitGuard>),
 }
 
 /// Validated, evidence-bound, non-`Clone` admission token consumed by
 /// [`admit_auto_revise_run`]. Constructed exclusively through [`Self::try_new`],
-/// [`Self::try_new_at_nanos`], or [`Self::try_new_ci_at_nanos`], guaranteeing
+/// [`Self::try_new_at_nanos`], [`Self::try_new_ci_at_nanos`], or
+/// [`Self::try_new_external_at_nanos`], guaranteeing
 /// policy bounds, consistent automatic `pr-revise` `task_spec`, exact head
 /// pinning, and PR-URL identity before any database write runs.
 ///
@@ -369,6 +444,43 @@ impl AdmitAutoReviseRunRequest {
             AutoReviseTrigger::OwnerChanges {
                 review_count: input.review_count,
             },
+            input.max_auto_revisions_per_pr,
+            input.auto_revise_cooldown_secs,
+            input.repository,
+            input.forge_authority,
+            input.now_unix,
+            now_nanos,
+        )
+    }
+
+    pub fn try_new_external_at_nanos(
+        input: AdmitAutoReviseRunInput,
+        guard: ExternalFeedbackAdmitGuard,
+        now_nanos: i128,
+    ) -> order_up_core::Result<Self> {
+        if guard.entry_id <= 0
+            || guard.expected_owner.trim().is_empty()
+            || !is_valid_sha256_hex(&guard.snapshot_digest)
+            || guard.defects.is_empty()
+            || guard.defects.len() != input.review_count
+            || !guard.defects.keys().all(|k| is_valid_sha256_hex(k))
+            || guard.batch_key() != input.batch_key
+        {
+            return Err(OrderUpError::InvalidData(
+                "invalid external feedback admission evidence".into(),
+            ));
+        }
+        Self::build_validated(
+            input.run_req,
+            input.parent_run_id,
+            input.parent_attempt,
+            input.target_id,
+            input.pr_number,
+            input.normalized_pr_url,
+            input.head_branch,
+            input.tracked_head,
+            input.batch_key,
+            AutoReviseTrigger::ExternalFeedback(Box::new(guard)),
             input.max_auto_revisions_per_pr,
             input.auto_revise_cooldown_secs,
             input.repository,
@@ -669,6 +781,7 @@ fn parse_strict_pr_url(raw: &str) -> Option<PrRef> {
 
 async fn land_queue_has_required_columns(
     conn: &mut SqliteConnection,
+    trigger: &AutoReviseTrigger,
 ) -> std::result::Result<Option<bool>, OrderWriteError> {
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'land_queue')",
@@ -684,6 +797,7 @@ async fn land_queue_has_required_columns(
         .await
         .map_err(db_err)?;
     let has_all = [
+        "id",
         "repository",
         "pr_number",
         "pr_url",
@@ -693,7 +807,16 @@ async fn land_queue_has_required_columns(
     ]
     .iter()
     .all(|req| cols.iter().any(|c| c == req));
-    Ok(Some(has_all))
+    let transfer_ready = !matches!(trigger, AutoReviseTrigger::ExternalFeedback(_))
+        // The transfer reads the identity and updates the candidate through
+        // update_land_queue_state_if_effective_head in the same transaction.
+        || [
+            "target_id", "rebased_head", "queued_head", "patch_id", "reason",
+            "failing_checks", "failure_card", "batch_id", "updated_at",
+        ]
+            .iter()
+            .all(|req| cols.iter().any(|c| c == req));
+    Ok(Some(has_all && transfer_ready))
 }
 
 pub async fn admit_auto_revise_run(
@@ -740,6 +863,12 @@ pub async fn admit_auto_revise_run(
     // superseded, already-consumed, or drifted (A->B) authorizations fail-closed.
     let active_auth_state: Option<(ExpediterState, usize)> = match &req.trigger {
         AutoReviseTrigger::OwnerChanges { .. } => None,
+        AutoReviseTrigger::ExternalFeedback(guard) => {
+            if !guard.matches_pending(conn, req).await {
+                return Ok(AutoReviseAdmitOutcome::AuthorizationStale);
+            }
+            None
+        }
         AutoReviseTrigger::CiFailure(ci_guard) => {
             let Ok(Some(raw_exp)) =
                 crate::expediter::setting_raw_text(conn, WORKSTREAM_EXPEDITER_SETTING_KEY).await
@@ -792,8 +921,8 @@ pub async fn admit_auto_revise_run(
     {
         return Ok(AutoReviseAdmitOutcome::ParentStale);
     }
-    // Both triggers share this writer transaction with close reservation. After a
-    // restart, a retained ambiguous close still owns each of these identities.
+    // Owner, CI and external feedback revisions serialize with close reservations.
+    // After a restart, an unresolved close still owns each of these identities.
     if crate::controller_store::pr_mutation_blocked_by_close(
         conn,
         Some(&req.parent_run_id),
@@ -864,7 +993,7 @@ pub async fn admit_auto_revise_run(
     if !parent_valid {
         return Ok(AutoReviseAdmitOutcome::ParentStale);
     }
-    let require_strict_tables = matches!(req.trigger, AutoReviseTrigger::CiFailure(_));
+    let require_strict_tables = !matches!(req.trigger, AutoReviseTrigger::OwnerChanges { .. });
     if has_blocking_run_question(
         conn,
         &req.parent_run_id,
@@ -928,6 +1057,17 @@ pub async fn admit_auto_revise_run(
                     &valid_fb.changes_requested_review_ids,
                 ) == req.batch_key;
             if !live_batch_matches {
+                return Ok(AutoReviseAdmitOutcome::ParentStale);
+            }
+        }
+        AutoReviseTrigger::ExternalFeedback(guard) => {
+            if valid_fb.has_changes_requested
+                || !fb_row.try_get::<String, _>("owner").is_ok_and(|owner| {
+                    owner
+                        .trim()
+                        .eq_ignore_ascii_case(guard.expected_owner.trim())
+                })
+            {
                 return Ok(AutoReviseAdmitOutcome::ParentStale);
             }
         }
@@ -1086,7 +1226,7 @@ pub async fn admit_auto_revise_run(
     let expected_repo = RepoPath::parse(req.repository.trim()).ok_or_else(|| {
         OrderUpError::InvalidData("auto-revise admission invalid repository".to_owned())
     })?;
-    match land_queue_has_required_columns(conn).await? {
+    match land_queue_has_required_columns(conn, &req.trigger).await? {
         None => {
             if require_strict_tables {
                 return Ok(AutoReviseAdmitOutcome::ParentStale);
@@ -1096,8 +1236,33 @@ pub async fn admit_auto_revise_run(
             return Ok(AutoReviseAdmitOutcome::ParentStale);
         }
         Some(true) => {
+            // Only the exact waiting entry can transfer ownership. All other active
+            // entries still conflict, including a second entry for this same PR.
+            let transfer = if let AutoReviseTrigger::ExternalFeedback(guard) = &req.trigger {
+                let matches: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM land_queue WHERE id = ? AND state = 'waiting_checks'
+             AND run_id = ? AND target_id = ? AND lower(repository) = lower(?)
+             AND pr_number = ? AND branch = ? AND COALESCE(rebased_head, queued_head) = ?)",
+        )
+        .bind(guard.entry_id)
+        .bind(&req.parent_run_id)
+        .bind(&req.target_id)
+        .bind(&req.repository)
+        .bind(req.pr_number as i64)
+        .bind(&req.head_branch)
+        .bind(&req.tracked_head)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_err)?;
+                if !matches {
+                    return Ok(AutoReviseAdmitOutcome::AuthorizationStale);
+                }
+                Some(guard.entry_id)
+            } else {
+                None
+            };
             let lq_rows = sqlx::query(
-                "SELECT repository, pr_number, pr_url, run_id, state, branch,
+                "SELECT id AS entry_id, repository, pr_number, pr_url, run_id, state, branch,
                         typeof(repository) AS repository_type,
                         typeof(pr_number) AS pr_number_type,
                         typeof(pr_url) AS pr_url_type,
@@ -1184,6 +1349,13 @@ pub async fn admit_auto_revise_run(
                 let same_parent = lq_run_id.as_deref() == Some(req.parent_run_id.as_str());
                 let same_repo_pr = lq_repo == expected_repo && lq_pr_num == req.pr_number;
                 let same_repo_branch = lq_repo == expected_repo && lq_branch == req.head_branch;
+                if same_parent
+                    && same_repo_pr
+                    && same_repo_branch
+                    && transfer.is_some_and(|id| row.try_get::<i64, _>("entry_id").ok() == Some(id))
+                {
+                    continue;
+                }
                 if same_parent || same_repo_pr || same_repo_branch {
                     return Ok(AutoReviseAdmitOutcome::LandQueueActive(lq_state));
                 }
@@ -1435,6 +1607,71 @@ pub async fn admit_auto_revise_run(
         }
     };
 
+    if let AutoReviseTrigger::ExternalFeedback(guard) = &req.trigger {
+        // Candidate, child, dispositions and both budgets commit together.
+        let id = guard.entry_id;
+        let mut feedback = guard.expected_ledger.clone();
+        if newly_inserted {
+            feedback.revisions_queued = feedback.revisions_queued.saturating_add(1);
+        }
+        for (key, defect) in &guard.defects {
+            let record = feedback.records.get_mut(key).ok_or_else(|| {
+                OrderUpError::Conflict("pending feedback missing during admission".into())
+            })?;
+            record.updated_at = req.now_unix;
+            record.disposition =
+                ExternalFeedbackDisposition::ConfirmedRevisionQueued(QueuedFeedbackRevision {
+                    category: defect.category,
+                    severity: defect.severity,
+                    verified_path: defect.file_path.clone(),
+                    line_start: defect.line_start,
+                    line_end: defect.line_end,
+                    revision_run_id: inserted_run_id.clone(),
+                    summary: format!(
+                        "Investigate a possible {} at the verified location.",
+                        defect.category.as_str()
+                    ),
+                    evaluated_at: req.now_unix,
+                });
+        }
+        feedback.validate(&req.repository, req.pr_number)?;
+        let key = external_feedback_ledger_key(&req.repository, req.pr_number);
+        let value =
+            serde_json::to_value(feedback).map_err(|e| OrderUpError::InvalidData(e.to_string()))?;
+        controller.set_setting(conn, &key, &value).await?;
+        let reason = format!("EXTERNAL_FEEDBACK_REVISION_QUEUED: queued investigation {inserted_run_id} for independent verification.");
+        let mut card = FailureCard::new(
+            FailureKind::Other,
+            reason.clone(),
+            format!(
+                "order-up-pr queue add {} --repo {}",
+                req.pr_number, req.repository
+            ),
+        );
+        card.head = Some(req.tracked_head.clone());
+        let update = UpdateLandQueueStateRequest {
+            id,
+            state: LandQueueState::Dequeued,
+            rebased_head: None,
+            patch_id: None,
+            reason: Some(reason),
+            failing_checks: Some(Vec::new()),
+            batch_id: Some(None),
+            failure_card: Some(card.enforce_bound()),
+        };
+        if controller
+            .update_land_queue_state_if_effective_head(conn, &update, &req.tracked_head, now)
+            .await?
+            != LandQueueHeadGuardOutcome::Updated
+        {
+            // Roll back the child insertion as well as the queue transition.
+            return Err(OrderUpError::Conflict(
+                "feedback candidate changed during admission".into(),
+            )
+            .into());
+        }
+    }
+
     // 9. Atomically persist updated ledger (preserving all open PR entries),
     // consume the single-use Active sweep authorization if applicable, and
     // record parent event inside this same SQLite transaction.
@@ -1468,6 +1705,10 @@ pub async fn admit_auto_revise_run(
                 "Auto-queued revision run {short_run} for PR #{} ({review_count} owner review(s) on `{short_head}`).",
                 req.pr_number,
             ),
+            AutoReviseTrigger::ExternalFeedback(guard) => format!(
+                "Queued investigation {short_run} for PR #{} ({} external findings on {short_head}).",
+                req.pr_number, guard.defects.len(),
+            ),
             AutoReviseTrigger::CiFailure(guard) => format!(
                 "Expediter auto-queued CI revision run {short_run} for PR #{} ({} failing required check(s) on `{short_head}`).",
                 req.pr_number,
@@ -1499,6 +1740,68 @@ pub async fn admit_auto_revise_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn external_feedback_transfer_requires_queue_identity_and_head_columns() {
+        use sqlx::Connection;
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        let trigger = AutoReviseTrigger::ExternalFeedback(Box::new(ExternalFeedbackAdmitGuard {
+            entry_id: 1,
+            expected_owner: "owner".into(),
+            snapshot_digest: "a".repeat(64),
+            expected_ledger: ExternalFeedbackLedger::new("example/demo", 42),
+            defects: Default::default(),
+        }));
+        assert_eq!(
+            land_queue_has_required_columns(&mut conn, &trigger)
+                .await
+                .unwrap(),
+            None
+        );
+        sqlx::query(
+            "CREATE TABLE land_queue (
+            id INTEGER PRIMARY KEY, target_id TEXT, repository TEXT, pr_number INTEGER,
+            pr_url TEXT, run_id TEXT, state TEXT, branch TEXT, queued_head TEXT)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            land_queue_has_required_columns(&mut conn, &trigger)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        // A partial queue with both head columns still lacks the fields
+        // needed to record a dequeue. Check the pre-failure-card schema too.
+        sqlx::raw_sql(
+            "ALTER TABLE land_queue ADD COLUMN rebased_head TEXT;
+             ALTER TABLE land_queue ADD COLUMN patch_id TEXT;
+             ALTER TABLE land_queue ADD COLUMN reason TEXT;
+             ALTER TABLE land_queue ADD COLUMN failing_checks TEXT;
+             ALTER TABLE land_queue ADD COLUMN batch_id TEXT;
+             ALTER TABLE land_queue ADD COLUMN updated_at TEXT;",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            land_queue_has_required_columns(&mut conn, &trigger)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        sqlx::query("ALTER TABLE land_queue ADD COLUMN failure_card TEXT")
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            land_queue_has_required_columns(&mut conn, &trigger)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+    }
 
     #[test]
     fn provenance_matches_repo_rejects_blank_and_mismatched_rows() {

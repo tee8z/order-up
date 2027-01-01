@@ -26,6 +26,7 @@ pub struct CommandSpec {
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
     pub env_remove: Vec<String>,
+    pub env_clear: bool,
     pub stdin: Option<Vec<u8>>,
     pub timeout: Duration,
     pub max_stdout_bytes: usize,
@@ -40,6 +41,7 @@ impl CommandSpec {
             cwd: None,
             env: Vec::new(),
             env_remove: Vec::new(),
+            env_clear: false,
             stdin: None,
             timeout: Duration::from_secs(30),
             max_stdout_bytes: DEFAULT_MAX_STDOUT_BYTES,
@@ -59,6 +61,11 @@ impl CommandSpec {
 
     pub fn without_env(mut self, key: impl Into<String>) -> Self {
         self.env_remove.push(key.into());
+        self
+    }
+
+    pub fn with_env_clear(mut self) -> Self {
+        self.env_clear = true;
         self
     }
 
@@ -178,6 +185,9 @@ impl TokioCommandRunner {
 
         if let Some(ref cwd) = spec.cwd {
             cmd.current_dir(cwd);
+        }
+        if spec.env_clear {
+            cmd.env_clear();
         }
         for key in &spec.env_remove {
             cmd.env_remove(key);

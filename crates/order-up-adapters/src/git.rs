@@ -884,14 +884,78 @@ impl GitOps {
             "diff".into(),
             "--no-color".into(),
             "--unified=3".into(),
+            "--no-ext-diff".into(),
+            "--no-textconv".into(),
+            "--no-renames".into(),
             from.to_owned(),
             to.to_owned(),
             "--".into(),
         ];
-        args.extend(paths.iter().cloned());
+        args.extend(paths.iter().map(|path| format!(":(literal){path}")));
         let spec = CommandSpec::new(&self.git_bin, args).with_timeout(Duration::from_secs(15));
         let out = run_checked(self.runner.as_ref(), spec).await?;
         Ok(truncate_utf8(&out.stdout_utf8()?, max_bytes))
+    }
+
+    /// Read a committed UTF-8 file blob at `<commit>:<path>` without modifying the
+    /// worktree or executing hooks. Returns `Ok(None)` if the path does not exist at
+    /// `commit`.
+    pub async fn show_file_at_commit(
+        &self,
+        repo: &Path,
+        commit: &str,
+        path: &str,
+        max_bytes: usize,
+    ) -> AdapterResult<Option<String>> {
+        if !order_up_core::external_feedback::is_valid_sha40(commit) {
+            return Err(AdapterError::malformed(
+                "invalid commit SHA for read-only blob inspection",
+            ));
+        }
+        let clean_path = order_up_core::external_feedback::validate_repo_relative_path(path)
+            .map_err(|_| AdapterError::malformed("invalid repo-relative path for blob read"))?;
+        // Symlinks are blobs too, so check the tree mode as well as the object type.
+        let literal = format!(":(literal){clean_path}");
+        let listing = self
+            .run_git(
+                repo,
+                &["ls-tree", "-z", commit, "--", &literal],
+                Duration::from_secs(15),
+            )
+            .await?;
+        let Some((metadata, name)) = listing.trim_end_matches('\0').split_once('\t') else {
+            return Ok(None);
+        };
+        if name != clean_path
+            || !(metadata.starts_with("100644 blob ") || metadata.starts_with("100755 blob "))
+        {
+            return Ok(None);
+        }
+        let spec_arg = format!("{commit}:{clean_path}");
+        let args = vec![
+            "-c".into(),
+            "core.hooksPath=/dev/null".into(),
+            "-c".into(),
+            "core.fsmonitor=false".into(),
+            "-C".into(),
+            repo.to_string_lossy().into_owned(),
+            "cat-file".into(),
+            "blob".into(),
+            spec_arg,
+        ];
+        let spec = CommandSpec::new(&self.git_bin, args)
+            .with_timeout(Duration::from_secs(15))
+            .with_max_stdout(max_bytes.saturating_add(1));
+        let out = self.runner.run(spec).await?;
+        if !out.success() {
+            return Ok(None);
+        }
+        if out.stdout.len() > max_bytes {
+            return Err(AdapterError::malformed(
+                "committed file exceeded read-only inspection byte cap",
+            ));
+        }
+        Ok(Some(out.stdout_utf8()?))
     }
 
     /// Fetch a commit or branch from `remote_url` into a local ref (e.g., `refs/order-up/prior-head`).
