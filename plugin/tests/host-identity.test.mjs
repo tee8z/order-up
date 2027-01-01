@@ -215,3 +215,27 @@ test("standalone sidebar rows survive unavailable host listings and late discove
   assert.ok(rows.has("order-up"));
   fallback();
 });
+
+test("collapsed rows bind from Paseo while host RPC stalls and tolerate rejected startup cleanup", async () => {
+  const { registerOrderUpRow } = await import("../client/sidebar-registration.ts");
+  const pending = Promise.withResolvers();
+  const rows = new Set();
+  const stop = registerOrderUpRow({
+    rpc: () => pending.promise,
+    paseo: { hosts: { list: async () => ({ self: { serverId: "east", label: "East" } }) } },
+    addSidebarHeaderItem({ id }) {
+      rows.add(id);
+      return async () => {
+        rows.delete(id);
+        if (id === "order-up") throw new Error("already removed");
+      };
+    },
+  }, () => null);
+  await new Promise(setImmediate);
+  assert.deepEqual([...rows], [hostContributionId("order-up", "east")]);
+  pending.resolve({ serverId: "late" });
+  await new Promise(setImmediate);
+  assert.deepEqual([...rows], [hostContributionId("order-up", "east")]);
+  await stop();
+  assert.equal(rows.size, 0);
+});
