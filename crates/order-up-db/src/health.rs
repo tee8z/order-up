@@ -81,6 +81,18 @@ pub struct TestQuality {
     pub flaky_cases: Vec<FlakyCase>,
 }
 
+/// Aggregated per-test-case runtime and flakiness telemetry for one repository
+/// over a recent window, used by scheduled test-suite weeding audits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RepoTestCaseTiming {
+    pub suite: String,
+    pub case_name: String,
+    pub avg_duration_ms: u64,
+    pub max_duration_ms: u64,
+    pub flaky_count: u64,
+    pub run_count: u64,
+}
+
 /// Busy worker time against the latest kitchen capacity observed by the report cutoff.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Utilization {
@@ -642,6 +654,121 @@ fn window_ns(hours: u32) -> i64 {
     i64::from(hours.clamp(1, 168)) * 3_600_000_000_000
 }
 
+/// Aggregate recent per-test-case runtime and flakiness telemetry for `repo`
+/// from `test_case_results` (bounded by `window_days` and `limit`).
+pub async fn repo_test_case_timings(
+    pool: &SqlitePool,
+    repo: &str,
+    now_ns: i64,
+    window_days: u32,
+    limit: i64,
+) -> sqlx::Result<Vec<RepoTestCaseTiming>> {
+    let days = i64::from(window_days.clamp(1, 90));
+    let from_ns = now_ns.saturating_sub(days.saturating_mul(86_400).saturating_mul(1_000_000_000));
+    let cap = limit.clamp(1, 500);
+    let rows = sqlx::query(
+        "SELECT suite, case_name,
+                COALESCE(CAST(ROUND(AVG(duration_ms)) AS INTEGER), 0) AS avg_ms,
+                COALESCE(MAX(duration_ms), 0) AS max_ms,
+                SUM(CASE WHEN outcome = 'flaky' THEN 1 ELSE 0 END) AS flaky_count,
+                COUNT(*) AS run_count
+         FROM test_case_results
+         WHERE kitchen_id = (SELECT kitchen_id FROM kitchen_identity WHERE id=1)
+           AND repo = ?1
+           AND observed_at_ns >= ?2 AND observed_at_ns <= ?3
+         GROUP BY suite, case_name
+         ORDER BY max_ms DESC, flaky_count DESC, suite ASC, case_name ASC
+         LIMIT ?4",
+    )
+    .bind(repo)
+    .bind(from_ns)
+    .bind(now_ns)
+    .bind(cap)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let avg_ms: i64 = row.try_get("avg_ms").unwrap_or(0);
+        let max_ms: i64 = row.try_get("max_ms").unwrap_or(0);
+        let flaky_count: i64 = row.try_get("flaky_count").unwrap_or(0);
+        let run_count: i64 = row.try_get("run_count").unwrap_or(0);
+        out.push(RepoTestCaseTiming {
+            suite: row.try_get("suite")?,
+            case_name: row.try_get("case_name")?,
+            avg_duration_ms: avg_ms.max(0) as u64,
+            max_duration_ms: max_ms.max(0) as u64,
+            flaky_count: flaky_count.max(0) as u64,
+            run_count: run_count.max(0) as u64,
+        });
+    }
+    Ok(out)
+}
+
+/// Average total test-case runtime (in milliseconds) per `(run_id, attempt)`
+/// across recent recorded runs for `repo` in `test_case_results`.
+///
+/// Comparable apples-to-apples against [`run_test_case_duration_ms`] for a
+/// single verification attempt.
+pub async fn repo_baseline_test_suite_duration_ms(
+    pool: &SqlitePool,
+    repo: &str,
+    now_ns: i64,
+    window_days: u32,
+) -> sqlx::Result<Option<u64>> {
+    let days = i64::from(window_days.clamp(1, 90));
+    let from_ns = now_ns.saturating_sub(days.saturating_mul(86_400).saturating_mul(1_000_000_000));
+    let avg_ms: Option<i64> = sqlx::query_scalar(
+        "SELECT CAST(ROUND(AVG(run_total_ms)) AS INTEGER)
+         FROM (
+             SELECT SUM(COALESCE(duration_ms, 0)) AS run_total_ms
+             FROM test_case_results
+             WHERE kitchen_id = (SELECT kitchen_id FROM kitchen_identity WHERE id=1)
+               AND repo = ?1
+               AND observed_at_ns >= ?2 AND observed_at_ns <= ?3
+               AND duration_ms IS NOT NULL
+             GROUP BY run_id, attempt
+         )",
+    )
+    .bind(repo)
+    .bind(from_ns)
+    .bind(now_ns)
+    .fetch_one(pool)
+    .await?;
+    Ok(avg_ms.map(|ms| ms.max(0) as u64))
+}
+
+/// Exact total test-case runtime (in milliseconds) recorded in `test_case_results`
+/// for one `(repo, run_id, attempt)` verification pass. Returns `None` if no
+/// per-test durations were recorded for that attempt.
+pub async fn run_test_case_duration_ms(
+    pool: &SqlitePool,
+    repo: &str,
+    run_id: &str,
+    attempt: i64,
+) -> sqlx::Result<Option<u64>> {
+    let row = sqlx::query(
+        "SELECT COUNT(duration_ms) AS sample_count,
+                COALESCE(SUM(duration_ms), 0) AS total_ms
+         FROM test_case_results
+         WHERE kitchen_id = (SELECT kitchen_id FROM kitchen_identity WHERE id=1)
+           AND repo = ?1
+           AND run_id = ?2
+           AND attempt = ?3",
+    )
+    .bind(repo)
+    .bind(run_id)
+    .bind(attempt)
+    .fetch_one(pool)
+    .await?;
+    let sample_count: i64 = row.try_get("sample_count").unwrap_or(0);
+    if sample_count <= 0 {
+        return Ok(None);
+    }
+    let total_ms: i64 = row.try_get("total_ms").unwrap_or(0);
+    Ok(Some(total_ms.max(0) as u64))
+}
+
 /// Build the persisted Health report for the `window_hours` ending at `now_ns`.
 pub async fn report(
     pool: &SqlitePool,
@@ -1080,5 +1207,146 @@ mod tests {
             Outcome::Failed
         );
         assert!(is_infra("infra_loss") && is_infra("worker_lost") && !is_infra("stage_failed"));
+    }
+
+    #[tokio::test]
+    async fn repo_test_case_timings_and_suite_duration_aggregate_apples_to_apples() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("health.db");
+        let (db, writer) = crate::OrderUpWriteDb::open(&db_path, 4, None)
+            .await
+            .unwrap();
+        let read = db.read_handle();
+        let pool = read.readers();
+        let write_pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&format!("sqlite://{}", db_path.display()))
+            .await
+            .unwrap();
+
+        let kid: String =
+            sqlx::query_scalar("SELECT kitchen_id FROM kitchen_identity WHERE id = 1")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let now_ns: i64 = 1_800_000_000_000_000_000;
+        let inside_ns = now_ns - 3_600_000_000_000;
+        let expired_ns = now_ns - 30 * 86_400 * 1_000_000_000;
+
+        // Seed 2 recent runs for `example/app` (totals: 6000ms and 8000ms -> baseline avg 7000ms),
+        // plus 1 expired row and 1 unrelated repo row that must be excluded.
+        for (repo, run_id, attempt, suite, case_name, outcome, dur_ms, ts) in [
+            (
+                "example/app",
+                "r1",
+                1,
+                "tests/e2e.rs",
+                "slow_case",
+                "passed",
+                5500,
+                inside_ns,
+            ),
+            (
+                "example/app",
+                "r1",
+                1,
+                "tests/unit.rs",
+                "fast_case",
+                "passed",
+                500,
+                inside_ns,
+            ),
+            (
+                "example/app",
+                "r2",
+                1,
+                "tests/e2e.rs",
+                "slow_case",
+                "flaky",
+                7500,
+                inside_ns,
+            ),
+            (
+                "example/app",
+                "r2",
+                1,
+                "tests/unit.rs",
+                "fast_case",
+                "passed",
+                500,
+                inside_ns,
+            ),
+            (
+                "example/app",
+                "r-old",
+                1,
+                "tests/e2e.rs",
+                "old_case",
+                "passed",
+                99_000,
+                expired_ns,
+            ),
+            (
+                "other/repo",
+                "r3",
+                1,
+                "tests/e2e.rs",
+                "other_case",
+                "passed",
+                50_000,
+                inside_ns,
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO test_case_results
+                 (kitchen_id, repo, run_id, attempt, interval_id, suite, case_name, outcome, duration_ms, observed_at_ns)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )
+            .bind(&kid)
+            .bind(repo)
+            .bind(run_id)
+            .bind(attempt)
+            .bind(format!("iv-{run_id}-{case_name}"))
+            .bind(suite)
+            .bind(case_name)
+            .bind(outcome)
+            .bind(dur_ms)
+            .bind(ts)
+            .execute(&write_pool)
+            .await
+            .unwrap();
+        }
+        write_pool.close().await;
+
+        let timings = repo_test_case_timings(pool, "example/app", now_ns, 14, 50)
+            .await
+            .unwrap();
+        assert_eq!(timings.len(), 2);
+        assert_eq!(timings[0].case_name, "slow_case");
+        assert_eq!(timings[0].avg_duration_ms, 6500);
+        assert_eq!(timings[0].max_duration_ms, 7500);
+        assert_eq!(timings[0].flaky_count, 1);
+        assert_eq!(timings[0].run_count, 2);
+
+        let baseline_ms = repo_baseline_test_suite_duration_ms(pool, "example/app", now_ns, 14)
+            .await
+            .unwrap();
+        assert_eq!(baseline_ms, Some(7000));
+
+        assert_eq!(
+            run_test_case_duration_ms(pool, "example/app", "r1", 1)
+                .await
+                .unwrap(),
+            Some(6000)
+        );
+        assert_eq!(
+            run_test_case_duration_ms(pool, "example/app", "missing", 1)
+                .await
+                .unwrap(),
+            None
+        );
+
+        drop(db);
+        drop(writer);
     }
 }

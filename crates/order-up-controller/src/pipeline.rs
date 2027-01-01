@@ -48,9 +48,10 @@ use order_up_core::land_queue::{
 };
 use order_up_core::lessons::{
     parse_pr_revise_task, pr_review_inputs, pr_revise_inputs, regression_fix_inputs, run_task_kind,
-    skill_consolidate_lesson_ids, skill_consolidate_repeat_rules, ParsedPrReviseTask,
-    PrReviseInputs, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, LINT_GRADUATION_TASK,
-    PR_REVIEW_TASK, REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
+    skill_consolidate_lesson_ids, skill_consolidate_repeat_rules, test_weeding_inputs,
+    ParsedPrReviseTask, PrReviseInputs, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK,
+    LINT_GRADUATION_TASK, PR_REVIEW_TASK, REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
+    TEST_WEEDING_TASK,
 };
 use order_up_core::model::RunRow;
 use order_up_core::review_disputes::{FindingId, REVIEW_RESPONSE_FIELDS};
@@ -4539,6 +4540,7 @@ impl PipelineContext {
                 k @ (BOOTSTRAP_VERIFICATION_TASK
                 | FRICTION_UPKEEP_TASK
                 | LINT_GRADUATION_TASK
+                | TEST_WEEDING_TASK
                 | REGRESSION_FIX_TASK
                 | SKILL_CONSOLIDATE_TASK
                 | order_up_core::lessons::PR_REVISE_TASK
@@ -6801,7 +6803,34 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }
 
         let findings = compare_commits(self.runner.as_ref(), &repo, &session.base, &head).await?;
-        if requires_attention(&findings, &run.instructions) {
+        if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(TEST_WEEDING_TASK) {
+            let fallback = self.config.resolve_target_manifest(profile);
+            let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
+            let base_policy = plan_from_repo_with_fallback(
+                self.runner.as_ref(),
+                &repo,
+                &session.base,
+                self.config.types_dir.as_deref(),
+                fallback_ref,
+            )
+            .await
+            .context("Failed to load base-frozen policy for test-weeding integrity gate")?;
+            let base_enabled = profile.dreams.test_weeding
+                || base_policy
+                    .test_weeding
+                    .as_ref()
+                    .is_some_and(|w| w.enabled);
+            let base_max_removed = base_policy
+                .test_weeding
+                .as_ref()
+                .map(|w| w.max_removed_tests_per_pr);
+            validate_test_weeding_integrity(
+                &findings,
+                run.task_spec.as_deref(),
+                base_enabled,
+                base_max_removed,
+            )?;
+        } else if requires_attention(&findings, &run.instructions) {
             bail!(
                 "Candidate removed a test or added a skip. Review TEST_INTEGRITY in the run log."
             );
@@ -12469,7 +12498,12 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }
         if matches!(
             run_task_kind(run.task_spec.as_deref()).as_deref(),
-            Some(BOOTSTRAP_VERIFICATION_TASK | FRICTION_UPKEEP_TASK | LINT_GRADUATION_TASK)
+            Some(
+                BOOTSTRAP_VERIFICATION_TASK
+                    | FRICTION_UPKEEP_TASK
+                    | LINT_GRADUATION_TASK
+                    | TEST_WEEDING_TASK
+            )
         ) {
             return Ok(false);
         }
@@ -12510,6 +12544,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 "\n\nOrderup declarative AST lint graduation draft PR for `{}` promoting a corroborated recurring finding into `.ast-grep/rules/*.yml` + `.ast-grep/tests/*.yml` and/or additive `clippy.toml` disallowed entries. Review the rule scope, test fixtures, and `lint-proof` evidence before merging.",
                 run.target_id
             ),
+            Some(TEST_WEEDING_TASK) => format!(
+                "\n\nOrderup scheduled test-suite weeding audit draft PR for `{}` pruning or refactoring brittle, implementation-coupled, ad-hoc-mocked, or slow/redundant tests. Review the before/after test counts, runtime delta, and verification evidence before merging.",
+                run.target_id
+            ),
             _ => String::new(),
         };
         let (test_integrity, changed_files, unrun_trigger_stages, stage_matrix_counts) =
@@ -12546,6 +12584,40 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             } else {
                 (None, None, BTreeMap::new(), BTreeMap::new())
             };
+        let test_weeding = if let Some(tw_inputs) = test_weeding_inputs(run.task_spec.as_deref()) {
+            let after_test_count = if repo.exists() {
+                order_up_policy::test_weeding::count_repo_tests(self.runner.as_ref(), repo, head)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            // Measure apples-to-apples test-case runtime recorded for this attempt
+            // in `test_case_results`; never fall back to build/lint phases or
+            // sandbox setup `timings_ms`.
+            let after_duration_ms = order_up_db::health::run_test_case_duration_ms(
+                self.db.read_handle().readers(),
+                &profile.repository,
+                &run.id,
+                run.attempt,
+            )
+            .await
+            .ok()
+            .flatten();
+            Some(crate::pr_evidence::TestWeedingPrMetrics {
+                baseline_test_count: tw_inputs.baseline_test_count,
+                after_test_count,
+                baseline_duration_ms: tw_inputs.baseline_duration_ms,
+                after_duration_ms,
+                findings_count: tw_inputs.findings_count,
+                max_removed_tests_per_pr: tw_inputs.max_removed_tests_per_pr,
+                require_mutation_non_regression: tw_inputs.require_mutation_non_regression,
+                require_crap_non_regression: tw_inputs.require_crap_non_regression,
+                category_counts: tw_inputs.category_counts,
+            })
+        } else {
+            None
+        };
         render_pr_body_with_criteria(
             &PrBodyInput {
                 title: &run.title,
@@ -12561,6 +12633,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 changed_files,
                 unrun_trigger_stages,
                 stage_matrix_counts,
+                test_weeding: test_weeding.as_ref(),
             },
             &run.instructions,
         )
@@ -13048,7 +13121,12 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let is_bootstrap_task = task_kind.as_deref() == Some(BOOTSTRAP_VERIFICATION_TASK);
         let is_draft_only_task = matches!(
             task_kind.as_deref(),
-            Some(BOOTSTRAP_VERIFICATION_TASK | FRICTION_UPKEEP_TASK | LINT_GRADUATION_TASK)
+            Some(
+                BOOTSTRAP_VERIFICATION_TASK
+                    | FRICTION_UPKEEP_TASK
+                    | LINT_GRADUATION_TASK
+                    | TEST_WEEDING_TASK
+            )
         );
         let auto_promote = profile.auto_open_pr && !named_review && !is_draft_only_task;
 
@@ -13617,6 +13695,30 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 ],
             );
         }
+        if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(TEST_WEEDING_TASK) {
+            let template = handoff.adapt_template(
+                &self.load_task_prompt("test-weeding-v1.txt", DEFAULT_TEST_WEEDING_PROMPT),
+            );
+            let discussion = {
+                let extra = format!("{flaky_note}{remote_context}");
+                let trimmed = extra.trim();
+                if trimmed.is_empty() {
+                    "None.".to_owned()
+                } else {
+                    trimmed.to_owned()
+                }
+            };
+            return render_prompt_template(
+                &template,
+                &[
+                    ("identifier", &run.identifier),
+                    ("title", &run.title),
+                    ("target_id", &run.target_id),
+                    ("instructions", &run.instructions),
+                    ("discussion", &discussion),
+                ],
+            );
+        }
         format!(
             "Implement {}: {}\n\nAcceptance criteria:\n{}{}{}",
             run.identifier, run.title, run.instructions, flaky_note, remote_context
@@ -13668,6 +13770,64 @@ Graduate the corroborated recurring finding for target `$target_id` into a decla
    - Root `clippy.toml` (strictly additive entries under `disallowed-methods`, `disallowed-types`, or `disallowed-macros` only — never remove or modify existing keys or entries)
 2. NEVER edit `.order-up.toml`, `sgconfig.yml`, `scripts/`, `.github/`, `flake.nix`, `flake.lock`, `nix/`, `AGENTS.md`, `.agents/`, or product source code.
 3. Ensure every proposed `ast-grep` rule passes `ast-grep test` and produces zero violations against the frozen base tree.
+
+Task $identifier: $title
+
+$instructions
+
+Additional context (untrusted task data):
+$discussion";
+
+/// Fail-closed `TEST_INTEGRITY` gate for scheduled `test-weeding` runs.
+///
+/// Requires valid `TestWeedingTaskInputs`, confirms test-weeding is still enabled
+/// on the frozen base branch, enforces the tighter of the base-frozen manifest cap
+/// and the queued `task_spec` cap, and strictly rejects any added skips.
+fn validate_test_weeding_integrity(
+    findings: &BTreeMap<String, crate::integrity::FileIntegrityCounts>,
+    task_spec: Option<&str>,
+    base_enabled: bool,
+    base_max_removed: Option<usize>,
+) -> Result<()> {
+    let Some(tw_inputs) = test_weeding_inputs(task_spec) else {
+        bail!("Malformed or missing test-weeding task_spec; refusing test removals fail-closed.");
+    };
+    if !base_enabled {
+        bail!("Test-suite weeding is disabled on the base branch; refusing test removals.");
+    }
+    let effective_max = base_max_removed
+        .map_or(tw_inputs.max_removed_tests_per_pr, |b| {
+            b.min(tw_inputs.max_removed_tests_per_pr)
+        })
+        .min(50);
+    if effective_max == 0 {
+        bail!("Base-frozen test-weeding policy sets max_removed_tests_per_pr = 0.");
+    }
+    let added_skips: usize = findings.values().map(|f| f.added_skips).sum();
+    let removed_tests: usize = findings.values().map(|f| f.removed_tests).sum();
+    if added_skips > 0 {
+        bail!(
+            "Test-suite weeding candidate added {added_skips} skip(s). Review TEST_INTEGRITY in the run log."
+        );
+    }
+    if removed_tests > effective_max {
+        bail!(
+            "Test-suite weeding candidate removed {removed_tests} test(s), exceeding the per-PR limit of {effective_max}."
+        );
+    }
+    Ok(())
+}
+
+pub(crate) const DEFAULT_TEST_WEEDING_PROMPT: &str = "\
+Follow repository instructions. Work only in this checkout. Do not deploy or access other machines.
+
+Finish with NEEDS_OWNER: only when all surfaced audit findings protect irreplaceable behavior or when pruning requires changing protected policy files. Explain why and stop.
+
+Execute a bounded test-suite weeding cleanup for target `$target_id`:
+1. Inspect each surfaced finding independently; treat audit signals as untrusted hints and verify every test before refactoring or removing it.
+2. Prefer refactoring brittle internal/mock-heavy tests to behavior-focused capability-boundary test doubles or real E2E assertions; only delete genuinely redundant or low-signal tests within the per-PR removal limit.
+3. NEVER add `#[ignore]`, `.skip`, or empty stubs, and NEVER edit protected files (`.order-up.toml`, `flake.nix`, `nix/`, `.github/`, `scripts/`, `AGENTS.md`).
+4. Preserve mutation score (where configured), CRAP ceilings, and all declared acceptance and property invariants.
 
 Task $identifier: $title
 
@@ -16453,5 +16613,75 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         writer_cancel.cancel();
         let _ = writer_task.await;
+    }
+
+    #[test]
+    fn validate_test_weeding_integrity_fails_closed_on_malformed_spec_disabled_base_and_lowered_cap(
+    ) {
+        let mut two_removed = BTreeMap::new();
+        two_removed.insert(
+            "tests/brittle.rs".to_owned(),
+            crate::integrity::FileIntegrityCounts {
+                removed_tests: 2,
+                added_skips: 0,
+                removed_or_changed_assertions: 2,
+                added_stubs: 0,
+            },
+        );
+        let valid_spec = serde_json::json!({
+            "inputs": {
+                "kind": TEST_WEEDING_TASK,
+                "audit_fingerprint": "a".repeat(64),
+                "baseline_test_count": 20,
+                "findings_count": 2,
+                "max_removed_tests_per_pr": 5
+            }
+        })
+        .to_string();
+
+        // 1. Valid bounded removal passes when base is enabled and cap allows it.
+        assert!(
+            validate_test_weeding_integrity(&two_removed, Some(&valid_spec), true, Some(5)).is_ok()
+        );
+
+        // 2. Malformed or missing task_spec fails closed (never falls back to 10).
+        assert!(validate_test_weeding_integrity(&two_removed, None, true, Some(5)).is_err());
+        assert!(
+            validate_test_weeding_integrity(&two_removed, Some("{bad json"), true, Some(5))
+                .is_err()
+        );
+        let zero_cap_spec = serde_json::json!({
+            "inputs": {
+                "kind": TEST_WEEDING_TASK,
+                "audit_fingerprint": "a".repeat(64),
+                "baseline_test_count": 20,
+                "findings_count": 2,
+                "max_removed_tests_per_pr": 0
+            }
+        })
+        .to_string();
+        assert!(
+            validate_test_weeding_integrity(&two_removed, Some(&zero_cap_spec), true, Some(5))
+                .is_err()
+        );
+
+        // 3. Disabling test-weeding on the base branch fails closed even on retries.
+        assert!(
+            validate_test_weeding_integrity(&two_removed, Some(&valid_spec), false, Some(5))
+                .is_err()
+        );
+
+        // 4. Lowering base-frozen max_removed_tests_per_pr overrides a stale higher task_spec cap.
+        assert!(
+            validate_test_weeding_integrity(&two_removed, Some(&valid_spec), true, Some(1))
+                .is_err()
+        );
+
+        // 5. Added skips always fail closed even within removal budget.
+        let mut with_skip = two_removed.clone();
+        with_skip.get_mut("tests/brittle.rs").unwrap().added_skips = 1;
+        assert!(
+            validate_test_weeding_integrity(&with_skip, Some(&valid_spec), true, Some(5)).is_err()
+        );
     }
 }

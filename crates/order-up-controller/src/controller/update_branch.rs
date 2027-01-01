@@ -20,7 +20,7 @@ use order_up_core::{
     config::{RuntimeMode, TargetProfile},
     lessons::{
         run_task_kind, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, LINT_GRADUATION_TASK,
-        ORDER_UP_BRANCH_PREFIX, PR_REVIEW_TASK,
+        ORDER_UP_BRANCH_PREFIX, PR_REVIEW_TASK, TEST_WEEDING_TASK,
     },
     model::RunRow,
 };
@@ -94,6 +94,7 @@ fn inspect_task_spec_value(value: &Value, depth: usize) -> Result<()> {
                                     | BOOTSTRAP_VERIFICATION_TASK
                                     | FRICTION_UPKEEP_TASK
                                     | LINT_GRADUATION_TASK
+                                    | TEST_WEEDING_TASK
                             ),
                             "Review-only, bootstrap, or upkeep runs cannot use this PR operation"
                         );
@@ -147,6 +148,7 @@ fn check_run_task_eligibility(run: &RunRow) -> Result<()> {
                     | BOOTSTRAP_VERIFICATION_TASK
                     | FRICTION_UPKEEP_TASK
                     | LINT_GRADUATION_TASK
+                    | TEST_WEEDING_TASK
             ),
             "Review-only, bootstrap, or upkeep runs cannot use this PR operation"
         );

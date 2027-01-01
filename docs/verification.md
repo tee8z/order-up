@@ -213,3 +213,42 @@ The [verifier](../crates/order-up-verifier/src/tasks.rs) enforces a strict decla
 To enforce merged `.ast-grep/rules/*.yml` rules on later PRs without weakening them, use the base-frozen [ast-grep type](../kitchen/types/ast-grep.toml) (`type = "ast-grep"`).
 You can also add a `[stages.ast-grep]` stage in `.order-up.toml` that loads rules strictly from `KITCHEN_BASE`.
 Updating `.order-up.toml` requires a separately reviewed CI policy PR.
+
+## Scheduled test-suite weeding audit
+
+An enrolled target can opt into periodic read-only test-suite weeding audits under `[targets.<id>.dreams]` in `projects.toml` and optional `[test_weeding]` policy in `.order-up.toml`:
+
+```toml
+# projects.toml
+[targets.example.dreams]
+enabled = true
+test_weeding = true
+test_weeding_max_per_sweep = 1
+test_weeding_cooldown_days = 14
+test_weeding_slow_ms = 5000
+```
+
+```toml
+# .order-up.toml
+[test_weeding]
+enabled = true
+max_findings = 10
+slow_ms = 5000
+exclude_paths = ["vendor/**"]
+critical_paths = ["crates/core/**"]
+playground_paths = ["examples/**", "playground/**", "demos/**"]
+require_mutation_non_regression = true
+require_crap_non_regression = true
+max_removed_tests_per_pr = 10
+```
+
+During Dreams sweeps, the controller scans the frozen base tree read-only alongside persisted per-test runtime and flakiness telemetry (`test_case_results`) to flag four categories:
+
+- Brittle DOM, HTML, CSS snapshot, or private-field assertions coupled to internals.
+- Ad-hoc mock harnesses that diverge from production capability boundaries.
+- Slow or flaky tests exceeding `slow_ms` or relying on repeated wall-clock sleeps.
+- Over-tested playground or demo surfaces relative to configured `critical_paths`.
+
+When findings surface, the controller deduplicates by audit fingerprint and opens a bounded **draft** `test-weeding` cleanup PR (`never` auto-merged).
+The pipeline still rejects added skips, enforces `max_removed_tests_per_pr` and `protected_paths`, requires full verification plus independent review, and reports before/after test counts and wall-clock runtime on the draft PR.
+Updating `.order-up.toml` requires a separately reviewed CI policy PR.

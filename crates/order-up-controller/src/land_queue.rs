@@ -8667,6 +8667,7 @@ async fn try_queue_land_conflict_recovery(
         task_kind.as_deref(),
         Some(BOOTSTRAP_VERIFICATION_TASK)
             | Some(order_up_core::lessons::LINT_GRADUATION_TASK)
+            | Some(order_up_core::lessons::TEST_WEEDING_TASK)
             | Some(order_up_core::lessons::PR_REVISE_TASK)
     ) {
         return None;

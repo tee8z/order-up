@@ -34,6 +34,34 @@ pub const FRICTION_UPKEEP_TASK: &str = "friction-upkeep";
 /// disallowed entries). Always opens a draft PR for human merge.
 pub const LINT_GRADUATION_TASK: &str = "lint-graduation";
 
+/// Task kind identifier for scheduled test-suite weeding audit cleanup runs
+/// (pruning or refactoring brittle, implementation-coupled, ad-hoc-mocked, or
+/// slow/redundant tests). Always opens a draft PR for human review and never
+/// auto-merges.
+pub const TEST_WEEDING_TASK: &str = "test-weeding";
+
+/// Baseline metrics and safety bounds stored in `runs.task_spec` for a
+/// `test-weeding` cleanup proposal run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestWeedingTaskInputs {
+    pub audit_fingerprint: String,
+    pub baseline_test_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_duration_ms: Option<u64>,
+    pub findings_count: usize,
+    pub max_removed_tests_per_pr: usize,
+    #[serde(default = "default_true")]
+    pub require_mutation_non_regression: bool,
+    #[serde(default = "default_true")]
+    pub require_crap_non_regression: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub category_counts: BTreeMap<String, usize>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 /// Task kind identifier for read-only independent pull request review runs
 /// (no coding agent, no branch push, and no commit SHA required).
 pub const PR_REVIEW_TASK: &str = "pr-review";
@@ -585,6 +613,44 @@ pub fn lint_graduation_rule_ref(task_spec: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
+}
+
+/// Extracts typed baseline metrics and safety bounds from a `test-weeding`
+/// `runs.task_spec` payload.
+pub fn test_weeding_inputs(task_spec: Option<&str>) -> Option<TestWeedingTaskInputs> {
+    let raw = task_spec?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let inputs = val.get("inputs")?;
+    if inputs.get("kind").and_then(Value::as_str) != Some(TEST_WEEDING_TASK) {
+        return None;
+    }
+    let parsed: TestWeedingTaskInputs = serde_json::from_value(inputs.clone()).ok()?;
+    if parsed.audit_fingerprint.trim().is_empty() || parsed.max_removed_tests_per_pr == 0 {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Deterministic run UUIDv5 for `(target_id, audit_fingerprint, retry_attempt)`
+/// so scheduled test-weeding sweeps deduplicate across ticks while allowing bounded retries.
+pub fn test_weeding_retry_run_id(
+    target_id: &str,
+    audit_fingerprint: &str,
+    attempt: u32,
+) -> uuid::Uuid {
+    let name = format!("order-up:test-weeding:{target_id}:{audit_fingerprint}:attempt:{attempt}");
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, name.as_bytes())
+}
+
+/// Deterministic synthetic issue UUIDv5 scoped per target so target-level
+/// `test-weeding` cooldown and exact-snapshot deduplication inspect all prior
+/// weeding runs for the target even when line shifts change `audit_fingerprint`.
+pub fn test_weeding_issue_uuid(target_id: &str) -> uuid::Uuid {
+    let name = format!("order-up:test-weeding-target:{target_id}");
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, name.as_bytes())
 }
 
 /// Extracts `inputs.{workspace, test, report}` from a `regression-fix` `runs.task_spec` payload.

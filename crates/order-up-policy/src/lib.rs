@@ -8,3 +8,4 @@ pub mod dead_dep_items;
 pub mod integrity;
 pub mod scope;
 pub mod stages;
+pub mod test_weeding;
