@@ -93,6 +93,12 @@ pub enum NightlyTargetRunOutcome {
     Cancelled {
         target_id: String,
     },
+    /// Preempted by higher-priority `lab-gate` work; target stays due without failing.
+    Deferred {
+        target_id: String,
+        reason: String,
+        duration_ms: u64,
+    },
 }
 
 /// Returns whether `name` is an exact Rust test path (`a::b::c`) that a `regression-fix`
@@ -259,6 +265,42 @@ pub async fn persist_nightly_clear_sweep_error(db: &OrderUpWriteDb) -> Result<Ni
         db.update_setting_atomic(NIGHTLY_SWEEP_SETTING_KEY.to_owned(), move |prev| {
             let mut state = NightlySweepState::from_setting(prev);
             state.clear_sweep_error();
+            let val = serde_json::to_value(&state)
+                .map_err(|e| order_up_core::OrderUpError::InvalidData(e.to_string()))?;
+            Ok((val, state))
+        })
+    })
+    .await?;
+    Ok(updated)
+}
+
+/// Persists the fair-rotation cursor after a target is preempted by `lab-gate` without
+/// modifying that target's pass/fail status or due timestamp.
+pub async fn persist_nightly_deferred(
+    db: &OrderUpWriteDb,
+    target_id: &str,
+) -> Result<NightlySweepState> {
+    let tid = target_id.to_owned();
+    let updated = crate::retry_idempotent_write(|| {
+        let tid_inner = tid.clone();
+        db.update_setting_atomic(NIGHTLY_SWEEP_SETTING_KEY.to_owned(), move |prev| {
+            let mut state = NightlySweepState::from_setting(prev);
+            state.record_deferred(&tid_inner);
+            let val = serde_json::to_value(&state)
+                .map_err(|e| order_up_core::OrderUpError::InvalidData(e.to_string()))?;
+            Ok((val, state))
+        })
+    })
+    .await?;
+    Ok(updated)
+}
+
+/// Clears any persisted preemption rotation cursor once a sweep completes cleanly.
+pub async fn persist_nightly_clear_resume_after(db: &OrderUpWriteDb) -> Result<NightlySweepState> {
+    let updated = crate::retry_idempotent_write(|| {
+        db.update_setting_atomic(NIGHTLY_SWEEP_SETTING_KEY.to_owned(), move |prev| {
+            let mut state = NightlySweepState::from_setting(prev);
+            state.clear_resume_after();
             let val = serde_json::to_value(&state)
                 .map_err(|e| order_up_core::OrderUpError::InvalidData(e.to_string()))?;
             Ok((val, state))
@@ -525,6 +567,11 @@ pub async fn run_target_trigger_stages(
         Err(AdapterError::Cancelled { .. }) => Ok(NightlyTargetRunOutcome::Cancelled {
             target_id: target_id.to_owned(),
         }),
+        Err(AdapterError::Preempted { reason }) => Ok(NightlyTargetRunOutcome::Deferred {
+            target_id: target_id.to_owned(),
+            reason,
+            duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        }),
         Err(_) if cancel.is_cancelled() => Ok(NightlyTargetRunOutcome::Cancelled {
             target_id: target_id.to_owned(),
         }),
@@ -555,11 +602,20 @@ pub async fn run_nightly_sweep(
     }
     let mut outcomes = Vec::new();
     let interval = interval_secs.max(1);
+    let ordered_targets: Vec<String> = state
+        .ordered_target_ids(registry.targets.keys().map(String::as_str))
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut deferred_in_sweep = false;
 
-    for (target_id, profile) in &registry.targets {
+    for target_id in &ordered_targets {
         if cancel.is_cancelled() {
             break;
         }
+        let Some(profile) = registry.targets.get(target_id) else {
+            continue;
+        };
         let now = deps.db.now();
         let now_unix = now.unix_timestamp();
         if !state.is_target_due(target_id, now_unix, interval) {
@@ -675,8 +731,24 @@ pub async fn run_nightly_sweep(
                 outcomes.push(outcome);
                 break;
             }
+            NightlyTargetRunOutcome::Deferred { reason, .. } => {
+                tracing::info!(
+                    target_id = %target_id,
+                    repository = %profile.repository,
+                    reason = %reason,
+                    "order-up nightly runner: scheduled sweep deferred after lab-gate preemption"
+                );
+                state = persist_nightly_deferred(&deps.db, target_id).await?;
+                deferred_in_sweep = true;
+                outcomes.push(outcome);
+                break;
+            }
         }
         outcomes.push(outcome);
+    }
+
+    if !cancel.is_cancelled() && !deferred_in_sweep && state.resume_after_target.is_some() {
+        state = persist_nightly_clear_resume_after(&deps.db).await?;
     }
 
     if !cancel.is_cancelled()
@@ -771,6 +843,7 @@ mod tests {
     enum StubMode {
         Pass,
         Error,
+        PreemptTarget(&'static str),
     }
 
     impl StubVerifier {
@@ -819,6 +892,34 @@ mod tests {
                     timings_ms: BTreeMap::new(),
                 }))),
                 StubMode::Error => Err(AdapterError::unavailable("verifier daemon restarting")),
+                StubMode::PreemptTarget(target) if request.target_id.as_deref() == Some(target) => {
+                    Err(AdapterError::Preempted {
+                        reason: "yielded to deploy (example/deploy)".to_string(),
+                    })
+                }
+                StubMode::PreemptTarget(_) => {
+                    Ok(VerificationOutcome::Passed(Some(VerificationEvidence {
+                        head: request.head.clone(),
+                        phase: request.phase,
+                        passed: true,
+                        failed_stage: None,
+                        tail: String::new(),
+                        part: None,
+                        peak_bytes: None,
+                        staging_observed_at: None,
+                        browser: None,
+                        browser_error: None,
+                        browser_checkout: None,
+                        skipped_stages: Vec::new(),
+                        phase_durations_ms: BTreeMap::from([("nightly".to_owned(), 25)]),
+                        skipped_phases: Vec::new(),
+                        regression_proof: None,
+                        bootstrap_verify: None,
+                        acceptance_tests: BTreeMap::new(),
+                        artifact_sha256: None,
+                        timings_ms: BTreeMap::new(),
+                    })))
+                }
             }
         }
     }
@@ -1023,6 +1124,168 @@ deployment = "Manual merge and rollout."
                 && r.outcome == order_up_core::land_queue::PhaseTelemetryOutcome::Skipped),
             "scheduled-only phase must NOT be skipped during scheduled nightly run: {telemetry:?}"
         );
+
+        writer_cancel.cancel();
+        let _ = writer_handle.await;
+    }
+
+    #[tokio::test]
+    async fn run_nightly_sweep_defers_cleanly_on_preemption_without_failing_target_and_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = r#"version = 2
+
+[stages.nightly]
+name = "Nightly"
+trigger = ["scheduled"]
+argv = ["true"]
+"#;
+        let bare = seed_bare_repo(dir.path(), manifest);
+        let state_dir = dir.path().join("state");
+        let inputs_dir = dir.path().join("inputs");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&inputs_dir).unwrap();
+
+        let db_path = state_dir.join("order-up.sqlite");
+        let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+        let writer_cancel = CancellationToken::new();
+        let writer_cancel_bg = writer_cancel.clone();
+        let writer_handle = tokio::spawn(async move {
+            let _ = writer.run(writer_cancel_bg).await;
+        });
+
+        // Pre-seed `alpha` as previously healthy and now due again.
+        let now_unix = db.now().unix_timestamp();
+        persist_nightly_target_run(
+            &db,
+            NightlyTargetRunUpdate {
+                target_id: "alpha".into(),
+                repository: "example/alpha".into(),
+                branch: "main".into(),
+                status: NightlyStatus::Passed,
+                head: Some("1111111111111111111111111111111111111111".into()),
+                stages: vec!["nightly".into()],
+                failed_stage: None,
+                summary: None,
+                duration_ms: Some(120),
+                log_path: None,
+                now_unix: now_unix - 100_000,
+                now_iso: "2026-12-20T00:00:00+00:00".into(),
+                interval_secs: 86_400,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut cfg: ControllerConfig = serde_json::from_value(json!({
+            "state": state_dir,
+            "owner": "example"
+        }))
+        .unwrap();
+        cfg.repositories
+            .insert("alpha".to_owned(), bare.to_string_lossy().into_owned());
+        cfg.repositories
+            .insert("beta".to_owned(), bare.to_string_lossy().into_owned());
+
+        let verifier = Arc::new(StubVerifier::new(StubMode::PreemptTarget("alpha")));
+        let deps = NightlyRunnerDeps {
+            config: Arc::new(cfg),
+            db: Arc::new(db),
+            verifier: verifier.clone(),
+            git: GitOps::new(Arc::new(TokioCommandRunner)),
+            runner: Arc::new(TokioCommandRunner),
+            inputs_dir: Arc::from(inputs_dir.as_path()),
+        };
+        let registry = ProjectRegistry::from_toml_str(
+            r#"version = 2
+
+[targets.alpha]
+name = "Alpha"
+project = "LAB"
+repository = "example/alpha"
+branch = "main"
+deployment = "Manual merge and rollout."
+
+[targets.beta]
+name = "Beta"
+project = "LAB"
+repository = "example/beta"
+branch = "main"
+deployment = "Manual merge and rollout."
+"#,
+        )
+        .unwrap();
+
+        // 1. First preemption on `alpha` defers cleanly: stops the sweep without running `beta`,
+        //    persists `resume_after_target = "alpha"`, preserves `alpha`'s prior Passed status
+        //    (not red/Error), and leaves both targets due.
+        let (st_deferred, outcomes_deferred) =
+            run_nightly_sweep(&deps, &registry, 86_400, CancellationToken::new())
+                .await
+                .unwrap();
+        assert_eq!(outcomes_deferred.len(), 1);
+        assert!(matches!(
+            &outcomes_deferred[0],
+            NightlyTargetRunOutcome::Deferred { target_id, reason, .. }
+                if target_id == "alpha" && reason.contains("deploy")
+        ));
+        assert_eq!(st_deferred.resume_after_target.as_deref(), Some("alpha"));
+        assert_eq!(
+            verifier.requests.lock().unwrap().len(),
+            1,
+            "sweep must yield host rather than starting remaining targets immediately"
+        );
+        let alpha_after = st_deferred.targets.get("alpha").unwrap();
+        assert_eq!(alpha_after.status, NightlyStatus::Passed);
+        assert_eq!(alpha_after.consecutive_failures, 0);
+        assert_eq!(alpha_after.consecutive_errors, 0);
+        assert_eq!(alpha_after.total_failures, 0);
+        assert!(st_deferred.is_target_due("alpha", deps.db.now().unix_timestamp(), 86_400));
+        assert!(st_deferred.is_target_due("beta", deps.db.now().unix_timestamp(), 86_400));
+        assert!(st_deferred.failing_targets().is_empty());
+
+        // 2. Repeated preemption on `alpha`: next sweep rotates past `alpha`, so `beta` runs
+        //    first and completes (`Passed`) before `alpha` is attempted and deferred again.
+        let (st_rotated, outcomes_rotated) =
+            run_nightly_sweep(&deps, &registry, 86_400, CancellationToken::new())
+                .await
+                .unwrap();
+        assert_eq!(outcomes_rotated.len(), 2);
+        assert!(matches!(
+            &outcomes_rotated[0],
+            NightlyTargetRunOutcome::Passed { target_id, .. } if target_id == "beta"
+        ));
+        assert!(matches!(
+            &outcomes_rotated[1],
+            NightlyTargetRunOutcome::Deferred { target_id, .. } if target_id == "alpha"
+        ));
+        assert_eq!(
+            st_rotated.targets.get("beta").unwrap().status,
+            NightlyStatus::Passed
+        );
+        assert!(!st_rotated.is_target_due("beta", deps.db.now().unix_timestamp(), 86_400));
+        assert!(st_rotated.is_target_due("alpha", deps.db.now().unix_timestamp(), 86_400));
+        assert_eq!(st_rotated.resume_after_target.as_deref(), Some("alpha"));
+        assert!(st_rotated.failing_targets().is_empty());
+
+        // 3. Once host stays idle for `alpha`, the next sweep runs only due `alpha`, passes,
+        //    and clears the rotation cursor.
+        *verifier.mode.lock().unwrap() = StubMode::Pass;
+        let (st_resumed, outcomes_resumed) =
+            run_nightly_sweep(&deps, &registry, 86_400, CancellationToken::new())
+                .await
+                .unwrap();
+        assert_eq!(outcomes_resumed.len(), 1);
+        assert!(matches!(
+            &outcomes_resumed[0],
+            NightlyTargetRunOutcome::Passed { target_id, .. } if target_id == "alpha"
+        ));
+        assert_eq!(
+            st_resumed.targets.get("alpha").unwrap().status,
+            NightlyStatus::Passed
+        );
+        assert_eq!(st_resumed.resume_after_target, None);
+        assert!(!st_resumed.is_target_due("alpha", deps.db.now().unix_timestamp(), 86_400));
+        assert!(!st_resumed.is_target_due("beta", deps.db.now().unix_timestamp(), 86_400));
 
         writer_cancel.cancel();
         let _ = writer_handle.await;
