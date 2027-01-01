@@ -44,6 +44,7 @@ pub mod run_shares;
 pub mod sandbox_receipts;
 pub mod scorers;
 pub mod share_digest;
+pub mod staging_image_builds;
 pub mod store;
 pub mod throughput;
 pub mod timeline;

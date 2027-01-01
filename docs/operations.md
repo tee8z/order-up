@@ -894,3 +894,118 @@ The controller checks the closed head before and after reading the lifecycle rec
 It settles the existing hold without changing the original publication or writing to GitHub.
 Require `action: "reconcile_pr_close"`, matching heads and the confirmed `already_closed` result.
 An open, merged or mismatched PR keeps the hold.
+
+## Staging image builds
+
+Staging image builds are disabled by default (`staging_image_builds.enabled = false`).
+Enable the dedicated GitHub App adapter only for `voltagecloud/ghost-kitchen` and `voltagecloud/voltage-terraform`.
+Each operation mints a short-lived installation token scoped to one repository.
+Raw tokens are never persisted, logged or returned to agents.
+
+Only two immutable build kinds are accepted:
+
+- `buzz_agent`: `voltagecloud/ghost-kitchen`, `.github/workflows/images.yml`, `refs/heads/main`.
+- `private_worker`: `voltagecloud/voltage-terraform`, `.github/workflows/build-private-staging-worker.yml`, `refs/heads/master`.
+
+Arbitrary repositories, workflows, refs, inputs or agent-supplied approval booleans are rejected.
+Requests require the loopback local API guard (`X-Order-Up-Local: 1` and `X-Order-Up-Token`).
+Approvals and dispatches also require the signed Paseo owner origin headers (`X-Order-Up-Origin-Context` and `X-Order-Up-Origin-Proof`).
+This owner gate is separate from Land Queue merge authority.
+
+### Record one-time owner approval
+
+Call `POST /v1/staging-image-builds/approvals` with the exact immutable request payload.
+The approval binds to the resolved intent hash and expires after its TTL.
+
+`buzz_agent` wire request:
+
+```json
+{
+  "kind": "buzz_agent",
+  "expected_sha": "0123456789abcdef0123456789abcdef01234567",
+  "request_id": "11111111-2222-4333-8444-555555555555"
+}
+```
+
+`private_worker` wire request:
+
+```json
+{
+  "kind": "private_worker",
+  "expected_sha": "0123456789abcdef0123456789abcdef01234567",
+  "request_id": "22222222-3333-4444-8555-666666666666",
+  "expected_worker_tree": "fedcba9876543210fedcba9876543210fedcba98",
+  "expected_parent_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+```
+
+Approval response (`201 Created`):
+
+```json
+{
+  "ok": true,
+  "approval_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+  "request_id": "11111111-2222-4333-8444-555555555555",
+  "kind": "buzz_agent",
+  "repository": "voltagecloud/ghost-kitchen",
+  "workflow": ".github/workflows/images.yml",
+  "ref": "refs/heads/main",
+  "expected_sha": "0123456789abcdef0123456789abcdef01234567",
+  "one_time": true
+}
+```
+
+### Dispatch an approved staging build
+
+Call `POST /v1/staging-image-builds` with the exact same JSON body.
+The controller atomically consumes the one-time approval and reserves the active `build_key` slot.
+Concurrent requests with different `request_id` values for the same build fail with HTTP 409.
+Pre-dispatch ref HEAD drift fails with HTTP 409 before any workflow dispatch occurs.
+
+Dispatch response (`202 Accepted`):
+
+```json
+{
+  "ok": true,
+  "request_id": "11111111-2222-4333-8444-555555555555",
+  "kind": "buzz_agent",
+  "repository": "voltagecloud/ghost-kitchen",
+  "workflow": ".github/workflows/images.yml",
+  "ref": "refs/heads/main",
+  "expected_sha": "0123456789abcdef0123456789abcdef01234567",
+  "status": "dispatched",
+  "promoted": false
+}
+```
+
+On a dispatch timeout or ambiguous 5xx response, the controller records `status: "uncertain"`.
+Uncertain builds keep the active `build_key` lock and are never redispatched automatically.
+
+### Check status and reconcile evidence
+
+Call `GET /v1/staging-image-builds/{request_id}` to inspect status and reconcile read-only.
+The controller verifies trusted actor, workflow path, ref, commit SHA, run ID and attempt.
+It reads artifact `staging-image-build-v1` and validates `staging-image-build-v1.json` (`schema_version = 1`).
+Absent, incomplete or flagged scans keep `status: "held_scan"` and `hold_cleared: false`.
+Staging image builds never promote images automatically (`promoted: false`).
+
+Status response (`200 OK`):
+
+```json
+{
+  "ok": true,
+  "request_id": "11111111-2222-4333-8444-555555555555",
+  "kind": "buzz_agent",
+  "repository": "voltagecloud/ghost-kitchen",
+  "workflow": ".github/workflows/images.yml",
+  "ref": "refs/heads/main",
+  "expected_sha": "0123456789abcdef0123456789abcdef01234567",
+  "status": "held_scan",
+  "run_id": "987654321",
+  "run_attempt": 1,
+  "hold_cleared": false,
+  "hold_reason": "scan reported critical=0, high=1; staging hold remains active",
+  "promoted": false
+}
+```
+

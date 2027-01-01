@@ -4273,6 +4273,245 @@ pub async fn bind_job_thread(
     }
 }
 
+const MAX_STAGING_BUILD_BODY_BYTES: usize = 16 * 1024;
+
+fn staging_image_build_error_response(
+    state: &AppState,
+    err: order_up_controller::controller::staging_image_builds::StagingImageBuildError,
+) -> Response {
+    use order_up_controller::controller::staging_image_builds::StagingImageBuildError;
+    let status = match &err {
+        StagingImageBuildError::BadRequest { .. } => StatusCode::BAD_REQUEST,
+        StagingImageBuildError::Forbidden { .. } => StatusCode::FORBIDDEN,
+        StagingImageBuildError::NotFound { .. } => StatusCode::NOT_FOUND,
+        StagingImageBuildError::Conflict { .. } => StatusCode::CONFLICT,
+        StagingImageBuildError::Upstream { .. } => StatusCode::BAD_GATEWAY,
+        StagingImageBuildError::Internal { .. } => {
+            state.metrics.inc_errors();
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+    (
+        status,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        Json(err.to_error_json()),
+    )
+        .into_response()
+}
+
+fn parse_staging_build_body(
+    body: &[u8],
+) -> Result<order_up_core::staging_image_builds::ResolvedStagingImageBuildIntent, Response> {
+    if body.len() > MAX_STAGING_BUILD_BODY_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            Json(serde_json::json!({
+                "error": "request body exceeds maximum staging build payload size",
+                "code": "payload_too_large",
+            })),
+        )
+            .into_response());
+    }
+    let raw = std::str::from_utf8(body).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            Json(serde_json::json!({
+                "error": "request body must be valid UTF-8 JSON",
+                "code": "invalid_utf8",
+            })),
+        )
+            .into_response()
+    })?;
+    order_up_core::staging_image_builds::ResolvedStagingImageBuildIntent::parse_json_str(raw)
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                Json(serde_json::json!({
+                    "error": e.to_string(),
+                    "code": "invalid_request",
+                })),
+            )
+                .into_response()
+        })
+}
+
+async fn verify_staging_build_owner_origin(
+    state: &AppState,
+    controller: &order_up_controller::Controller,
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<order_up_controller::paseo_origin::VerifiedPaseoOrigin>, Response> {
+    let hdr = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let secret = state.paseo_origin_secret();
+    let expected_server = state.paseo_server_id();
+    match order_up_controller::paseo_origin::verify_origin_headers(
+        hdr(order_up_controller::paseo_origin::HEADER_ORIGIN_CONTEXT),
+        hdr(order_up_controller::paseo_origin::HEADER_ORIGIN_PROOF),
+        hdr(order_up_controller::paseo_origin::HEADER_SUBMISSION_ID),
+        secret.as_deref(),
+        controller.owner(),
+        expected_server.as_deref(),
+    ) {
+        Ok(Some(origin)) => match controller.verify_live_paseo_origin(origin).await {
+            Ok(live) => Ok(Some(live)),
+            Err(err) => Err(origin_error_response(err)),
+        },
+        Ok(None) => Ok(None),
+        Err(err) => Err(origin_error_response(err)),
+    }
+}
+
+/// `POST /v1/staging-image-builds/approvals` — persist one-time explicit owner
+/// approval bound to one exact immutable staging image build request.
+pub async fn approve_staging_image_build(
+    _actor: Actor,
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(controller) = state.controller.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "error": "order up controller is not enabled on this server instance.",
+                "code": "controller_unavailable",
+            })),
+        )
+            .into_response();
+    };
+    let intent = match parse_staging_build_body(&body) {
+        Ok(intent) => intent,
+        Err(resp) => return resp,
+    };
+    let verified = match verify_staging_build_owner_origin(&state, controller, &headers).await {
+        Ok(origin) => origin,
+        Err(resp) => return resp,
+    };
+    state.metrics.inc_writes();
+    let now_unix = state.now().unix_timestamp();
+    match controller
+        .approve_staging_image_build(intent, verified, None, Some(now_unix))
+        .await
+    {
+        Ok(payload) => (
+            StatusCode::CREATED,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            Json(payload),
+        )
+            .into_response(),
+        Err(err) => staging_image_build_error_response(&state, err),
+    }
+}
+
+/// `POST /v1/staging-image-builds` — execute an owner-approved staging image
+/// build request with atomic deduplication and pre-dispatch drift protection.
+pub async fn create_staging_image_build(
+    _actor: Actor,
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let Some(controller) = state.controller.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "error": "order up controller is not enabled on this server instance.",
+                "code": "controller_unavailable",
+            })),
+        )
+            .into_response();
+    };
+    let intent = match parse_staging_build_body(&body) {
+        Ok(intent) => intent,
+        Err(resp) => return resp,
+    };
+    let verified = match verify_staging_build_owner_origin(&state, controller, &headers).await {
+        Ok(origin) => origin,
+        Err(resp) => return resp,
+    };
+    state.metrics.inc_writes();
+    let now_unix = state.now().unix_timestamp();
+    match controller
+        .build_staging_image(intent, verified, Some(now_unix))
+        .await
+    {
+        Ok(payload) => {
+            let status = if payload
+                .get("idempotent_replay")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                StatusCode::OK
+            } else {
+                StatusCode::ACCEPTED
+            };
+            (
+                status,
+                [
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                ],
+                Json(payload),
+            )
+                .into_response()
+        }
+        Err(err) => staging_image_build_error_response(&state, err),
+    }
+}
+
+/// `GET /v1/staging-image-builds/{request_id}` — read status and reconcile
+/// attributed workflow run and scan evidence read-only without redispatching.
+pub async fn get_staging_image_build(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(request_id): Path<String>,
+) -> Response {
+    let Some(controller) = state.controller.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({
+                "error": "order up controller is not enabled on this server instance.",
+                "code": "controller_unavailable",
+            })),
+        )
+            .into_response();
+    };
+    let now_unix = state.now().unix_timestamp();
+    match controller
+        .get_staging_image_build_status(&request_id, Some(now_unix))
+        .await
+    {
+        Ok(payload) => json_ok(payload),
+        Err(err) => staging_image_build_error_response(&state, err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

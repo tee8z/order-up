@@ -266,6 +266,19 @@ pub fn router(state: AppState) -> Router {
             post(api::cancel_provider_onboarding),
         )
         .route("/api/v1/operations/{id}", get(api::operation_status))
+        // Staging image build endpoints (/v1/staging-image-builds*)
+        .route(
+            "/v1/staging-image-builds/approvals",
+            post(api::approve_staging_image_build),
+        )
+        .route(
+            "/v1/staging-image-builds",
+            post(api::create_staging_image_build),
+        )
+        .route(
+            "/v1/staging-image-builds/{request_id}",
+            get(api::get_staging_image_build),
+        )
         // Outer middleware order: count -> Host allow-list (421) -> write/CSRF guard (405/403)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -502,7 +515,7 @@ async fn write_security_guard(
         return next.run(request).await;
     }
 
-    if path.starts_with("/api/v1/") {
+    if path.starts_with("/api/v1/") || path.starts_with("/v1/") {
         if let Err(reason) =
             verify_local_api_write(&host, headers, state.api_write_token.as_deref())
         {

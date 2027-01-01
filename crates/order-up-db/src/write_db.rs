@@ -3978,6 +3978,113 @@ impl OrderUpWriteDb {
                 .await?,
         )
     }
+
+    #[sole_writer::write(conn, _now)]
+    pub async fn record_staging_image_build_approval(
+        &self,
+        req: crate::staging_image_builds::RecordStagingImageBuildApprovalRequest,
+    ) -> std::result::Result<
+        crate::staging_image_builds::StagingImageBuildApprovalRow,
+        OrderWriteError,
+    > {
+        crate::staging_image_builds::record_approval(conn, &req).await
+    }
+
+    #[sole_writer::write(conn, _now)]
+    pub async fn reserve_staging_image_build_dispatch(
+        &self,
+        intent: order_up_core::staging_image_builds::ResolvedStagingImageBuildIntent,
+        expected_owner: String,
+        now_unix: i64,
+    ) -> std::result::Result<
+        crate::staging_image_builds::ReserveStagingImageBuildOutcome,
+        OrderWriteError,
+    > {
+        crate::staging_image_builds::reserve_dispatch(conn, &intent, &expected_owner, now_unix)
+            .await
+    }
+
+    #[sole_writer::write(conn, _now)]
+    pub async fn mark_staging_image_build_dispatched(
+        &self,
+        request_id: String,
+        now_unix: i64,
+    ) -> std::result::Result<crate::staging_image_builds::StagingImageBuildRow, OrderWriteError>
+    {
+        crate::staging_image_builds::mark_dispatched(conn, &request_id, now_unix).await
+    }
+
+    #[sole_writer::write(conn, _now)]
+    pub async fn mark_staging_image_build_uncertain(
+        &self,
+        request_id: String,
+        error_message: String,
+        now_unix: i64,
+    ) -> std::result::Result<crate::staging_image_builds::StagingImageBuildRow, OrderWriteError>
+    {
+        crate::staging_image_builds::mark_uncertain(conn, &request_id, &error_message, now_unix)
+            .await
+    }
+
+    #[sole_writer::write(conn, _now)]
+    pub async fn mark_staging_image_build_failed(
+        &self,
+        request_id: String,
+        error_message: String,
+        now_unix: i64,
+    ) -> std::result::Result<crate::staging_image_builds::StagingImageBuildRow, OrderWriteError>
+    {
+        crate::staging_image_builds::mark_failed(conn, &request_id, &error_message, now_unix).await
+    }
+
+    #[sole_writer::write(conn, _now)]
+    pub async fn record_staging_image_build_observed_run(
+        &self,
+        request_id: String,
+        run_id: String,
+        run_attempt: u32,
+        run_url: String,
+        now_unix: i64,
+    ) -> std::result::Result<crate::staging_image_builds::StagingImageBuildRow, OrderWriteError>
+    {
+        crate::staging_image_builds::record_observed_run(
+            conn,
+            &request_id,
+            &run_id,
+            run_attempt,
+            &run_url,
+            now_unix,
+        )
+        .await
+    }
+
+    #[sole_writer::write(conn, _now)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_staging_image_build_evidence(
+        &self,
+        request_id: String,
+        run_id: String,
+        run_attempt: u32,
+        run_url: String,
+        evidence_json: String,
+        hold_cleared: bool,
+        hold_reason: Option<String>,
+        now_unix: i64,
+    ) -> std::result::Result<crate::staging_image_builds::StagingImageBuildRow, OrderWriteError>
+    {
+        crate::staging_image_builds::record_evidence_outcome(
+            conn,
+            &request_id,
+            &run_id,
+            run_attempt,
+            &run_url,
+            &evidence_json,
+            hold_cleared,
+            hold_reason.as_deref(),
+            now_unix,
+        )
+        .await
+    }
 }
 
 async fn run_write_migrations(conn: &mut sqlx::SqliteConnection) -> Result<()> {

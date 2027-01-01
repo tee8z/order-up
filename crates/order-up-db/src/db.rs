@@ -1902,6 +1902,29 @@ impl OrderUpReadDb {
         res
     }
 
+    pub async fn get_staging_image_build(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<crate::staging_image_builds::StagingImageBuildRow>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::staging_image_builds::get_staging_image_build(snap.conn(), request_id).await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn get_staging_image_build_approval(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<crate::staging_image_builds::StagingImageBuildApprovalRow>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::staging_image_builds::get_staging_image_build_approval(snap.conn(), request_id)
+                .await;
+        snap.rollback().await;
+        res
+    }
+
     pub async fn paseo_binding_by_submission(
         &self,
         owner: &str,
