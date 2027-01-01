@@ -61,6 +61,7 @@ use order_up_db::{
     InsertRunRequest, OrderLookup, OrderUpWriteDb, OrderWriteError, RecordWorkLessonRequest,
     RecoveryOutcome, ACTIVE_STAGES, WAITING_STAGES,
 };
+use order_up_gate::rollout::RolloutGuard;
 
 use crate::builder_watcher::{
     apply_planned_remediation_to_snapshot, apply_resolved_escalations, build_watcher_prompt,
@@ -108,6 +109,7 @@ mod publication_status;
 pub mod repair_events;
 mod reply_delivery;
 mod update_branch;
+mod verification_report;
 pub(crate) use git_enrollment::{
     auto_enroll_open_pr, verify_land_policy, verify_land_policy_for_merge,
 };
@@ -698,6 +700,7 @@ pub struct Controller {
     fleet: crate::fleet_learning::Cache,
     review_authority: Option<Arc<dyn buzz_intake::hosted::review::ReviewAuthority>>,
     deps: Arc<ControllerDeps>,
+    rollout_home: Arc<PathBuf>,
     tick_state: Arc<std::sync::Mutex<TickState>>,
     shutting_down: Arc<AtomicBool>,
     live_providers_cache: Arc<watch::Sender<Option<Arc<CachedProviders>>>>,
@@ -917,6 +920,13 @@ impl Controller {
         }))
     }
 
+    /// Bind a standalone server to its auto-deployer. Embedded controllers
+    /// without a user service keep isolation under their own state directory.
+    pub fn with_rollout_home(mut self, home: &Path) -> Self {
+        self.rollout_home = Arc::new(home.to_owned());
+        self
+    }
+
     pub fn new(deps: ControllerDeps) -> Self {
         let land_dry_run_github = deps.config.land_dry_run.then(|| {
             Arc::new(crate::land_dry_run::DryRunGitHub::new(
@@ -938,6 +948,7 @@ impl Controller {
             external_feedback_evaluator: None,
             fleet: Default::default(),
             review_authority: None,
+            rollout_home: Arc::new(deps.config.state.clone()),
             deps: Arc::new(deps),
             tick_state: Arc::new(std::sync::Mutex::new(TickState {
                 supervisor: StepSupervisor::unlimited(),
@@ -3058,6 +3069,7 @@ impl Controller {
                     "branch": t.branch,
                     "head": t.head,
                     "log_path": t.log_path,
+                    "result_path": verification_report::path(&self.deps.config.state, &t.job_id),
                     "started_at": t.started_at,
                     "status": "running",
                 })
@@ -9548,6 +9560,9 @@ impl Controller {
             bail!("PR #{pr_number} is missing head branch or head commit OID");
         }
 
+        // No filesystem calls under the scheduler mutex. Resolve the result
+        // only after deduplication, before superseding an existing check.
+        let admission = RolloutGuard::verification(&self.rollout_home);
         let key = (target_id.clone(), pr_number, info.head_ref_oid.clone());
         let mut st = self.lock_tick_state();
         st.pr_verify_tasks.retain(|_, t| !t.handle.is_finished());
@@ -9562,6 +9577,7 @@ impl Controller {
                 "branch": existing.branch,
                 "head": existing.head,
                 "log_path": existing.log_path,
+                "result_path": verification_report::path(&self.deps.config.state, &existing.job_id),
                 "message": format!(
                     "Verification already running for {}#{} ({}).",
                     existing.repository,
@@ -9570,6 +9586,13 @@ impl Controller {
                 ),
             }));
         }
+        ensure!(
+            !self.is_shutting_down(),
+            "Controller is shutting down. Retry verification after restart."
+        );
+        let guard = admission
+            .context("Cannot establish standalone PR verification admission")?
+            .context("Controller switchover in progress. Retry verification after rollout.")?;
         // Cancel any superseded in-flight verification on an older head of the same PR.
         let superseded_keys: Vec<(String, u64, String)> = st
             .pr_verify_tasks
@@ -9602,7 +9625,12 @@ impl Controller {
         let started_at = format_utc_seconds(self.deps.db.now());
         let cancel = CancellationToken::new();
 
-        let deps = self.land_queue_deps();
+        let guard = Arc::new(guard);
+        let mut deps = self.land_queue_deps();
+        // Bind only this job's runner. Detached teardown can outlive reporting.
+        if let Some(bound) = deps.verifier.with_rollout_guard(Arc::clone(&guard)) {
+            deps.verifier = bound;
+        }
         let target_id_c = target_id.clone();
         let profile_c = profile.clone();
         let branch_c = info.head_ref_name.clone();
@@ -9611,6 +9639,9 @@ impl Controller {
         let cancel_c = cancel.clone();
         let job_id_c = job_id.clone();
         let handle = tokio::spawn(async move {
+            // The live task map drops superseded heads before cleanup completes.
+            // The task owns admission until all terminal side effects finish.
+            let _guard = guard;
             sandbox_status(
                 &deps.config,
                 deps.github.as_ref(),
@@ -9657,6 +9688,11 @@ impl Controller {
                     status,
                 )
                 .await;
+            }
+            if let Err(error) =
+                verification_report::record(&deps.config.state, &job_id_c, &head_c, &result)
+            {
+                tracing::warn!(job_id = %job_id_c, %error, "could not record standalone verification outcome");
             }
             match result {
                 Ok(PrVerifyOutcome::AlreadyVerified {
@@ -9749,6 +9785,7 @@ impl Controller {
             "branch": info.head_ref_name,
             "head": info.head_ref_oid,
             "log_path": log_path_str,
+            "result_path": verification_report::path(&self.deps.config.state, &job_id),
             "message": format!(
                 "Verification started for {}#{} ({short_head}); receipt will be recorded on pass. Log: {log_path_str}",
                 profile.repository, pr_number

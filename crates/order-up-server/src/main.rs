@@ -638,7 +638,11 @@ async fn run(process_lock: &mut Option<Arc<ControllerLock>>) -> Result<(), Strin
                     return Err(format!("cannot initialize controller dependencies: {e:#}"));
                 }
             };
-            let ctrl = Arc::new(Controller::new(deps));
+            let ctrl = Controller::new(deps);
+            let ctrl = Arc::new(match runtime_mode {
+                RuntimeMode::Local => ctrl.with_rollout_home(&home),
+                RuntimeMode::Remote => ctrl,
+            });
             if let Err(e) = ctrl.startup_recover().await {
                 shutdown_writer(writer_shutdown, writer_handle, &db).await;
                 return Err(format!("controller startup recovery failed: {e:#}"));

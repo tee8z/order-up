@@ -136,6 +136,8 @@ mod fanout_review;
 mod handoff;
 #[path = "full_pipeline/parallel_notify.rs"]
 mod parallel_notify;
+#[path = "full_pipeline/rollout.rs"]
+mod rollout;
 #[path = "full_pipeline/sandbox.rs"]
 mod sandbox;
 
@@ -1526,6 +1528,7 @@ struct MockVerifier {
     slow_started: Mutex<Option<Arc<tokio::sync::Notify>>>,
     on_run_started: Mutex<Option<Arc<tokio::sync::Notify>>>,
     block_until_cancelled: AtomicBool,
+    cancellation_cleanup: Option<TargetGate>,
     target_gates: Mutex<BTreeMap<String, TargetGate>>,
     verification_gate: Mutex<Option<TargetGate>>,
     in_flight: AtomicUsize,
@@ -1555,6 +1558,7 @@ impl MockVerifier {
             slow_started: Mutex::new(None),
             on_run_started: Mutex::new(None),
             block_until_cancelled: AtomicBool::new(false),
+            cancellation_cleanup: None,
             target_gates: Mutex::new(BTreeMap::new()),
             verification_gate: Mutex::new(None),
             in_flight: AtomicUsize::new(0),
@@ -1733,6 +1737,10 @@ impl Verifier for MockVerifier {
 
         if self.block_until_cancelled.load(Ordering::SeqCst) {
             cancel.cancelled().await;
+            if let Some((entered, release)) = &self.cancellation_cleanup {
+                entered.notify_one();
+                release.notified().await;
+            }
             self.cancelled_calls.fetch_add(1, Ordering::SeqCst);
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             return Err(AdapterError::Cancelled {

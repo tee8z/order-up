@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{AdapterError, AdapterResult};
 use crate::github::{CommitChecksReport, GitHub};
 use order_up_core::config::{ActionsCheckGate, RequiredActionsChecks};
+use order_up_gate::rollout::RolloutGuard;
 
 mod sandbox;
 pub use sandbox::{
@@ -1988,6 +1989,12 @@ pub(crate) fn parse_control_record_without_log(
 /// Async trait abstracting privileged `order-up-expo` execution.
 #[async_trait]
 pub trait Verifier: Send + Sync {
+    /// Runners that can leave local cleanup behind must bind it to this PR's
+    /// admission. Other runners finish under the controller task's own guard.
+    fn with_rollout_guard(&self, _guard: Arc<RolloutGuard>) -> Option<Arc<dyn Verifier>> {
+        None
+    }
+
     /// Reconcile owner receipts after a restart or a failed cleanup.
     async fn reconcile(&self) -> AdapterResult<()> {
         Ok(())
@@ -2025,6 +2032,7 @@ struct TestVerifierGateConfig {
 #[derive(Debug, Clone)]
 pub struct KitchenCheckRunner {
     command: VerifierCommand,
+    rollout: Option<Arc<RolloutGuard>>,
     #[cfg(test)]
     test_gate: Option<TestVerifierGateConfig>,
 }
@@ -2040,6 +2048,7 @@ impl KitchenCheckRunner {
         command.resolve()?;
         Ok(Self {
             command: VerifierCommand::SystemLink(command),
+            rollout: None,
             #[cfg(test)]
             test_gate: None,
         })
@@ -2051,6 +2060,7 @@ impl KitchenCheckRunner {
         }
         Ok(Self {
             command: VerifierCommand::Explicit(argv),
+            rollout: None,
             #[cfg(test)]
             test_gate: None,
         })
@@ -2307,8 +2317,15 @@ fn stop_transient_verifier_unit_sync(transient: &TransientVerifierUnit) -> bool 
         && is_cgroup_drained(&transient.cgroup_dir)
 }
 
+/// Move both claims together, including when a supervisor outlives its task.
+/// Drop the pool claim first so a switch cannot interrupt its release.
+struct VerifierClaims {
+    _pool: order_up_gate::slots::GateBudgetGuard,
+    rollout: Option<Arc<RolloutGuard>>,
+}
+
 fn run_drain_supervisor_sync(
-    budget: order_up_gate::slots::GateBudgetGuard,
+    budget: VerifierClaims,
     transient: TransientVerifierUnit,
     poll_interval: Duration,
 ) {
@@ -2330,7 +2347,7 @@ fn run_abandonment_supervisor_sync(
     mut child: tokio::process::Child,
     pid: Option<u32>,
     transient: Option<TransientVerifierUnit>,
-    budget: order_up_gate::slots::GateBudgetGuard,
+    budget: VerifierClaims,
     poll_interval: Duration,
 ) {
     let wait_poll = poll_interval.min(Duration::from_millis(25));
@@ -2380,7 +2397,7 @@ fn run_abandonment_supervisor_sync(
 /// runtime shutdown) until the transient unit is confirmed inactive/unloaded
 /// and its cgroup is drained.
 fn spawn_drain_supervisor(
-    budget: order_up_gate::slots::GateBudgetGuard,
+    budget: VerifierClaims,
     transient: TransientVerifierUnit,
     poll_interval: Duration,
 ) {
@@ -2398,7 +2415,7 @@ fn spawn_abandonment_supervisor(
     child: tokio::process::Child,
     pid: Option<u32>,
     transient: Option<TransientVerifierUnit>,
-    budget: order_up_gate::slots::GateBudgetGuard,
+    budget: VerifierClaims,
     poll_interval: Duration,
 ) {
     std::thread::spawn(move || {
@@ -2411,7 +2428,7 @@ fn spawn_abandonment_supervisor(
 /// verifier cgroup is confirmed drained and inactive (retaining ownership in a
 /// background drain supervisor if teardown fails or the future is abandoned).
 struct VerifierGateLease {
-    budget: Option<order_up_gate::slots::GateBudgetGuard>,
+    budget: Option<VerifierClaims>,
     home: PathBuf,
     owner: String,
     started_at: Instant,
@@ -2504,6 +2521,14 @@ async fn wait_for_bump_marker(marker: Option<PathBuf>, poll_interval: Duration) 
 }
 
 impl VerifierGateLease {
+    fn retain_rollout(&mut self, guard: Arc<RolloutGuard>) -> AdapterResult<()> {
+        let claims = self.budget.as_mut().ok_or_else(|| {
+            AdapterError::unavailable("verifier lease no longer owns its pool claim")
+        })?;
+        claims.rollout = Some(guard);
+        Ok(())
+    }
+
     fn attach_drain_target(&mut self, transient: TransientVerifierUnit) {
         self.drain_target = Some(transient);
     }
@@ -2591,11 +2616,9 @@ impl VerifierGateLease {
         }
     }
 
-    /// Record `Cancelled` and take ownership of the underlying `GateBudgetGuard`
+    /// Record `Cancelled` and take ownership of both claims
     /// and poll interval for handoff to [`spawn_abandonment_supervisor`].
-    fn take_budget_on_abandonment(
-        &mut self,
-    ) -> Option<(order_up_gate::slots::GateBudgetGuard, Duration)> {
+    fn take_budget_on_abandonment(&mut self) -> Option<(VerifierClaims, Duration)> {
         self.record_terminal(VerifierGateOutcome::Cancelled);
         self.drain_target.take();
         self.budget.take().map(|b| (b, self.drain_poll_interval))
@@ -3118,7 +3141,10 @@ async fn acquire_verifier_gate_lease_with_policy(
                     }),
                 );
                 return Ok(VerifierGateLease {
-                    budget: Some(budget),
+                    budget: Some(VerifierClaims {
+                        _pool: budget,
+                        rollout: None,
+                    }),
                     home: home.to_path_buf(),
                     owner: owner.to_string(),
                     started_at: Instant::now(),
@@ -3174,6 +3200,13 @@ async fn acquire_verifier_gate_lease_with_policy(
 
 #[async_trait]
 impl Verifier for KitchenCheckRunner {
+    fn with_rollout_guard(&self, guard: Arc<RolloutGuard>) -> Option<Arc<dyn Verifier>> {
+        Some(Arc::new(Self {
+            rollout: Some(guard),
+            ..self.clone()
+        }))
+    }
+
     async fn probe(&self, probe_name: &str) -> AdapterResult<Option<Value>> {
         let argv = self.argv()?;
         let mut cmd = Command::new(&argv[0]);
@@ -3304,6 +3337,9 @@ impl Verifier for KitchenCheckRunner {
             },
         };
 
+        if let (Some(lease), Some(guard)) = (&mut gate_lease, &self.rollout) {
+            lease.retain_rollout(Arc::clone(guard))?;
+        }
         if cancel.is_cancelled() {
             if let Some(lease) = gate_lease {
                 lease.complete(VerifierGateOutcome::Cancelled, true);
@@ -6099,6 +6135,8 @@ esac
         .await
         .unwrap();
         stuck_lease.attach_drain_target(stuck_transient.clone());
+        let admission = Arc::new(RolloutGuard::verification(home.path()).unwrap().unwrap());
+        stuck_lease.retain_rollout(Arc::clone(&admission)).unwrap();
 
         let child1 = Command::new("sleep")
             .arg("30")
@@ -6133,6 +6171,9 @@ esac
             other => panic!("expected CommandFailed on failed teardown, got {other:?}"),
         }
 
+        // Reporting finished. Only the detached supervisor can protect the switch.
+        drop(admission);
+        assert!(RolloutGuard::switchover(home.path()).unwrap().is_none());
         let exclusive_stage = StageContract {
             exclusive: true,
             ..StageContract::default()
@@ -6173,6 +6214,7 @@ esac
                 None,
             )
             .is_ok()
+                && RolloutGuard::switchover(home.path()).unwrap().is_some()
             {
                 drained_claim = true;
                 break;
@@ -8394,6 +8436,8 @@ exit 0
 
         // Abandon the supervised verifier while the cgroup doesn't exist yet and systemd
         // still reports `ActiveState=activating`.
+        let admission = RolloutGuard::verification(home.path()).unwrap().unwrap();
+        lease.retain_rollout(Arc::new(admission)).unwrap();
         let supervised = SupervisedVerifier::new(child, Some(transient), Some(lease));
         drop(supervised);
 
@@ -8433,6 +8477,7 @@ exit 0
             ),
             "claim must remain held while abandoned transient unit is still activating even before cgroup exists"
         );
+        assert!(RolloutGuard::switchover(home.path()).unwrap().is_none());
 
         std::fs::write(&state_file, "LoadState=loaded\nActiveState=inactive\n").unwrap();
         let mut admitted = false;
@@ -8448,6 +8493,7 @@ exit 0
                 None,
             )
             .is_ok()
+                && RolloutGuard::switchover(home.path()).unwrap().is_some()
             {
                 admitted = true;
                 break;
@@ -8746,6 +8792,71 @@ exit 0
             admitted,
             "claim must release once non-Tokio abandonment supervisor observes inactive"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verifier_rollout_survives_abandoning_the_actual_runner_until_child_exit() {
+        use order_up_gate::slots::HostMemory;
+
+        async fn wait_for_fixture(condition: impl Fn() -> bool) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !condition() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("verifier fixture did not reach its next state");
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_exec_script(
+            dir.path(),
+            "hold-cleanup",
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+trap 'touch stopping; while test -e ready && ! test -e release; do sleep 0.02; done; exit 0' TERM
+cat >/dev/null
+touch ready
+while test -e ready; do sleep 0.02; done
+"#,
+        );
+        let runner = KitchenCheckRunner::with_argv_and_test_gate(
+            vec![script.to_string_lossy().into_owned()],
+            TestVerifierGateConfig {
+                home: home.path().to_path_buf(),
+                owner: "lab-gate-verifier-rollout-abandon.service".into(),
+                memory_limit_gb: None,
+                host: Some(HostMemory::fixed(24, 32, 28)),
+                policy_path: None,
+                poll_interval: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+        let admission = RolloutGuard::verification(home.path()).unwrap().unwrap();
+        let bound = runner.with_rollout_guard(Arc::new(admission)).unwrap();
+        let log = dir.path().join("verify.log");
+        let task = tokio::spawn(async move {
+            let request = sample_verifier_request("order-up", Some("tee8z/order-up"));
+            bound
+                .run(
+                    &request,
+                    &log,
+                    VerifierLimits::default(),
+                    CancellationToken::new(),
+                )
+                .await
+        });
+        wait_for_fixture(|| dir.path().join("ready").exists()).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        wait_for_fixture(|| dir.path().join("stopping").exists()).await;
+        // Both the bound runner and its future are gone. The child is still
+        // inside the TERM handler, owned solely by the abandonment supervisor.
+        assert!(RolloutGuard::switchover(home.path()).unwrap().is_none());
+        std::fs::write(dir.path().join("release"), "").unwrap();
+        wait_for_fixture(|| RolloutGuard::switchover(home.path()).unwrap().is_some()).await;
     }
 
     #[cfg(unix)]
