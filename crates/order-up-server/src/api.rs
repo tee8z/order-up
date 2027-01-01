@@ -967,6 +967,7 @@ enum BoundRunIntakeAction {
     AttachSession,
     ResumePr,
     VerifyPr,
+    RetryPrReview,
     UpdateBranch,
     ClosePr,
     ReconcilePrClose,
@@ -981,6 +982,7 @@ impl BoundRunIntakeAction {
             "post_run_share" => Some(Self::PostRunShare),
             "resume_pr" => Some(Self::ResumePr),
             "verify_pr" => Some(Self::VerifyPr),
+            "retry_pr_review" => Some(Self::RetryPrReview),
             "update_branch" => Some(Self::UpdateBranch),
             "close_pr" => Some(Self::ClosePr),
             "reconcile_pr_close" => Some(Self::ReconcilePrClose),
@@ -1013,6 +1015,7 @@ impl BoundRunIntakeAction {
             Self::PostRunShare
             | Self::ResumePr
             | Self::VerifyPr
+            | Self::RetryPrReview
             | Self::UpdateBranch
             | Self::ClosePr
             | Self::ReconcilePrClose

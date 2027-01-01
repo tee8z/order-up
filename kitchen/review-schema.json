@@ -84,6 +84,7 @@
         {"type": "null"}
       ]
     },
+    "escalation_reason": {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 600}, {"type": "null"}]},
     "verdict": {"type": "string", "enum": ["pass", "changes", "escalate"]}
   }
 }

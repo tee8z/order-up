@@ -574,6 +574,7 @@ mod tests {
             review_checks: None,
             dispute_resolutions: None,
             efficiency: None,
+            escalation_reason: None,
         }
     }
 

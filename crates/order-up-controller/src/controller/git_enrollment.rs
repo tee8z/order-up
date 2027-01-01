@@ -258,8 +258,54 @@ enum PaseoPrTargetMode {
     ReadOnlyVerify,
 }
 
+/// Outcome of enrolling a reviewed PR/commit for landing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum GitEnrollOutcome {
+    Enqueued(i64),
+    HumanMergeRequired { bound: String, reason: String },
+    Skipped,
+}
+
+impl GitEnrollOutcome {
+    fn id(self) -> Option<i64> {
+        match self {
+            Self::Enqueued(id) => Some(id),
+            Self::HumanMergeRequired { .. } | Self::Skipped => None,
+        }
+    }
+
+    fn require_enqueued(self) -> Result<i64> {
+        match self {
+            Self::Enqueued(id) => Ok(id),
+            Self::HumanMergeRequired { bound, reason } => {
+                let denial = PolicyDenialDetail {
+                    code: "policy_bound_human_merge_required",
+                    bound,
+                    reason,
+                    required_actor: "human_owner",
+                    next_action: "merge_manually_on_github",
+                };
+                bail!("{}", denial.format_message());
+            }
+            Self::Skipped => {
+                let denial = PolicyDenialDetail {
+                    code: "merge_policy_ineligible",
+                    bound: "merge.mode".to_owned(),
+                    reason: "Repository merge policy did not enroll this PR for automated landing."
+                        .to_owned(),
+                    required_actor: "human_owner",
+                    next_action: "inspect_pr_status_or_merge_manually",
+                };
+                bail!("{}", denial.format_message());
+            }
+        }
+    }
+}
+
+const MAX_READONLY_REVIEW_RESUMES: i64 = 2;
+
 fn is_readonly_verify_action(action: &str) -> bool {
-    action == "verify_pr"
+    matches!(action, "verify_pr" | "retry_pr_review")
 }
 
 /// Structured policy denial naming the exact bound, required actor, and next
@@ -280,19 +326,26 @@ fn revision_owner_for_status(
     target: &str,
     url: &str,
     branch: &str,
+    info: Option<&LandingPrInfo>,
 ) -> Result<Option<Value>> {
     let runs = snapshot.context("Active revision ownership unavailable")?;
-    Ok(
-        crate::pr_revise::conflicting_revision_owner(&runs, None, target, url, branch).map(
-            |owner| {
-                json!({
-                    "run_id": owner.id,
-                    "identifier": owner.identifier,
-                    "stage": owner.stage,
-                })
-            },
-        ),
+    let prior = info
+        .filter(|i| i.state == PullRequestState::Open)
+        .and_then(|i| crate::pr_revise::prior_completed_draft_run(&runs, target, url, i));
+    Ok(crate::pr_revise::conflicting_revision_owner(
+        &runs,
+        prior.map(|r| r.id.as_str()),
+        target,
+        url,
+        branch,
     )
+    .map(|owner| {
+        json!({
+            "run_id": owner.id,
+            "identifier": owner.identifier,
+            "stage": owner.stage,
+        })
+    }))
 }
 
 fn pending_close_denial() -> PolicyDenialDetail {
@@ -306,6 +359,13 @@ fn pending_close_denial() -> PolicyDenialDetail {
 }
 
 impl PolicyDenialDetail {
+    fn format_message(&self) -> String {
+        format!(
+            "{} [code={}, bound={}, required_actor={}, next_action={}]",
+            self.reason, self.code, self.bound, self.required_actor, self.next_action
+        )
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "code": self.code,
@@ -507,7 +567,10 @@ fn paseo_pr_target_mode(
     if is_readonly_verify_action(action) && !profile.uses_git_queue() {
         return Ok(PaseoPrTargetMode::ReadOnlyVerify);
     }
-    bail!("Paseo PR actions require a forge target with review-based merging");
+    bail!(
+        "Paseo PR actions require a forge target with review-based merging. {}",
+        explain_target_action_denial(action, owner, profile).format_message()
+    );
 }
 
 // An operator and an agent may both approve while the agent session runs.
@@ -675,7 +738,9 @@ pub(crate) async fn auto_enroll_open_pr(
         approval: None,
     };
     ensure!(request.permits(profile), "Auto-enrollment policy changed");
-    enroll_pr_with_bounds(config, db, github, git, run, profile, request).await
+    enroll_pr_with_bounds(config, db, github, git, run, profile, request)
+        .await
+        .map(GitEnrollOutcome::id)
 }
 
 async fn enroll_pr_with_bounds(
@@ -686,7 +751,7 @@ async fn enroll_pr_with_bounds(
     run: &RunRow,
     profile: &TargetProfile,
     request: GitEnqueue,
-) -> Result<Option<i64>> {
+) -> Result<GitEnrollOutcome> {
     let url = run.pr_url.as_deref().context("Missing PR")?;
     let pr = pr_for_repository(url, &profile.repository)?;
     let info = github
@@ -738,7 +803,10 @@ async fn enroll_pr_with_bounds(
                     &reason,
                 )
                 .await?;
-                return Ok(None);
+                return Ok(GitEnrollOutcome::HumanMergeRequired {
+                    bound: bound.to_owned(),
+                    reason,
+                });
             }
         }
     }
@@ -764,7 +832,7 @@ async fn enroll_pr_with_bounds(
         .await?;
     match outcome {
         EnqueueLandOutcome::Queued(entry) | EnqueueLandOutcome::AlreadyQueued(entry) => {
-            Ok(Some(entry.id))
+            Ok(GitEnrollOutcome::Enqueued(entry.id))
         }
     }
 }
@@ -916,6 +984,17 @@ impl Controller {
     }
 
     async fn enroll_git(&self, run: &RunRow, head: &str, manual: bool) -> Result<Option<i64>> {
+        self.enroll_git_outcome(run, head, manual)
+            .await
+            .map(GitEnrollOutcome::id)
+    }
+
+    async fn enroll_git_outcome(
+        &self,
+        run: &RunRow,
+        head: &str,
+        manual: bool,
+    ) -> Result<GitEnrollOutcome> {
         ensure!(
             self.deps
                 .db
@@ -930,7 +1009,7 @@ impl Controller {
         let review_proof = Self::exact_proof(&self.deps.db, run, &profile, head).await?;
         let review_receipt = serde_json::to_string(&review_proof)?;
         let (enqueued_by, approval) = match profile.merge.mode {
-            MergeMode::Manual if !manual => return Ok(None),
+            MergeMode::Manual if !manual => return Ok(GitEnrollOutcome::Skipped),
             MergeMode::Manual => (
                 operator(&self.deps.config.owner).context("Missing operator identity")?,
                 None,
@@ -955,11 +1034,11 @@ impl Controller {
                     .iter()
                     .find(|a| a.starts_with("agent:"))
                 else {
-                    return Ok(None);
+                    return Ok(GitEnrollOutcome::Skipped);
                 };
                 let decision = self.agent_decision(run, head, actor).await?;
                 if decision.decision != ApprovalDecision::Approve {
-                    return Ok(None);
+                    return Ok(GitEnrollOutcome::Skipped);
                 }
                 (actor.clone(), Some(serde_json::to_string(&decision)?))
             }
@@ -1044,7 +1123,7 @@ impl Controller {
             .map(serde_json::from_value)
             .transpose()?;
         if !manual && matches!(publication, Some(GitPublicationState::Failed)) {
-            return Ok(None);
+            return Ok(GitEnrollOutcome::Skipped);
         }
         if run.published_branch.is_some()
             || matches!(publication, Some(GitPublicationState::Pushed { .. }))
@@ -1092,7 +1171,9 @@ impl Controller {
                 .set_setting(key, serde_json::to_value(&pushed)?)
                 .await?;
         }
-        Ok(Some(self.deps.db.enqueue_git(request).await?.id))
+        Ok(GitEnrollOutcome::Enqueued(
+            self.deps.db.enqueue_git(request).await?.id,
+        ))
     }
 
     async fn enroll_pr(
@@ -1100,7 +1181,7 @@ impl Controller {
         run: &RunRow,
         profile: &TargetProfile,
         request: GitEnqueue,
-    ) -> Result<Option<i64>> {
+    ) -> Result<GitEnrollOutcome> {
         enroll_pr_with_bounds(
             &self.deps.config,
             &self.deps.db,
@@ -1449,13 +1530,55 @@ impl Controller {
                 {
                     return Ok(recovered);
                 }
-                let id = self.enroll_git(&run, head, true).await?.context(
-                    "Controller policy requires human intervention. Check the Land Queue.",
-                )?;
+                let id = self
+                    .enroll_git_outcome(&run, head, true)
+                    .await?
+                    .require_enqueued()?;
                 Ok(json!({"status":"queued","id":id,"head":head,"pr_url":run.pr_url}))
             }
             (PaseoPrTargetMode::PersonOnlyApproval, "merge_pr") => {
                 self.approve_and_enqueue_pr(&run, &profile, head).await
+            }
+            (_, "retry_pr_review") => {
+                let url = run
+                    .pr_url
+                    .as_deref()
+                    .context("Use the original run with an existing PR")?;
+                let pr_ref = pr_for_repository(url, &profile.repository)?;
+                let repo = pr_ref.repo().path().as_str();
+                let number = pr_ref.number();
+                let _guard = self
+                    .draft_edit_locks
+                    .lock((repo.to_ascii_lowercase(), number))
+                    .await;
+                self.require_pr_not_closing(&run, &pr_ref).await?;
+                let pr = self
+                    .deps
+                    .github
+                    .inspect_pr_for_landing(repo, number)
+                    .await?;
+                ensure!(
+                    pr.state == PullRequestState::Open
+                        && pr.number == number
+                        && pr.url == url
+                        && pr.head_ref_oid == head,
+                    "PR is closed or head changed from `{head}`. Queue a fresh read-only review for the new head."
+                );
+                let observer = origin.map(|o| order_up_db::paseo_threads::ResumeObserver {
+                    owner: o.owner,
+                    server_id: o.server_id,
+                    agent_id: o.conversation_agent_id,
+                });
+                self.deps
+                    .db
+                    .resume_readonly_pr_review(run, observer, MAX_READONLY_REVIEW_RESUMES)
+                    .await?;
+                Ok(json!({
+                    "status": "review_queued",
+                    "read_only": true,
+                    "head": head,
+                    "pr_url": pr.url
+                }))
             }
             (_, "publish_pr" | "resume_pr" | "verify_pr") => {
                 let url = run
@@ -1706,9 +1829,9 @@ impl Controller {
         );
 
         let id = self
-            .enroll_git(run, head, true)
+            .enroll_git_outcome(run, head, true)
             .await?
-            .context("Controller policy requires human intervention. Check the Land Queue.")?;
+            .require_enqueued()?;
         Ok(json!({
             "status": "queued",
             "id": id,
@@ -1744,7 +1867,10 @@ impl Controller {
                         let repo = pr_ref.repo().path().as_str();
                         let number = pr_ref.number();
                         let gh = match self.deps.github.inspect_pr_for_landing(repo, number).await {
-                            Ok(info) => (Some(info), "ok"),
+                            Ok(info) if info.number == number && info.url == url => {
+                                (Some(info), "ok")
+                            }
+                            Ok(_) => (None, "identity_mismatch"),
                             Err(_) => (None, "unavailable"),
                         };
                         let lq = self
@@ -1766,6 +1892,7 @@ impl Controller {
                             &run.target_id,
                             url,
                             branch,
+                            gh.0.as_ref(),
                         )?;
                         (gh.0, Some(pr_ref), lq, conflict, gh.1)
                     }
@@ -1855,7 +1982,7 @@ impl Controller {
             // Both actions must use a single snapshot of the current tracker issue.
             let recovery_check = tokio::sync::OnceCell::new();
             let resume_denial = self
-                .evaluate_resume_or_verify_pr_eligibility(
+                .evaluate_review_recovery_eligibility(
                     "resume_pr",
                     &run,
                     prof,
@@ -1882,7 +2009,7 @@ impl Controller {
             };
 
             let verify_denial = self
-                .evaluate_resume_or_verify_pr_eligibility(
+                .evaluate_review_recovery_eligibility(
                     "verify_pr",
                     &run,
                     prof,
@@ -1901,6 +2028,31 @@ impl Controller {
                 None => permitted_actions.push("verify_pr"),
                 Some(denial) => {
                     denied_actions.insert("verify_pr".to_owned(), denial.to_json());
+                }
+            }
+
+            if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(PR_REVIEW_TASK) {
+                let denial = self
+                    .evaluate_review_recovery_eligibility(
+                        "retry_pr_review",
+                        &run,
+                        prof,
+                        owner,
+                        pr_meta.as_ref(),
+                        pr_ref_parsed.as_ref(),
+                        github_status,
+                        false,
+                        paused,
+                        pending_branch_update,
+                        pending_pr_close,
+                        &recovery_check,
+                    )
+                    .await;
+                match denial {
+                    None => permitted_actions.push("retry_pr_review"),
+                    Some(detail) => {
+                        denied_actions.insert("retry_pr_review".to_owned(), detail.to_json());
+                    }
                 }
             }
 
@@ -2125,7 +2277,7 @@ impl Controller {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn evaluate_resume_or_verify_pr_eligibility(
+    async fn evaluate_review_recovery_eligibility(
         &self,
         action: &str,
         run: &RunRow,
@@ -2171,6 +2323,29 @@ impl Controller {
                 next_action: "refresh_pr_status",
             });
         };
+        if action == "retry_pr_review" {
+            // Standalone reviews can target a non-draft or a contributor branch.
+            if pr.state == PullRequestState::Open
+                && pr.number == pr_ref.number()
+                && pr.url == url
+                && pr.head_ref_oid == head
+                && self
+                    .deps
+                    .db
+                    .check_readonly_review_retry(run, MAX_READONLY_REVIEW_RESUMES)
+                    .await
+                    .is_ok()
+            {
+                return None;
+            }
+            return Some(PolicyDenialDetail {
+                code: "review_retry_ineligible",
+                bound: "run.pr_review".to_owned(),
+                reason: "An interrupted review on this exact open PR head with retry budget is required.".to_owned(),
+                required_actor: "operator",
+                next_action: "check_pr_status",
+            });
+        }
         if !live_pr_matches_run_head(pr, run, profile, url, pr_ref.number(), &head, true) {
             return Some(PolicyDenialDetail {
                 code: "draft_or_head_changed",
@@ -2796,6 +2971,7 @@ mod tests {
                 "demo",
                 "https://github.com/acme/demo/pull/7",
                 "order-up/demo",
+                None,
             )
         };
         let unavailable = order_up_core::OrderUpError::Database("private diagnostic".into());
@@ -3118,5 +3294,22 @@ mod tests {
             ),
             None
         );
+    }
+    #[test]
+    fn git_enroll_outcome_reports_exact_policy_bound_instead_of_land_queue_misdirection() {
+        let err = GitEnrollOutcome::HumanMergeRequired {
+            bound: "exclude_paths".to_owned(),
+            reason: "Auto-merge skipped [exclude_paths]: touches `migrations/001.sql`.".to_owned(),
+        }
+        .require_enqueued()
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("exclude_paths"), "{err}");
+        assert!(err.contains("required_actor=human_owner"), "{err}");
+        assert!(
+            err.contains("next_action=merge_manually_on_github"),
+            "{err}"
+        );
+        assert!(!err.contains("Check the Land Queue"), "{err}");
     }
 }

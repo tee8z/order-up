@@ -10,6 +10,7 @@
 use order_up_adapters::github::{LandingPrInfo, PullRequestState};
 use order_up_core::forge::PrRef;
 use order_up_core::lessons::ORDER_UP_BRANCH_PREFIX;
+use order_up_core::model::RunRow;
 
 /// Appended to every rejection so the assistant knows the supported fallback.
 pub const FRESH_RUN_HINT: &str =
@@ -81,6 +82,34 @@ pub fn check_revisable_pr(
     Ok(())
 }
 
+/// Only explicit revision requests can reuse a completed draft. Prefer the
+/// ready owner over older observers so the audit link identifies the exact
+/// exception. A second matching writer still conflicts.
+pub(crate) fn prior_completed_draft_run<'a>(
+    runs: &'a [RunRow],
+    target_id: &str,
+    pr_url: &str,
+    info: &LandingPrInfo,
+) -> Option<&'a RunRow> {
+    if PrRef::parse_github_pr(pr_url)?.number() != info.number
+        || normalize_pr_url(&info.url) != normalize_pr_url(pr_url)
+    {
+        return None;
+    }
+    runs.iter()
+        .filter(|r| {
+            (r.stage == "pr_open" || (r.stage == "ready" && info.is_draft))
+                && order_up_db::controller_store::matches_published_pr(
+                    r,
+                    target_id,
+                    pr_url,
+                    &info.head_ref_name,
+                    &info.head_ref_oid,
+                )
+        })
+        .max_by_key(|r| (r.stage == "ready", &r.created, &r.id))
+}
+
 /// Coder prompt section for a `pr-revise` run.
 pub fn format_revise_prompt_section(
     pr_number: u64,
@@ -92,7 +121,8 @@ pub fn format_revise_prompt_section(
     let start = if is_remote {
         format!(
             "Check out branch `{head_branch}` and confirm its head is `{pr_head}` before editing. \
-             Push your new commits to the same branch `{head_branch}` (for `buzz-job-git`, pass `--pr {pr_number}` to status, checkout and publish). \
+             Push your new commits to the same branch `{head_branch}` (for `buzz-job-git`, pass `--pr {pr_number}` to status, checkout and publish; \
+             if you need a follow-up commit in this same job after publishing, check out into a fresh directory such as `buzz-job-git checkout work-2 --pr {pr_number}`). \
              Report that branch in your result."
         )
     } else {
@@ -268,10 +298,15 @@ mod tests {
     }
 
     #[test]
-    fn pr_open_and_review_runs_do_not_block_a_revision() {
+    fn pr_open_ready_and_review_runs_do_not_block_a_revision_and_preserve_audit_link() {
         let mut opener = run("opener", "pr_open");
         opener.pr_url = Some(URL.to_owned());
         opener.published_branch = Some(BRANCH.to_owned());
+        let mut ready_draft = run("ready-draft", "ready");
+        ready_draft.pr_url = Some(URL.to_owned());
+        ready_draft.published_branch = Some(BRANCH.to_owned());
+        ready_draft.head = Some(HEAD.to_owned());
+        ready_draft.published_head = Some(HEAD.to_owned());
         let mut review = run("review", "reviewing");
         review.pr_url = Some(URL.to_owned());
         review.task_spec = Some(
@@ -280,7 +315,42 @@ mod tests {
         );
         let mut done = run("done", "done");
         done.pr_url = Some(URL.to_owned());
-        assert_eq!(owner(&[opener, review, done], None), None);
+
+        // Regression for completed drafts in `ready` (#1190 / #63): must allow revision
+        // without cancelling the completed run and locate the prior run for audit linkage.
+        let audit_runs = [opener, ready_draft, review, done];
+        let prior = prior_completed_draft_run(&audit_runs, "app", URL, &info())
+            .expect("completed ready run should be linked for audit trail");
+        assert_eq!(owner(&audit_runs, Some(&prior.id)), None);
+        assert_eq!(owner(&audit_runs, None), Some("ready-draft"));
+        assert_eq!(prior.id, "ready-draft");
+        assert_eq!(prior.stage, "ready");
+    }
+
+    #[test]
+    fn ready_owner_requires_exact_live_draft_publication_evidence() {
+        let mut ready = run("unpublished", "ready");
+        ready.pr_url = Some(URL.into());
+        ready.published_branch = Some(BRANCH.into());
+        ready.head = Some(HEAD.into());
+        for published in [
+            None,
+            Some(""),
+            Some("invalid"),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ] {
+            ready.published_head = published.map(str::to_owned);
+            let rows = [ready.clone()];
+            assert!(prior_completed_draft_run(&rows, "app", URL, &info()).is_none());
+            assert_eq!(owner(&rows, None), Some("unpublished"));
+        }
+        ready.published_head = ready.head.clone();
+        let mut live = info();
+        live.is_draft = false;
+        assert!(prior_completed_draft_run(&[ready.clone()], "app", URL, &live).is_none());
+        ready.pr_url = None;
+        ready.published_branch = Some("order-up/other".into());
+        assert_eq!(owner(&[ready], None), None);
     }
 
     #[test]

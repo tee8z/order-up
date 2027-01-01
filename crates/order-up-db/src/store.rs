@@ -2875,6 +2875,21 @@ impl OrderUpReadStore {
         .map_err(db_err)
     }
 
+    /// Read the original session independently of the recent usage page.
+    /// Only a successful lookup can establish that the row is absent.
+    pub async fn session_usage_by_id(
+        &self,
+        conn: &mut SqliteConnection,
+        id: &str,
+    ) -> Result<Option<order_up_core::usage::SessionUsageRecord>> {
+        let row = sqlx::query("SELECT * FROM session_usage WHERE id = ?")
+            .bind(id)
+            .fetch_optional(conn)
+            .await
+            .map_err(db_err)?;
+        row.as_ref().map(session_usage_from_row).transpose()
+    }
+
     /// Reads per-session usage rows from `session_usage` (empty on pre-0012 databases).
     pub async fn list_session_usage(
         &self,

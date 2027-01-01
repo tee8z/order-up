@@ -370,6 +370,13 @@ pub fn verdict_schema_for_review_with_disputes(
         }
     });
 
+    schema["properties"]["escalation_reason"] = json!({
+        "anyOf": [
+            {"type": "string", "minLength": 1, "maxLength": 600},
+            {"type": "null"}
+        ]
+    });
+
     if require_decisions_honored {
         schema["required"]
             .as_array_mut()
@@ -814,6 +821,24 @@ pub struct ReviewVerdict {
     pub efficiency: Option<ReviewEfficiency>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assumptions: Vec<Assumption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_reason: Option<String>,
+}
+
+impl ReviewVerdict {
+    /// Return a concrete, non-empty escalation explanation when present
+    /// (`escalation_reason`, falling back to `test_integrity.notes`).
+    pub fn escalation_detail(&self) -> Option<String> {
+        self.escalation_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let notes = self.test_integrity.notes.trim();
+                (!notes.is_empty()).then_some(notes)
+            })
+            .map(ToOwned::to_owned)
+    }
 }
 
 /// Validate a raw verdict value and compute the effective decision (`pass`,
@@ -882,6 +907,9 @@ pub fn evaluate_verdict_for_review_with_disputes(
     let raw_efficiency = core_raw
         .as_object_mut()
         .and_then(|obj| obj.remove("efficiency"));
+    let raw_escalation_reason = core_raw
+        .as_object_mut()
+        .and_then(|obj| obj.remove("escalation_reason"));
 
     let mut verdict: ReviewVerdict = serde_json::from_value(core_raw)
         .map_err(|err| AdapterError::malformed(format!("Invalid structured review: {err}")))?;
@@ -920,6 +948,11 @@ pub fn evaluate_verdict_for_review_with_disputes(
         verdict.assumptions = parse_assumptions(&items);
     }
     verdict.efficiency = raw_efficiency.as_ref().and_then(parse_advisory_efficiency);
+    verdict.escalation_reason = raw_escalation_reason
+        .as_ref()
+        .and_then(Value::as_str)
+        .map(|s| order_up_core::review_disputes::sanitize_untrusted_text(s, 600))
+        .filter(|s| !s.is_empty());
 
     let mut escalate = false;
     if browser_criteria.is_empty() {
@@ -5424,7 +5457,7 @@ impl Paseo for PaseoCliClient {
                     "{REVIEW_INTERRUPTED}missing verdict and reviewer identity."
                 ))
             })?;
-        let logs = self.agent_logs(agent_id, 50).await.map_err(|err| {
+        let logs = self.agent_logs(agent_id, 200).await.map_err(|err| {
             if let AdapterError::Malformed { message } = err {
                 if message.starts_with(REVIEW_INTERRUPTED) {
                     AdapterError::malformed(message)
