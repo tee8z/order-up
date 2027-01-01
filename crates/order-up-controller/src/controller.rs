@@ -391,6 +391,8 @@ struct TickState {
     next_pr_watch: Option<Instant>,
     pr_watch_observations_tainted: bool,
     next_rollout_read: Option<Instant>,
+    next_pending_coder_cleanup: Option<Instant>,
+    pending_coder_cleanup_task: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
     next_pub_watch: Option<Instant>,
     next_metrics: Option<Instant>,
     next_cluster_metrics: Option<Instant>,
@@ -903,6 +905,8 @@ impl Controller {
                 next_pr_watch: None,
                 pr_watch_observations_tainted: false,
                 next_rollout_read: None,
+                next_pending_coder_cleanup: None,
+                pending_coder_cleanup_task: None,
                 next_pub_watch: None,
                 next_metrics: None,
                 next_cluster_metrics: None,
@@ -1667,6 +1671,9 @@ impl Controller {
             if let Some((ref sweep_cancel, _)) = st.worktree_hygiene_task {
                 sweep_cancel.cancel();
             }
+            if let Some((ref cleanup_cancel, _)) = st.pending_coder_cleanup_task {
+                cleanup_cancel.cancel();
+            }
             (
                 std::mem::take(&mut st.supervisor),
                 std::mem::take(&mut st.land_queue_tasks),
@@ -1739,6 +1746,11 @@ impl Controller {
         let quality_scorers_task = self.lock_tick_state().quality_scorers_task.take();
         if let Some((scorer_cancel, handle)) = quality_scorers_task {
             scorer_cancel.cancel();
+            let _ = handle.await;
+        }
+        let pending_coder_cleanup_task = self.lock_tick_state().pending_coder_cleanup_task.take();
+        if let Some((cleanup_cancel, handle)) = pending_coder_cleanup_task {
+            cleanup_cancel.cancel();
             let _ = handle.await;
         }
         self.worktree_hygiene.drain_post_merge().await;
@@ -2851,7 +2863,35 @@ impl Controller {
         }
 
         // 3. Reconcile pending coder cleanups.
-        self.reconcile_pending_coders().await;
+        // Run inline in deterministic tests; in production run as a single-flight
+        // background task so slow Paseo queries never stall heartbeats or board refreshes.
+        if inline_steps {
+            self.reconcile_pending_coders(&cancel).await;
+        } else {
+            let mut st = self.lock_tick_state();
+            if st
+                .pending_coder_cleanup_task
+                .as_ref()
+                .is_some_and(|(_, h)| h.is_finished())
+            {
+                st.pending_coder_cleanup_task = None;
+            }
+            if !self.is_shutting_down()
+                && st.pending_coder_cleanup_task.is_none()
+                && st
+                    .next_pending_coder_cleanup
+                    .is_none_or(|next| mono >= next)
+            {
+                st.next_pending_coder_cleanup = Some(mono + Duration::from_secs(15));
+                let cleanup_cancel = cancel.child_token();
+                let task_cancel = cleanup_cancel.clone();
+                let ctrl = self.clone();
+                let handle = tokio::spawn(async move {
+                    ctrl.reconcile_pending_coders(&task_cancel).await;
+                });
+                st.pending_coder_cleanup_task = Some((cleanup_cancel, handle));
+            }
+        }
 
         // 4. Rollout receipts (every 60s, or always on first tick).
         let should_collect_rollouts = {
@@ -3089,14 +3129,16 @@ impl Controller {
         // 8. Refresh stored workstreams board & announce newly-entering Needs You items.
         let should_refresh_board = {
             let mut st = self.lock_tick_state();
-            let due = st.next_board_refresh.is_none_or(|t| mono >= t);
+            let board_mono = Instant::now();
+            let due = st.next_board_refresh.is_none_or(|t| board_mono >= t);
             if due {
-                st.next_board_refresh = Some(mono + Duration::from_secs(60));
+                st.next_board_refresh = Some(board_mono + Duration::from_secs(60));
             }
             due
         };
         if should_refresh_board {
-            if let Err(err) = self.refresh_workstreams_board(now).await {
+            let board_now = self.deps.db.now();
+            if let Err(err) = self.refresh_workstreams_board(board_now).await {
                 tracing::warn!(
                     error = %err,
                     "order-up-controller: workstreams board refresh failed"
@@ -4069,11 +4111,14 @@ impl Controller {
         }
     }
 
-    async fn reconcile_pending_coders(&self) {
+    async fn reconcile_pending_coders(&self, cancel: &CancellationToken) {
         let Ok(rows) = self.deps.db.pending_coder_cleanups().await else {
             return;
         };
         for entry in rows {
+            if cancel.is_cancelled() {
+                break;
+            }
             if entry.manual != 0 {
                 continue;
             }
@@ -4175,7 +4220,10 @@ impl Controller {
                     if status == order_up_adapters::paseo::REPLY_UNREAD_STATUS {
                         continue;
                     }
-                    if status != "idle" && status != "error" {
+                    let is_stopped = status.eq_ignore_ascii_case("idle")
+                        || status.eq_ignore_ascii_case("error")
+                        || status.eq_ignore_ascii_case("closed");
+                    if !is_stopped {
                         let _ = self.deps.paseo.stop_agent(id).await;
                         continue;
                     }
@@ -4184,8 +4232,8 @@ impl Controller {
                     // if loop-recovery or coder-error handling already cleaned
                     // Paseo resources and deleted the checkout before transitioning
                     // to `needs_you`, avoid stopping or archiving the agent twice.
-                    // Because `status` is already `idle` or `error`, never call
-                    // `stop_agent` again here.
+                    // Because `status` is already `idle`, `error`, or `closed`, never
+                    // call `stop_agent` again here.
                     if let Some(ref cook_session) = cook {
                         if cook_session.path.exists() {
                             let _ = self.deps.paseo.archive_agent(id).await;

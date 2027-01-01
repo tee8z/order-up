@@ -1004,3 +1004,89 @@ test("OUOSS-53 TSX: Andon time pulse, 2px hairline split bar, progressive aging,
   );
   desktopRenderer.unmount();
 });
+
+test("CatchupBoard caps large buckets at 40 cards with Show more expansion and resetKey resets without unmount", () => {
+  const cards = Array.from({ length: 55 }, (_, i) => ({
+    key: `workstream:WS-${i}`,
+    bucket: "ready_to_check",
+    priority: 1,
+    containerKey: "proj:order-up",
+    containerLabel: "order-up",
+    actor: { name: "Order Up", kind: "station" },
+    title: `Workstream ${i}`,
+    subtitle: null,
+    context: `WS-${i}`,
+    statusLine: "PR open",
+    statusTone: "warning",
+    receipt: "Awaiting review.",
+    receiptSource: "status",
+    activityMs: NOW - i * 60_000,
+    workStartedAtMs: null,
+    waitingSinceMs: NOW - i * 60_000,
+    ageText: "5m ago",
+    unseen: true,
+    canCheck: true,
+    checkedAtMs: null,
+    agentId: null,
+    runId: `run-${i}`,
+    issueRef: `WS-${i}`,
+    issueId: null,
+    prUrl: null,
+    artifactUrl: null,
+    action: null,
+    passHead: null,
+    hasHistory: true,
+  }));
+  const model = {
+    cards,
+    byBucket: { needs_you: [], ready_to_check: cards, in_progress: [], done_today: [] },
+    counts: { needs_you: 0, ready_to_check: 55, in_progress: 0, done_today: 0 },
+    catchupCount: 55,
+    unseenCount: 55,
+    hasPersonaActors: false,
+    nowMs: NOW,
+    stoppedCount: 0,
+    waitingCount: 55,
+    oldestWaiting: null,
+    stalledActiveCount: 0,
+  };
+  let resetKey = "now:0";
+  const renderer = createRenderer(() =>
+    React.createElement(CatchupBoard, {
+      model,
+      compact: false,
+      layout: "board",
+      c: COLORS,
+      callbacks: { section: "now" },
+      resetKey,
+    }),
+  );
+
+  let tree = renderer.render();
+  assert.equal(
+    collectNodes(tree, (n) => n.props?.testID?.startsWith("catchup-card-workstream:")).length,
+    40,
+    "Large buckets render 40 cards initially",
+  );
+  const showMoreBtn = collectNodes(tree, (n) => n.type === "Pressable").find((p) =>
+    nodeText(p).includes("Show 15 more (15 remaining)"),
+  );
+  assert.ok(showMoreBtn, "Show more button must render for remaining cards");
+  showMoreBtn.props.onPress();
+  tree = renderer.render();
+  assert.equal(
+    collectNodes(tree, (n) => n.props?.testID?.startsWith("catchup-card-workstream:")).length,
+    55,
+    "Clicking Show more reveals the remaining cards",
+  );
+
+  // Changing resetKey resets expansion state without unmounting CatchupBoard.
+  resetKey = "waiting:0";
+  tree = renderer.render();
+  assert.equal(
+    collectNodes(tree, (n) => n.props?.testID?.startsWith("catchup-card-workstream:")).length,
+    40,
+    "Changing resetKey resets the progressive bucket limit",
+  );
+  renderer.unmount();
+});

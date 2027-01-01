@@ -42138,6 +42138,68 @@ async fn local_cook_loop_recovery_needs_you_subsequent_tick_does_not_double_stop
 }
 
 #[tokio::test]
+async fn reconcile_pending_coders_completes_closed_agent_without_repeating_stop() {
+    let h = setup_harness_with_config(
+        CoderBehavior::AddFeatureAndTest,
+        MockVerifier::new(true),
+        None,
+        1,
+        1,
+        0,
+        |cfg| {
+            cfg.loop_guard = order_up_controller::LoopGuardPolicy {
+                mode: order_up_controller::LoopGuardMode::Recover,
+                max_repeated_tool_errors: 3,
+                ..order_up_controller::LoopGuardPolicy::default()
+            };
+            cfg.recovery_policy.max_auto_recoveries = 0;
+        },
+    )
+    .await;
+    h.paseo.isolate_with_cleanup_tracking(&h.state_dir);
+
+    *h.paseo.coder_status_override.lock().unwrap() = Some("running".to_owned());
+    *h.paseo.agent_log_items.lock().unwrap() = repeating_error_log_items(3);
+
+    let id = enqueue_managed_local_cook_run(&h, "Closed agent pending cleanup").await;
+
+    // Tick 1: queued -> coding (attempt 1 launched).
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+
+    // Tick 2: loop detected -> stops coder and queues a `pending_coder_cleanup` row.
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    let run = h.db.read_handle().run_by_id(&id).await.unwrap().unwrap();
+    assert_eq!(run.stage, "needs_you", "{}", run.summary);
+    assert_eq!(h.paseo.stopped_agents.lock().unwrap().len(), 1);
+    assert_eq!(h.db.pending_coder_cleanups().await.unwrap().len(), 1);
+
+    // Simulate Paseo reporting the agent as `closed` (already terminated).
+    // Tick 3 must complete the pending cleanup row without calling `stop_agent` again.
+    *h.paseo.coder_status_override.lock().unwrap() = Some("closed".to_owned());
+    h.controller
+        .run_tick(CancellationToken::new(), true)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        h.paseo.stopped_agents.lock().unwrap().len(),
+        1,
+        "closed agent must not be repeatedly stopped on subsequent reconciliation ticks"
+    );
+    assert!(
+        h.db.pending_coder_cleanups().await.unwrap().is_empty(),
+        "reconciliation must complete pending coder cleanup rows for closed agents"
+    );
+    close_writer(h.writer).await;
+}
+
+#[tokio::test]
 async fn local_cook_review_cancellation_delayed_archive_does_not_repeat_stop_agent() {
     let review_started = Arc::new(tokio::sync::Notify::new());
     let review_release = Arc::new(tokio::sync::Notify::new());

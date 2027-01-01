@@ -71,6 +71,22 @@ export function useMemo(factory, deps) {
   return value;
 }
 
+export function useCallback(fn, deps) {
+  return useMemo(() => fn, deps);
+}
+
+export function useDeferredValue(value) {
+  return value;
+}
+
+export function useTransition() {
+  return [false, (fn) => fn()];
+}
+
+export function memo(component) {
+  return component;
+}
+
 export function useRef(initial) {
   const idx = currentHookIndex++;
   if (!(idx in currentHookStates)) {
@@ -101,6 +117,8 @@ export function useEffect(effect, deps) {
   }
 }
 
+export const useLayoutEffect = useEffect;
+
 export function useSyncExternalStore(subscribe, getSnapshot) {
   const idx = currentHookIndex++;
   const states = currentHookStates;
@@ -130,10 +148,15 @@ export function createElement(type, props, ...children) {
 export default {
   Fragment,
   createElement,
+  memo,
   useState,
   useMemo,
+  useCallback,
+  useDeferredValue,
+  useTransition,
   useRef,
   useEffect,
+  useLayoutEffect: useEffect,
   useSyncExternalStore,
   __beginRender,
   __flushEffects,
