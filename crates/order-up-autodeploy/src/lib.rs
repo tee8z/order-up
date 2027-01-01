@@ -25,6 +25,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use order_up_gate::rollout::RolloutGuard;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -162,6 +163,9 @@ pub struct State {
     pub last_attempt: Option<AttemptRecord>,
     #[serde(default)]
     pub waiting: Option<WaitingRecord>,
+    /// Automatic restart attempts deferred specifically by standalone checks.
+    #[serde(default)]
+    pub verification_deferrals: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -347,13 +351,33 @@ impl AutoDeployer {
         }
     }
 
-    async fn check_quiescent(&self) -> std::result::Result<(), DeployError> {
-        if self.opts.skip_controller {
-            return Ok(());
-        }
+    /// Keep the returned guard alive through restart, health and automatic rollback.
+    /// A busy controller defers this attempt immediately to the normal timer.
+    async fn admit_switchover(
+        &mut self,
+        force_rollback: bool,
+    ) -> std::result::Result<Option<RolloutGuard>, DeployError> {
         let db = resolve_runs_db_path(&self.opts.home);
+        let guard = if self.opts.server_enabled {
+            let lock = RolloutGuard::switchover(&self.opts.home).map_err(|e| {
+                DeployError::Wait(format!("cannot coordinate PR verification: {e}"))
+            })?;
+            let Some(lock) = lock else {
+                self.state.verification_deferrals =
+                    self.state.verification_deferrals.saturating_add(1);
+                return Err(DeployError::Wait(
+                    "standalone PR verification or cleanup in progress".into(),
+                ));
+            };
+            Some(lock)
+        } else {
+            None
+        };
+        if self.opts.skip_controller || force_rollback {
+            return Ok(guard);
+        }
         match query_busy_runs(&db).await {
-            Ok(busy) if busy.is_empty() => Ok(()),
+            Ok(busy) if busy.is_empty() => Ok(guard),
             Ok(busy) => Err(DeployError::Wait(format!(
                 "{} active run(s)/land job(s) in progress ({})",
                 busy.len(),
@@ -604,11 +628,12 @@ impl AutoDeployer {
     }
 
     async fn apply_release(
-        &self,
+        &mut self,
         work_dir: &Path,
         server_path: Option<&Path>,
         board_path: Option<&Path>,
     ) -> std::result::Result<(), DeployError> {
+        let _rollout = self.admit_switchover(false).await?;
         let last_good = self.backups_dir().join("last-good");
         let staging_backup = self.backups_dir().join("staging");
         self.snapshot_backup(&staging_backup)
@@ -800,7 +825,6 @@ impl AutoDeployer {
                 None
             };
 
-            self.check_quiescent().await?;
             self.apply_release(tmp.path(), server_path.as_deref(), board_path.as_deref())
                 .await?;
             Ok((server_path, board_path))
@@ -924,9 +948,10 @@ impl AutoDeployer {
         if !last_good.join("meta.json").is_file() {
             bail!("no previous generation available to roll back to");
         }
-        if !force && let Err(DeployError::Wait(reason)) = self.check_quiescent().await {
-            bail!("rollback deferred ({reason}); pass --force to override");
-        }
+        let _rollout = self
+            .admit_switchover(force)
+            .await
+            .context("rollback deferred")?;
         let rolled_rev = self
             .state
             .deployed
@@ -966,6 +991,9 @@ impl AutoDeployer {
             "previous": self.state.previous,
             "last_attempt": self.state.last_attempt,
             "waiting": self.state.waiting.as_ref().filter(|_| active.is_none()),
+            "verification_deferrals": self.state.verification_deferrals,
+            "waiting_secs": self.state.waiting.as_ref().filter(|_| active.is_none())
+                .map(|waiting| Self::now_secs().saturating_sub(waiting.since)),
             "active": active,
             "current_server": current_server,
             "current_board": current_board,
@@ -1001,8 +1029,9 @@ impl AutoDeployer {
             out.push_str(&format!("active: {active}\n"));
         } else if let Some(ref w) = self.state.waiting {
             out.push_str(&format!(
-                "waiting: {} ({})\n",
+                "waiting: {} ({}s, {})\n",
                 &w.revision[..12.min(w.revision.len())],
+                Self::now_secs().saturating_sub(w.since),
                 w.reason
             ));
         }
@@ -1471,6 +1500,9 @@ fn last_lines(stderr: &str, stdout: &str, max_lines: usize) -> String {
 }
 
 #[cfg(test)]
+mod rollout_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1742,9 +1774,9 @@ done
         let mut opts = Options::with_defaults(tmp.path().to_path_buf());
         opts.state_dir = tmp.path().join("state");
         opts.skip_controller = false;
-        let deployer = AutoDeployer::new(opts).unwrap();
+        let mut deployer = AutoDeployer::new(opts).unwrap();
 
-        match deployer.check_quiescent().await {
+        match deployer.admit_switchover(false).await {
             Err(DeployError::Wait(msg)) => {
                 assert!(
                     msg.contains("land-queue:7(example/order-up#156:verifying)"),
@@ -1766,7 +1798,7 @@ done
             .unwrap();
         pool.close().await;
 
-        assert!(deployer.check_quiescent().await.is_ok());
+        assert!(deployer.admit_switchover(false).await.is_ok());
     }
 
     #[tokio::test]
