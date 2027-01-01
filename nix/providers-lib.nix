@@ -72,6 +72,7 @@ let
         family = "openai";
         modelFamilies = { };
         catalog = false;
+        dataTier = null;
         proxyHosts = defaultProxyHosts.codex;
         localProxyPort = null;
         credentialFile = null;
@@ -96,6 +97,7 @@ let
         family = "anthropic";
         modelFamilies = { };
         catalog = false;
+        dataTier = null;
         proxyHosts = defaultProxyHosts.claude;
         localProxyPort = null;
         credentialFile = "claude-setup-token";
@@ -142,7 +144,8 @@ let
         && (providers.${name}.advisorModel or null) == null
         && (providers.${name}.review or null) == null
         && (providers.${name}.recon or null) == null
-        && (providers.${name}.advisor or null) == null;
+        && (providers.${name}.advisor or null) == null
+        && (providers.${name}.dataTier or null) == null;
     in
     names != [ ] && !hasModelTierPolicies && lib.all isLegacyEntry names;
 

@@ -306,6 +306,7 @@ fn select_discovery_actor(
     }
     for provider in &configured_recon {
         if !enrolled.contains(provider)
+            || !policy.is_enrolled(provider)
             || disabled.contains(provider.as_str())
             || cooldowns.contains(provider)
             || !available.contains(provider)
@@ -343,6 +344,7 @@ fn select_discovery_actor(
     }
     for provider in &candidate_order {
         if !enrolled.contains(provider)
+            || !policy.is_enrolled(provider)
             || disabled.contains(provider.as_str())
             || cooldowns.contains(provider)
             || !available.contains(provider)
@@ -999,7 +1001,7 @@ impl Controller {
     ) -> Result<Vec<Proposal>> {
         let cfg = &self.deps.config;
         let db = &self.deps.db;
-        let policy = cfg.load_agent_policy();
+        let policy = cfg.load_agent_policy().for_data_tier(profile.data_tier);
         let prefs = policy.effective_preferences_typed(
             db.setting_typed(&order_up_core::settings::AGENTS)
                 .await?
@@ -1958,5 +1960,66 @@ mod tests {
             2,
             "every cancelled discovery shard must archive its Paseo agent"
         );
+    }
+
+    #[test]
+    fn select_discovery_actor_skips_public_only_configured_recon_on_private_target() {
+        use crate::config::{AgentPolicyDefaults, ProviderSpec};
+        use order_up_core::config::DataTier;
+
+        let live: Vec<ProviderInfo> = serde_json::from_value(json!([
+            {"provider": "kitchen-grok", "available": true},
+            {"provider": "kitchen-maple", "available": true}
+        ]))
+        .unwrap();
+        let policy = AgentPolicy {
+            default_order: vec!["kitchen-grok".into(), "kitchen-maple".into()],
+            enrolled: vec!["kitchen-grok".into(), "kitchen-maple".into()],
+            defaults: Some(AgentPolicyDefaults {
+                coder: vec!["kitchen-grok".into(), "kitchen-maple".into()],
+                recon: vec!["kitchen-grok".into(), "kitchen-maple".into()],
+                ..Default::default()
+            }),
+            providers: BTreeMap::from([
+                (
+                    "kitchen-grok".into(),
+                    ProviderSpec {
+                        adapter: Some("grok".into()),
+                        models: vec!["grok-4.6".into()],
+                        review_model: Some("grok-4.6".into()),
+                        recon_model: Some("grok-4.6".into()),
+                        family: Some("x-ai".into()),
+                        max_data_tier: Some(DataTier::Public),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "kitchen-maple".into(),
+                    ProviderSpec {
+                        adapter: Some("opencode".into()),
+                        models: vec!["maple/deepseek-v4-1-flash-1214".into()],
+                        review_model: Some("maple/deepseek-v4-1-flash-1214".into()),
+                        recon_model: Some("maple/deepseek-v4-1-flash-1214".into()),
+                        family: Some("deepseek".into()),
+                        max_data_tier: Some(DataTier::Confidential),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+
+        let public_policy = policy.for_data_tier(DataTier::Public);
+        let public_prefs = public_policy.effective_preferences(None);
+        let (pub_provider, _, _) =
+            select_discovery_actor(&public_policy, &public_prefs, &live, &BTreeMap::new()).unwrap();
+        assert_eq!(pub_provider, "kitchen-grok");
+
+        let private_policy = policy.for_data_tier(DataTier::Private);
+        let private_prefs = private_policy.effective_preferences(None);
+        let (priv_provider, _, _) =
+            select_discovery_actor(&private_policy, &private_prefs, &live, &BTreeMap::new())
+                .unwrap();
+        assert_eq!(priv_provider, "kitchen-maple");
     }
 }

@@ -948,7 +948,10 @@ impl Controller {
             .approvers
             .remove(name)
             .context("Missing agent approver")?;
-        let policy = self.deps.config.load_agent_policy();
+        let policy = self
+            .deps
+            .config
+            .load_agent_policy_for_target(&run.target_id);
         ensure!(
             policy.is_enrolled(&definition.provider)
                 && policy.is_valid_model_choice(&definition.provider, &definition.model)

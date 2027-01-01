@@ -156,6 +156,18 @@ let
           slug.
         '';
       };
+      dataTier = lib.mkOption {
+        type = lib.types.nullOr (lib.types.enum [ "public" "private" "confidential" ]);
+        default = null;
+        description = ''
+          Optional maximum target data sensitivity tier this provider's
+          subscription terms are cleared for (`"public"`, `"private"`, or
+          `"confidential"`). Emitted as `max_data_tier` in `agents.toml` so the
+          controller blocks lower-tier subscriptions from higher-sensitivity
+          targets across coding, review, specialist fan-out, tie-breaker,
+          advisor, and recon roles.
+        '';
+      };
       proxyHosts = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default =

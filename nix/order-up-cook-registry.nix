@@ -97,6 +97,8 @@ let
       model_families = spec.modelFamilies;
     } // lib.optionalAttrs spec.catalog {
       catalog = true;
+    } // lib.optionalAttrs ((spec.dataTier or null) != null) {
+      max_data_tier = spec.dataTier;
     } // lib.optionalAttrs (spec.reconModel != null) {
       recon_model = spec.reconModel;
     } // lib.optionalAttrs (spec.advisorModel != null) {

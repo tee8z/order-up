@@ -422,6 +422,44 @@ impl ActionsCheckGate {
     }
 }
 
+/// Ordered repository data sensitivity tier used to correlate target repos
+/// with provider subscription terms (`public < private < confidential`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum DataTier {
+    /// Public / open-source repositories where broad consumer model terms are acceptable.
+    Public,
+    /// Private repositories (default fail-closed tier when omitted from `projects.toml`).
+    #[default]
+    Private,
+    /// Customer/partner confidential or regulated repositories requiring TEE or verified Enterprise/ZDR terms.
+    Confidential,
+}
+
+impl DataTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Private => "private",
+            Self::Confidential => "confidential",
+        }
+    }
+
+    /// Returns `true` when a provider cleared up to `self` may handle a target
+    /// classified at `required`.
+    pub const fn allows(self, required: Self) -> bool {
+        (self as u8) >= (required as u8)
+    }
+}
+
+impl std::fmt::Display for DataTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 const fn default_auto_open_pr() -> bool {
     true
 }
@@ -489,6 +527,10 @@ pub struct TargetProfile {
     /// Disabled by default; never auto-merges or triggers production rollbacks.
     #[serde(default)]
     pub post_staging_revert: PostStagingRevertConfig,
+    /// Data sensitivity tier for correlating targets with provider subscription
+    /// terms (`public` < `private` < `confidential`; defaults fail-closed to `private`).
+    #[serde(default)]
+    pub data_tier: DataTier,
 }
 
 const fn default_post_staging_revert_max_age_hours() -> u32 {

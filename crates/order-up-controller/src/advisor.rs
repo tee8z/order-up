@@ -2099,6 +2099,7 @@ mod tests {
                 ..Default::default()
             }),
             review_fanout: None,
+            active_data_tier: None,
         };
 
         let avail: BTreeSet<String> = ["claude", "codex"].into_iter().map(str::to_owned).collect();
