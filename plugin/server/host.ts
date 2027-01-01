@@ -6,7 +6,7 @@ import {
 } from "../shared/host";
 import { orderUpWebUrl } from "../shared/builder-board";
 import { resolveBoardUrl } from "./builder-board";
-import { readLocalServerId } from "./paseo-threads";
+import { isHostedChatRepliesEnabled, readLocalServerId } from "./paseo-threads";
 import { orderUpGet } from "./order-up-http";
 
 const SUMMARY_TIMEOUT_MS = 1_500;
@@ -96,7 +96,11 @@ export async function readHostInfo(
 
   const embeddedInGhostKitchen = resolveEmbeddedInGhostKitchen(env);
 
-  return hostInfoSchema.parse({ alias, webUrl, boardUrl, fleetEnabled, embeddedInGhostKitchen });
+  return hostInfoSchema.parse({
+    alias, webUrl, boardUrl, fleetEnabled, embeddedInGhostKitchen,
+    ...(!embeddedInGhostKitchen && !isHostedChatRepliesEnabled(env) && env.ORDER_UP_PERSONAL_SUBSCRIPTIONS?.trim()
+      ? { personalAssistant: true } : {}),
+  });
 }
 
 export async function hostInfoHandler(): Promise<HostInfo> {
