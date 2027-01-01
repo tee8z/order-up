@@ -31,10 +31,11 @@ use order_up_adapters::github::{self, CreateDraftPrRequest, GitHub, PullRequestS
 use order_up_adapters::paseo::{
     coder_assumptions_with_status, coder_friction, coder_review_responses,
     evaluate_tie_breaker_verdict, evaluate_verdict_for_review_with_disputes,
-    extract_attempt_events, ordered_review_schema, provider_limit_notice, summarize_agent_logs,
-    tie_breaker_schema, verdict_schema_for_review_with_disputes, CoderResumeTarget,
-    FindSessionQuery, LaunchCoderRequest, LaunchReviewRequest, ObservedSession, Paseo,
-    ProviderFailure, ReviewFinding, FRICTION_FIELDS, REPLY_UNREAD_STATUS,
+    extract_attempt_events, ordered_review_schema, provider_limit_notice,
+    provider_turn_model_downgrade, summarize_agent_logs, tie_breaker_schema,
+    verdict_schema_for_review_with_disputes, CoderResumeTarget, FindSessionQuery,
+    LaunchCoderRequest, LaunchReviewRequest, ObservedSession, Paseo, ProviderFailure,
+    ReviewFinding, FRICTION_FIELDS, REPLY_UNREAD_STATUS,
 };
 use order_up_adapters::tracker::Tracker;
 use order_up_adapters::verifier::{
@@ -3677,12 +3678,32 @@ impl PipelineContext {
         }
     }
 
-    /// Read the tail of an idle coder's timeline for a provider usage-limit
-    /// banner (`provider_limit_notice`). A log read failure is not evidence of
-    /// a limit, so it keeps the normal idle path.
-    async fn idle_provider_limit(&self, run: &RunRow, agent_id: Uuid) -> Option<ProviderFailure> {
+    /// Read the tail of an idle coder's timeline for a provider usage-limit or
+    /// silent-model-downgrade banner (`provider_limit_notice`), or observed
+    /// timeline `modelVersion`/`model` metadata diverging from `requested_model`.
+    /// A log read failure is not evidence of a limit, so it keeps the normal idle path.
+    async fn idle_provider_limit(
+        &self,
+        run: &RunRow,
+        agent_id: Uuid,
+        requested_model: &str,
+    ) -> Option<ProviderFailure> {
         match self.paseo.agent_logs(agent_id, 20).await {
-            Ok(logs) => provider_limit_notice(&logs.items),
+            Ok(logs) => {
+                if let Some(failure) = provider_limit_notice(&logs.items) {
+                    return Some(failure);
+                }
+                if let Some(reason) = provider_turn_model_downgrade(requested_model, &logs.items) {
+                    tracing::warn!(
+                        run_id = %run.id,
+                        %agent_id,
+                        %reason,
+                        "idle coder timeline reported silent model downgrade"
+                    );
+                    return Some(ProviderFailure::ModelDowngrade);
+                }
+                None
+            }
             Err(err) => {
                 tracing::warn!(run_id = %run.id, %agent_id, %err, "could not read idle coder timeline for a provider limit notice");
                 None
@@ -6039,7 +6060,8 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         // half-edited checkout never reaches verification.
         // A remote coder that already reported a finished candidate keeps it.
         let idle_limit = if status == "idle" && remote_candidate.is_none() {
-            self.idle_provider_limit(run, agent_id).await
+            self.idle_provider_limit(run, agent_id, &session.model)
+                .await
         } else {
             None
         };
@@ -6085,8 +6107,19 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             };
             if let Some(failure) = provider_failure {
                 let policy = self.config.load_agent_policy();
-                let until =
-                    self.db.now().unix_timestamp() as f64 + (policy.cooldown_hours as f64) * 3600.0;
+                let cooldown_secs = match failure {
+                    // Silent upstream model downgrades are often transient burst
+                    // incidents; cool down briefly (15m, capped by policy) so
+                    // runs fail over immediately without sidelining the provider
+                    // for hours.
+                    ProviderFailure::ModelDowngrade => {
+                        ((policy.cooldown_hours as f64) * 3600.0).min(15.0 * 60.0)
+                    }
+                    ProviderFailure::Authentication | ProviderFailure::Quota => {
+                        (policy.cooldown_hours as f64) * 3600.0
+                    }
+                };
+                let until = self.db.now().unix_timestamp() as f64 + cooldown_secs;
                 self.db
                     .set_provider_cooldown(
                         session.provider.clone(),
