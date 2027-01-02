@@ -685,6 +685,8 @@ async fn prepare_hosted_review_job_bind_with(
             isolated: true,
         },
         env: BTreeMap::new(),
+        recovery: None,
+        checkpoint_source: None,
     });
     let nonce = match ctx.job_binds.register(bind) {
         Ok(nonce) => nonce,
@@ -4942,6 +4944,9 @@ impl PipelineContext {
         // Generalized local & cloud/Voltage checkpoint recovery for retries after
         // coder crash, cooldown, sandbox loss, timeout, or verification failure (`LAB-173`).
         let mut coder_resume_target: Option<CoderResumeTarget> = None;
+        let mut verified_checkpoint_source: Option<
+            order_up_adapters::buzz::DirectJobCheckpointSource,
+        > = None;
         if review_revision_note.is_empty() && land_conflict_note.is_empty() && run.attempt > 1 {
             if let Ok(Some(prior_cp)) = self
                 .db
@@ -4980,15 +4985,83 @@ impl PipelineContext {
                     )
                     .await
                     {
-                        Ok(outcome) => {
+                        Ok(mut outcome) => {
+                            if outcome.resume_target.is_some()
+                                && self.config.buzz.is_none()
+                                && self.config.runtime == order_up_core::config::RuntimeMode::Remote
+                            {
+                                if let Some(ref je) = self.config.job_events {
+                                    if je.uses_direct_sandbox_manager() {
+                                        let downgrade = if !je.sandbox_checkpoint_recovery {
+                                            Some(
+                                                "direct sandbox checkpoint recovery is disabled by job_events.sandbox_checkpoint_recovery"
+                                                    .to_owned(),
+                                            )
+                                        } else if revision.is_some() {
+                                            Some(
+                                                "direct sandbox checkpoint recovery is not used for PR revision runs"
+                                                    .to_owned(),
+                                            )
+                                        } else if outcome.verified_checkpoint_source.is_none()
+                                            || prior_cp.attempt < 1
+                                            || run.attempt != prior_cp.attempt + 1
+                                        {
+                                            Some(
+                                                "verified prior checkpoint proof does not match the immediate prior attempt"
+                                                    .to_owned(),
+                                            )
+                                        } else {
+                                            match crate::job_events::resolve_buzz_paseo_agent(
+                                                &self.config,
+                                                &actor.provider,
+                                            ) {
+                                                Ok((agent_pk, chan_id)) => {
+                                                    let target =
+                                                        outcome.resume_target.as_ref().unwrap();
+                                                    let chan_ok = matches!(
+                                                        (
+                                                            Uuid::parse_str(
+                                                                target.buzz_channel_id.trim(),
+                                                            ),
+                                                            Uuid::parse_str(chan_id.trim()),
+                                                        ),
+                                                        (Ok(a), Ok(b)) if a == b
+                                                    );
+                                                    if target.buzz_agent_pubkey != agent_pk
+                                                        || !chan_ok
+                                                    {
+                                                        Some(
+                                                            "verified checkpoint agent or channel does not match target direct job scope"
+                                                                .to_owned(),
+                                                        )
+                                                    } else {
+                                                        None
+                                                    }
+                                                }
+                                                Err(_) => Some(
+                                                    "could not resolve target direct job agent/channel to verify checkpoint scope"
+                                                        .to_owned(),
+                                                ),
+                                            }
+                                        };
+                                        if let Some(reason) = downgrade {
+                                            outcome.resume_target = None;
+                                            outcome.verified_checkpoint_source = None;
+                                            outcome.base.workspace_restored = false;
+                                            outcome.base.downgrade_reason = Some(reason);
+                                        }
+                                    }
+                                }
+                            }
                             coder_resume_target = outcome.resume_target.clone();
+                            verified_checkpoint_source = outcome.verified_checkpoint_source.clone();
                             let brief = crate::checkpoints::format_remote_recovery_brief(
                                 &outcome,
                                 &prior_events,
                             );
                             extra_context.push_str(&brief);
                             let status_label = if outcome.resume_target.is_some() {
-                                "buzz_s3_restored"
+                                "buzz_s3_recovery_requested"
                             } else if outcome.verified_remote_branch.is_some() {
                                 "remote_git_ref_restored"
                             } else {
@@ -5553,6 +5626,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     project.clone(),
                 );
                 let direct = je.uses_direct_sandbox_manager();
+                let mut is_direct_checkpoint_retry = false;
                 if direct {
                     if self.direct_sandbox_manager.is_none() {
                         bail!("job_events.sandbox_manager_url is set but direct sandbox manager client is unavailable");
@@ -5596,11 +5670,36 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     // has signed the real thread root and before it publishes the
                     // mention. A synthetic root would leave the job sandbox idle while
                     // the mention launched a second, unbound sandbox.
+                    // For an already-authorized, verified checkpoint resume with the
+                    // rollout gate enabled, pin the exact existing thread_root and
+                    // request `recovery: {"mode":"checkpoint"}`.
+                    let direct_recovery_target = coder_resume_target
+                        .as_ref()
+                        .zip(verified_checkpoint_source.as_ref())
+                        .filter(|(target, source)| {
+                            je.sandbox_checkpoint_recovery
+                                && revision.is_none()
+                                && target.buzz_agent_pubkey == agent_pubkey
+                                && matches!(
+                                    (
+                                        Uuid::parse_str(target.buzz_channel_id.trim()),
+                                        Uuid::parse_str(channel_id.trim()),
+                                    ),
+                                    (Ok(a), Ok(b)) if a == b
+                                )
+                                && source.session != session_uuid.to_string()
+                                && source.attempt == run.attempt.saturating_sub(1).to_string()
+                        });
+                    if let Some((target, _)) = direct_recovery_target {
+                        bind = bind.with_expected_thread_root(target.buzz_thread_root.clone());
+                    }
                     bind = bind.with_direct_start(order_up_adapters::buzz::DirectJobStartRequest {
                         developer,
                         agent_pubkey,
                         channel_id,
-                        thread_root: String::new(),
+                        thread_root: direct_recovery_target
+                            .map(|(target, _)| target.buzz_thread_root.clone())
+                            .unwrap_or_default(),
                         relay_url: (!je.relay_url.trim().is_empty()).then(|| je.relay_url.clone()),
                         auth_tag: None,
                         owner_pubkey: (!je.chat_owner_pubkey.trim().is_empty())
@@ -5645,7 +5744,12 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         } else {
                             BTreeMap::new()
                         },
+                        recovery: direct_recovery_target
+                            .map(|_| order_up_adapters::buzz::DirectJobRecovery::checkpoint()),
+                        checkpoint_source: direct_recovery_target
+                            .map(|(_, source)| source.clone()),
                     });
+                    is_direct_checkpoint_retry = direct_recovery_target.is_some();
                 }
                 let nonce = match self.job_binds.register(bind) {
                     Ok(nonce) => nonce,
@@ -5659,10 +5763,18 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         return Err(err.into());
                     }
                 };
-                prompt = format!(
-                    "{}\n{prompt}",
-                    order_up_adapters::buzz::format_job_bind_marker(&nonce)
-                );
+                prompt = if is_direct_checkpoint_retry {
+                    format!(
+                        "{}\n{}\n{prompt}",
+                        order_up_adapters::buzz::format_job_bind_marker(&nonce),
+                        order_up_adapters::buzz::JOB_CHECKPOINT_MARKER
+                    )
+                } else {
+                    format!(
+                        "{}\n{prompt}",
+                        order_up_adapters::buzz::format_job_bind_marker(&nonce)
+                    )
+                };
                 (Some(nonce), direct)
             } else {
                 (None, false)
@@ -16334,6 +16446,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             sandbox_manager_token_file: Some(tmp.path().join("mgr.tok")),
             ingest_url: Some("http://order-up:8741/api/v1/job-events".to_owned()),
             developer: Some("tee8z".to_owned()),
+            sandbox_checkpoint_recovery: false,
             isolated: true,
         };
         let cfg_file = tmp.path().join("controller.json");

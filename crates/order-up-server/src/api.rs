@@ -4374,7 +4374,7 @@ pub async fn query_intervals(
 /// `buzz-job-receiver bind` using the controller's own trusted scope metadata.
 pub async fn bind_job_thread(
     State(state): State<AppState>,
-    Json(req): Json<order_up_controller::BindThreadRequest>,
+    Json(req): Json<order_up_controller::BindThreadEndpointRequest>,
 ) -> Response {
     let Some(controller) = state.controller.as_ref() else {
         return (
@@ -4386,8 +4386,21 @@ pub async fn bind_job_thread(
         )
             .into_response();
     };
-    match controller.bind_job_thread(req).await {
-        Ok(()) => json_ok(serde_json::json!({ "ok": true })),
+    let result = match req {
+        order_up_controller::BindThreadEndpointRequest::ResolveCheckpoint(resolve_req) => {
+            controller
+                .resolve_checkpoint(&resolve_req)
+                .map(|thread_root| {
+                    json_ok(order_up_controller::ResolveCheckpointResponse { thread_root })
+                })
+        }
+        order_up_controller::BindThreadEndpointRequest::Bind(bind_req) => controller
+            .bind_job_thread(bind_req)
+            .await
+            .map(|()| json_ok(serde_json::json!({ "ok": true }))),
+    };
+    match result {
+        Ok(resp) => resp,
         Err(order_up_controller::JobBindError::NotConfigured) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({

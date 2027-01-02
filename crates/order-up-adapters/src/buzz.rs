@@ -37,6 +37,10 @@ pub const CODER_RESULT_FENCE: &str = "order-up-result";
 pub const REVIEW_RESULT_FENCE: &str = "order-up-review";
 pub const JOB_BIND_MARKER_PREFIX: &str = "<!-- order-up-bind:";
 pub const JOB_BIND_MARKER_SUFFIX: &str = " -->";
+/// Exact second-line marker emitted only on authorized, verified direct
+/// checkpoint recovery launches so hosted `buzz acp-bridge` knows to perform
+/// a `resolve_checkpoint` lookup before signing. Carries no routing authority.
+pub const JOB_CHECKPOINT_MARKER: &str = "<!-- order-up-checkpoint-v1 -->";
 pub const MAX_JOB_EVENT_LIFETIME_SECS: u64 = 24 * 60 * 60;
 const DEFAULT_JOB_EVENT_LIFETIME_SECS: u64 = 4 * 60 * 60;
 const DEFAULT_JOB_BIND_TIMEOUT_SECS: u64 = 60;
@@ -96,6 +100,12 @@ pub struct BuzzJobEventsConfig {
     /// Optional developer identifier sent to `POST /v1/jobs/start` (defaults to `ControllerConfig.owner`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub developer: Option<String>,
+    /// Opt-in rollout gate for sending `recovery: {"mode":"checkpoint"}` on
+    /// `POST /v1/jobs/start` for already-authorized verified Buzz S3 checkpoint
+    /// resumes on the same `(channel_id, thread_root)`. Defaults to `false` so
+    /// older `buzz-sandbox-reaper` deployments remain wire-compatible.
+    #[serde(default)]
+    pub sandbox_checkpoint_recovery: bool,
 }
 
 fn default_job_receiver_cli() -> PathBuf {
@@ -148,6 +158,13 @@ impl BuzzJobEventsConfig {
                     format!("Invalid job_events ingest_url: {ingest}"),
                 ));
             }
+        }
+
+        if self.sandbox_checkpoint_recovery && !self.uses_direct_sandbox_manager() {
+            return Err(AdapterError::refused(
+                None,
+                "job_events sandbox_checkpoint_recovery requires sandbox_manager_url",
+            ));
         }
 
         if let Some(ref manager_url) = self.sandbox_manager_url {
@@ -285,12 +302,21 @@ pub fn format_job_bind_marker(nonce: &str) -> String {
     format!("{JOB_BIND_MARKER_PREFIX}{nonce}{JOB_BIND_MARKER_SUFFIX}")
 }
 
-/// The bridge consumes a binding marker only at the start of the message.
-/// Keep the opaque first line intact when adding transport-specific context.
+/// The bridge consumes a binding marker only at the start of the message, and
+/// an optional checkpoint marker on line 2. Keep both opaque marker lines
+/// intact before the worker header when adding transport-specific context.
 pub(crate) fn with_worker_header(body: &str, header: &str) -> String {
     if body.starts_with(JOB_BIND_MARKER_PREFIX) {
         return match body.split_once('\n') {
-            Some((marker, rest)) => format!("{marker}\n{header}\n{rest}"),
+            Some((marker, rest)) => match rest.split_once('\n') {
+                Some((second, tail)) if second == JOB_CHECKPOINT_MARKER => {
+                    format!("{marker}\n{second}\n{header}\n{tail}")
+                }
+                None if rest == JOB_CHECKPOINT_MARKER => {
+                    format!("{marker}\n{rest}\n{header}")
+                }
+                _ => format!("{marker}\n{header}\n{rest}"),
+            },
             None => format!("{body}\n{header}"),
         };
     }
@@ -473,6 +499,124 @@ pub struct DirectJobEventsSpec {
     pub isolated: bool,
 }
 
+/// Recovery mode for resuming an ended job Sandbox on the same `(channel_id, thread_root)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DirectJobRecoveryMode {
+    Checkpoint,
+    Fresh,
+}
+
+/// Explicit recovery directive for `POST /v1/jobs/start` matching
+/// `buzz-sandbox-reaper`'s `DirectJobRecovery` contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectJobRecovery {
+    pub mode: DirectJobRecoveryMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_before: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unless_stopped: bool,
+}
+
+impl DirectJobRecovery {
+    /// Request checkpoint recovery of an ended job Sandbox on the same thread.
+    pub const fn checkpoint() -> Self {
+        Self {
+            mode: DirectJobRecoveryMode::Checkpoint,
+            ended_before: None,
+            unless_stopped: false,
+        }
+    }
+
+    /// Validate recovery directive invariants at the direct-job boundary.
+    pub fn validate(&self) -> AdapterResult<()> {
+        if let Some(ts) = self.ended_before {
+            if ts <= 0 {
+                return Err(AdapterError::refused(
+                    None,
+                    "direct job recovery ended_before must be a positive Unix timestamp",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Verified prior-attempt checkpoint identity carried alongside
+/// `recovery.mode = "checkpoint"` on `POST /v1/jobs/start`.
+///
+/// Keeps `job_events.scope` and telemetry bound to the new attempt while
+/// giving `buzz-sandbox-manager` the verified prior attempt proof to match
+/// against the tombstoned Sandbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectJobCheckpointSource {
+    pub session: String,
+    pub attempt: String,
+    pub checkpoint_key: String,
+}
+
+impl DirectJobCheckpointSource {
+    /// Validate prior-attempt proof against the new attempt's `job_events.scope`.
+    pub fn validate(&self, new_scope: &DirectJobScope) -> AdapterResult<()> {
+        if !is_valid_scope_id(&self.session) {
+            return Err(AdapterError::refused(
+                None,
+                "direct job checkpoint_source.session must be a valid scope identifier",
+            ));
+        }
+        if self.session == new_scope.session {
+            return Err(AdapterError::refused(
+                None,
+                "direct job checkpoint_source.session must differ from the new attempt session",
+            ));
+        }
+        let prior_attempt: u64 = self.attempt.parse().map_err(|_| {
+            AdapterError::refused(
+                None,
+                "direct job checkpoint_source.attempt must be a positive integer string",
+            )
+        })?;
+        if prior_attempt == 0 || self.attempt != prior_attempt.to_string() {
+            return Err(AdapterError::refused(
+                None,
+                "direct job checkpoint_source.attempt must be a canonical positive integer string",
+            ));
+        }
+        let new_attempt: u64 = new_scope.attempt.parse().map_err(|_| {
+            AdapterError::refused(
+                None,
+                "direct job scope.attempt must be a positive integer string for checkpoint recovery",
+            )
+        })?;
+        if new_scope.attempt != new_attempt.to_string()
+            || prior_attempt.checked_add(1) != Some(new_attempt)
+        {
+            return Err(AdapterError::refused(
+                None,
+                "direct job checkpoint recovery must target the immediate next attempt",
+            ));
+        }
+        let key = self.checkpoint_key.trim();
+        if key != self.checkpoint_key
+            || key.is_empty()
+            || key.len() > 512
+            || key == "missing"
+            || key == "unconfigured"
+            || key.starts_with('/')
+            || key.contains("..")
+            || key.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(AdapterError::refused(
+                None,
+                "direct job checkpoint_source.checkpoint_key is invalid",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Request body for `POST /v1/jobs/start` on `buzz-sandbox-manager`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectJobStartRequest {
@@ -489,6 +633,10 @@ pub struct DirectJobStartRequest {
     pub job_events: DirectJobEventsSpec,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<DirectJobRecovery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_source: Option<DirectJobCheckpointSource>,
 }
 
 /// Response body from `POST /v1/jobs/start`.
@@ -715,6 +863,34 @@ impl HttpDirectSandboxManagerClient {
                 "direct job start requires either (ingest_url + ingest_token) or (owner + grant)",
             ));
         }
+        if let Some(ref recovery) = req.recovery {
+            recovery.validate()?;
+            if req.job_events.read_only {
+                return Err(AdapterError::refused(
+                    None,
+                    "read-only review direct job must never request sandbox recovery",
+                ));
+            }
+            if recovery.mode == DirectJobRecoveryMode::Checkpoint {
+                let Some(ref source) = req.checkpoint_source else {
+                    return Err(AdapterError::refused(
+                        None,
+                        "checkpoint recovery direct job requires verified checkpoint_source",
+                    ));
+                };
+                source.validate(&req.job_events.scope)?;
+            } else if req.checkpoint_source.is_some() {
+                return Err(AdapterError::refused(
+                    None,
+                    "checkpoint_source is only permitted with recovery.mode=checkpoint",
+                ));
+            }
+        } else if req.checkpoint_source.is_some() {
+            return Err(AdapterError::refused(
+                None,
+                "checkpoint_source requires recovery.mode=checkpoint",
+            ));
+        }
         Ok(())
     }
 
@@ -778,8 +954,14 @@ impl HttpDirectSandboxManagerClient {
         }
         if !status.is_success() {
             let raw_body = String::from_utf8_lossy(&raw_bytes);
-            let reason = serde_json::from_str::<Value>(&raw_body)
-                .ok()
+            let parsed_err = serde_json::from_str::<Value>(&raw_body).ok();
+            let code = parsed_err
+                .as_ref()
+                .and_then(|v| v.get("code").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|c| !c.is_empty());
+            let reason = parsed_err
+                .as_ref()
                 .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned))
                 .unwrap_or_else(|| {
                     let trimmed = raw_body.trim();
@@ -789,16 +971,20 @@ impl HttpDirectSandboxManagerClient {
                         trimmed.chars().take(256).collect()
                     }
                 });
+            let detail = match code {
+                Some(code) => format!("{code}: {reason}"),
+                None => reason,
+            };
             if status.is_server_error() || status_code == 408 || status_code == 429 {
                 return Err(AdapterError::unavailable_status(
                     status_code,
                     None,
-                    format!("{operation} failed with HTTP {status_code}: {reason}"),
+                    format!("{operation} failed with HTTP {status_code}: {detail}"),
                 ));
             }
             return Err(AdapterError::refused(
                 Some(status_code),
-                format!("{operation} refused with HTTP {status_code}: {reason}"),
+                format!("{operation} refused with HTTP {status_code}: {detail}"),
             ));
         }
         serde_json::from_slice::<Resp>(&raw_bytes).map_err(|err| {
@@ -4864,6 +5050,7 @@ mod tests {
             sandbox_manager_token_file: None,
             ingest_url: None,
             developer: None,
+            sandbox_checkpoint_recovery: false,
         };
         assert!(base.validate().is_ok());
         assert!(!base.uses_direct_sandbox_manager());
@@ -4991,6 +5178,7 @@ mod tests {
             sandbox_manager_token_file: None,
             ingest_url: None,
             developer: None,
+            sandbox_checkpoint_recovery: false,
         };
         let cfg = BuzzConfig {
             cli_path: PathBuf::from("/usr/local/bin/buzz"),
@@ -5259,6 +5447,8 @@ mod tests {
                 isolated: true,
             },
             env: BTreeMap::new(),
+            recovery: None,
+            checkpoint_source: None,
         };
 
         let started = client.start_job(&req).await.unwrap();
@@ -5641,6 +5831,7 @@ mod tests {
             sandbox_manager_token_file: None,
             ingest_url: None,
             developer: None,
+            sandbox_checkpoint_recovery: false,
             isolated: true,
         };
         let channel_id = Uuid::new_v4().to_string();
@@ -5760,6 +5951,8 @@ mod tests {
                 isolated: true,
             },
             env: BTreeMap::new(),
+            recovery: None,
+            checkpoint_source: None,
         };
 
         // Positive: `sign_direct_job` sends ONLY the 9-field signing payload to
@@ -5879,5 +6072,279 @@ mod tests {
             runner.calls.lock().unwrap().is_empty(),
             "rejected sign_direct_job requests must never invoke buzz-job-receiver"
         );
+    }
+
+    #[tokio::test]
+    async fn direct_job_recovery_wire_contract_refusals_and_compatibility() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::Mutex;
+
+        // 1. Rollout flag defaults to false and fails closed without sandbox_manager_url.
+        let legacy_cfg: BuzzJobEventsConfig = serde_json::from_value(json!({
+            "sandbox_manager_url": "http://buzz-sandbox-manager:8081",
+            "sandbox_manager_token_file": "/run/secrets/token",
+            "ingest_url": "http://order-up:8741/api/v1/job-events"
+        }))
+        .unwrap();
+        assert!(!legacy_cfg.sandbox_checkpoint_recovery);
+        assert!(legacy_cfg.validate().is_ok());
+
+        let mut invalid_rollout = legacy_cfg.clone();
+        invalid_rollout.sandbox_manager_url = None;
+        invalid_rollout.sandbox_checkpoint_recovery = true;
+        assert!(invalid_rollout.validate().is_err());
+
+        // 2. Wire serialization matches Ghost Kitchen #313 and preserves older deployments.
+        assert_eq!(
+            serde_json::to_value(DirectJobRecovery::checkpoint()).unwrap(),
+            json!({"mode": "checkpoint"})
+        );
+        assert!(serde_json::from_value::<DirectJobRecovery>(json!({
+            "mode": "checkpoint",
+            "unknown_field": true
+        }))
+        .is_err());
+
+        let channel_id = Uuid::new_v4().to_string();
+        let thread_root = "c".repeat(64);
+        let base_req = DirectJobStartRequest {
+            developer: "dev".to_owned(),
+            agent_pubkey: "a".repeat(64),
+            channel_id: channel_id.clone(),
+            thread_root: thread_root.clone(),
+            relay_url: Some("wss://relay.example.com".to_owned()),
+            auth_tag: None,
+            owner_pubkey: Some("2".repeat(64)),
+            job_events: DirectJobEventsSpec {
+                owner: None,
+                grant: None,
+                scope: DirectJobScope {
+                    kitchen: "kitchen-1".to_owned(),
+                    run: "run-rec-1".to_owned(),
+                    session: "session-rec-1".to_owned(),
+                    attempt: "2".to_owned(),
+                    project: "ghost-kitchen".to_owned(),
+                },
+                repository: Some("voltagecloud/ghost-kitchen".to_owned()),
+                ingest_url: Some("http://order-up:8741/api/v1/job-events".to_owned()),
+                ingest_token: Some("scoped-token".to_owned()),
+                allow_open_revision: false,
+                revision: None,
+                read_only: false,
+                review_pr: None,
+                isolated: true,
+            },
+            env: BTreeMap::new(),
+            recovery: None,
+            checkpoint_source: None,
+        };
+        let wire_without = serde_json::to_value(&base_req).unwrap();
+        assert!(
+            wire_without.get("recovery").is_none(),
+            "normal new jobs must omit recovery for older buzz-sandbox-reaper compatibility"
+        );
+        assert!(
+            wire_without.get("checkpoint_source").is_none(),
+            "normal new jobs must omit checkpoint_source for older buzz-sandbox-reaper compatibility"
+        );
+
+        let valid_source = DirectJobCheckpointSource {
+            session: "session-rec-0".to_owned(),
+            attempt: "1".to_owned(),
+            checkpoint_key: "dev/gen1/11111111-2222-3333-4444-555555555555.tar.gz".to_owned(),
+        };
+        let mut recover_req = base_req.clone();
+        recover_req.recovery = Some(DirectJobRecovery::checkpoint());
+        recover_req.checkpoint_source = Some(valid_source.clone());
+        let wire_with = serde_json::to_value(&recover_req).unwrap();
+        assert_eq!(wire_with["recovery"], json!({"mode": "checkpoint"}));
+        assert_eq!(
+            wire_with["checkpoint_source"],
+            json!({
+                "session": "session-rec-0",
+                "attempt": "1",
+                "checkpoint_key": "dev/gen1/11111111-2222-3333-4444-555555555555.tar.gz"
+            })
+        );
+        assert!(serde_json::from_value::<DirectJobCheckpointSource>(json!({
+            "session": "session-rec-0",
+            "attempt": "1",
+            "checkpoint_key": "dev/gen1/cp.tar.gz",
+            "extra": true
+        }))
+        .is_err());
+
+        // 3. Validation fails closed on missing/invalid proof, read-only reviews, and bad ended_before.
+        let mut missing_source = recover_req.clone();
+        missing_source.checkpoint_source = None;
+        assert!(HttpDirectSandboxManagerClient::validate_start_request(&missing_source).is_err());
+
+        let mut source_without_recovery = base_req.clone();
+        source_without_recovery.checkpoint_source = Some(valid_source.clone());
+        assert!(
+            HttpDirectSandboxManagerClient::validate_start_request(&source_without_recovery)
+                .is_err()
+        );
+
+        let mut same_session = recover_req.clone();
+        same_session.checkpoint_source = Some(DirectJobCheckpointSource {
+            session: "session-rec-1".to_owned(),
+            ..valid_source.clone()
+        });
+        assert!(HttpDirectSandboxManagerClient::validate_start_request(&same_session).is_err());
+
+        let mut non_next_attempt = recover_req.clone();
+        non_next_attempt.checkpoint_source = Some(DirectJobCheckpointSource {
+            attempt: "2".to_owned(),
+            ..valid_source.clone()
+        });
+        assert!(HttpDirectSandboxManagerClient::validate_start_request(&non_next_attempt).is_err());
+
+        let mut bad_key = recover_req.clone();
+        bad_key.checkpoint_source = Some(DirectJobCheckpointSource {
+            checkpoint_key: "../escape.tar.gz".to_owned(),
+            ..valid_source
+        });
+        assert!(HttpDirectSandboxManagerClient::validate_start_request(&bad_key).is_err());
+
+        let mut bad_ro = recover_req.clone();
+        bad_ro.job_events.read_only = true;
+        bad_ro.job_events.owner = Some("4".repeat(64));
+        bad_ro.job_events.grant = Some(vec!["scope".to_owned(), "4".repeat(64)]);
+        assert!(HttpDirectSandboxManagerClient::validate_start_request(&bad_ro).is_err());
+
+        let mut bad_ts = recover_req.clone();
+        bad_ts.recovery = Some(DirectJobRecovery {
+            mode: DirectJobRecoveryMode::Checkpoint,
+            ended_before: Some(0),
+            unless_stopped: false,
+        });
+        assert!(HttpDirectSandboxManagerClient::validate_start_request(&bad_ts).is_err());
+
+        // Hosted prompt marker ordering: keep bind marker line 1 and checkpoint marker line 2 before header.
+        let ordinary_prompt = format!(
+            "{}\nbody",
+            format_job_bind_marker("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            with_worker_header(&ordinary_prompt, "[header]"),
+            format!(
+                "{}\n[header]\nbody",
+                format_job_bind_marker("0123456789abcdef0123456789abcdef")
+            )
+        );
+        let retry_prompt = format!(
+            "{}\n{}\nbody",
+            format_job_bind_marker("0123456789abcdef0123456789abcdef"),
+            JOB_CHECKPOINT_MARKER
+        );
+        assert_eq!(
+            with_worker_header(&retry_prompt, "[header]"),
+            format!(
+                "{}\n{}\n[header]\nbody",
+                format_job_bind_marker("0123456789abcdef0123456789abcdef"),
+                JOB_CHECKPOINT_MARKER
+            )
+        );
+
+        // 4. HTTP client sends exact recovery directive and preserves 409 refusal codes.
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let responses = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            (
+                axum::http::StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "sandbox_name": "sb-rec-1",
+                    "namespace": "agent-ns-dev",
+                    "pod_uid": "pod-rec-1"
+                }),
+            ),
+            (
+                axum::http::StatusCode::CONFLICT,
+                json!({
+                    "ok": false,
+                    "code": "no_checkpoint",
+                    "error": "this session has no verified checkpoint; start fresh instead"
+                }),
+            ),
+            (
+                axum::http::StatusCode::CONFLICT,
+                json!({
+                    "ok": false,
+                    "code": "job_binding_conflict",
+                    "error": "job journal pin differs from previous sandbox"
+                }),
+            ),
+        ])));
+        let seen_c = Arc::clone(&seen);
+        let resp_c = Arc::clone(&responses);
+        let app = Router::new().route(
+            "/v1/jobs/start",
+            post(move |Json(body): Json<Value>| {
+                let seen_c = Arc::clone(&seen_c);
+                let resp_c = Arc::clone(&resp_c);
+                async move {
+                    seen_c.lock().unwrap().push(body);
+                    let (status, payload) = resp_c.lock().unwrap().pop_front().unwrap();
+                    (status, Json(payload))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tok_file = tmp.path().join("mgr.tok");
+        std::fs::write(&tok_file, "test-bearer-token\n").unwrap();
+        let client = HttpDirectSandboxManagerClient::new(
+            &format!("http://{addr}"),
+            tok_file,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let ok = client.start_job(&recover_req).await.unwrap();
+        assert_eq!(ok.sandbox_name, "sb-rec-1");
+
+        let no_cp = client.start_job(&recover_req).await.unwrap_err();
+        assert!(
+            matches!(
+                no_cp,
+                AdapterError::Refused {
+                    status: Some(409),
+                    ..
+                }
+            ),
+            "expected 409 Refused, got: {no_cp}"
+        );
+        assert!(no_cp.to_string().contains("no_checkpoint"), "{no_cp}");
+
+        let binding_conflict = client.start_job(&recover_req).await.unwrap_err();
+        assert!(
+            matches!(
+                binding_conflict,
+                AdapterError::Refused {
+                    status: Some(409),
+                    ..
+                }
+            ),
+            "expected 409 Refused, got: {binding_conflict}"
+        );
+        assert!(
+            binding_conflict
+                .to_string()
+                .contains("job_binding_conflict"),
+            "{binding_conflict}"
+        );
+
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 3, "client must not auto-retry 409 refusals");
+        assert_eq!(recorded[0]["recovery"], json!({"mode": "checkpoint"}));
+        assert_eq!(recorded[0]["thread_root"], json!(thread_root));
+
+        server.abort();
     }
 }
