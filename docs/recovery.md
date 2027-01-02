@@ -99,3 +99,60 @@ If the mention is delayed or outside the newest 500 replies, Order Up excludes t
 It accepts replies dated up to two seconds before dispatch to allow for clock skew between hosts.
 A prior reply within that margin can also qualify. Replies without timestamps are ignored in this case.
 For older bindings without a send time, a missing mention still requires a full window of 500 replies before any count.
+
+## Direct sandbox checkpoint recovery
+
+Order Up can request Ghost Kitchen checkpoint recovery on `POST /v1/jobs/start`.
+It applies only to already-authorized retries with a verified Buzz S3 sandbox checkpoint.
+
+### Fail-closed verification and wire contract
+
+Before setting `recovery: {"mode":"checkpoint"}`, the controller checks live cluster evidence:
+
+- Live `SandboxControl::checkpoint_status` must return the prior attempt's tombstone.
+- Database metadata alone never authorizes checkpoint recovery or claims a restored workspace.
+- The tombstone must be `lifecycle=ended`, `operating_mode=Suspended`, and not deleting.
+- `checkpoint_source` on the tombstone must be `receipt`, `listed`, or `inherited`, never `quarantine`.
+- Policy hashes, 40-hex `base_sha`, session ID, sandbox name, checkpoint key, channel, thread root, and agent pubkey must match.
+- On `POST /v1/jobs/start`, Order Up sends top-level `checkpoint_source` (`session`, `attempt`, `checkpoint_key`) from the verified prior attempt.
+- `job_events.scope` and telemetry tokens stay bound to the new attempt with a different session and next attempt number.
+- Hosted checkpoint retries keep the bind marker on line 1 and add `<!-- order-up-checkpoint-v1 -->` on line 2 before the worker header.
+- Before signing, `buzz acp-bridge` calls `POST /api/v1/job-events/bind-thread` with `op: "resolve_checkpoint"` over authenticated loopback.
+- Only a matching unexpired direct checkpoint reservation returns HTTP 200 `{"thread_root":"<64 hex>"}` without consuming the nonce or starting a job.
+- The final bind validates the signed `thread_root`, consumes the nonce once, and starts the sandbox before relay submission.
+- Read-only review jobs, PR revisions, and normal new jobs always omit `recovery`, `checkpoint_source`, and the checkpoint marker.
+- Existing `recovery_policy.max_auto_recoveries` and `limits.max_attempts` caps stay unchanged.
+
+### Rollout and rollback
+
+`job_events.sandbox_checkpoint_recovery` defaults to `false`.
+When disabled, `DirectJobStartRequest` omits `recovery` and `checkpoint_source` on the wire.
+Older `buzz-sandbox-reaper` and `buzz acp-bridge` deployments stay compatible.
+
+Rollout order:
+
+1. Deploy `buzz-agent` with intermediate in-turn checkpointing (`BUZZ_ACP_CHECKPOINT_IN_TURN_SECS`).
+2. Deploy Ghost Kitchen `buzz-sandbox-reaper` supporting `recovery` and `checkpoint_source` on `POST /v1/jobs/start`.
+3. Deploy Ghost Kitchen `buzz acp-bridge` supporting `<!-- order-up-checkpoint-v1 -->` and `op: "resolve_checkpoint"` before signing.
+4. Enable `job_events.sandbox_checkpoint_recovery: true` in Order Up only after steps 1–3 are live.
+
+```json
+{
+  "job_events": {
+    "sandbox_checkpoint_recovery": true
+  }
+}
+```
+
+Rollback steps:
+
+1. Set `job_events.sandbox_checkpoint_recovery` to `false` and reload Order Up.
+2. Let in-flight direct jobs finish, then roll back `buzz-sandbox-reaper` and `buzz acp-bridge` if needed.
+3. Set `BUZZ_ACP_CHECKPOINT_IN_TURN_SECS=0` on `buzz-agent` to stop intermediate saves while keeping stop checkpoints.
+
+### Rollout gating
+
+Keep `job_events.sandbox_checkpoint_recovery` disabled until the Ghost Kitchen companion changes (`PA-e6cc22bb`) are deployed:
+
+1. `buzz-sandbox-reaper` must accept top-level `checkpoint_source` (`session`, `attempt`, `checkpoint_key`) alongside `recovery.mode="checkpoint"` while binding `job_events.scope` to the new attempt.
+2. `buzz acp-bridge` must recognize line 2 `<!-- order-up-checkpoint-v1 -->`, call `op: "resolve_checkpoint"` on `/api/v1/job-events/bind-thread`, and sign a reply on the returned `thread_root`.

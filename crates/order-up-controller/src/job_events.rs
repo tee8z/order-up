@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use order_up_adapters::buzz::{
-    bind_job_events, sign_direct_job, BuzzJobEventsConfig, DirectJobStartRequest,
-    DirectJobStopRequest, DirectReviewPrPin, DirectSandboxManagerClient,
+    bind_job_events, sign_direct_job, BuzzJobEventsConfig, DirectJobRecoveryMode,
+    DirectJobStartRequest, DirectJobStopRequest, DirectReviewPrPin, DirectSandboxManagerClient,
     HttpDirectSandboxManagerClient, JobBindInput,
 };
 use order_up_adapters::command::CommandRunner;
@@ -56,6 +56,9 @@ pub struct PendingJobBind {
     pub project: String,
     pub read_only: bool,
     pub review_pr: Option<DirectReviewPrPin>,
+    /// When set, `bind_thread` must report this exact 64-hex `thread_root`
+    /// (used for verified checkpoint recovery on an existing thread).
+    pub expected_thread_root: Option<String>,
     direct: Option<DirectStart>,
     registered_at: Instant,
 }
@@ -99,9 +102,17 @@ impl PendingJobBind {
             project,
             read_only: false,
             review_pr: None,
+            expected_thread_root: None,
             direct: None,
             registered_at: Instant::now(),
         }
+    }
+
+    /// Pin this reservation to an exact existing 64-hex `thread_root`
+    /// (required for verified checkpoint recovery on the same thread).
+    pub fn with_expected_thread_root(mut self, thread_root: String) -> Self {
+        self.expected_thread_root = Some(thread_root);
+        self
     }
 
     /// Mark this reservation as an isolated read-only review job (no write grants),
@@ -133,6 +144,40 @@ pub struct BindThreadRequest {
     pub agent: String,
     pub channel_id: String,
     pub thread_root: String,
+}
+
+/// Operation discriminator for non-consuming checkpoint thread-root lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum ResolveCheckpointOp {
+    #[serde(rename = "resolve_checkpoint")]
+    ResolveCheckpoint,
+}
+
+/// Loopback lookup body submitted by `buzz acp-bridge` before signing a
+/// checkpoint-recovery reply on an existing thread.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveCheckpointRequest {
+    pub op: ResolveCheckpointOp,
+    pub nonce: String,
+    pub agent: String,
+    pub channel_id: String,
+}
+
+/// Response body returned by `POST /api/v1/job-events/bind-thread` for
+/// `op = "resolve_checkpoint"`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ResolveCheckpointResponse {
+    pub thread_root: String,
+}
+
+/// Strictly typed union accepted by `POST /api/v1/job-events/bind-thread`:
+/// either a non-consuming `resolve_checkpoint` lookup or the final consuming bind.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum BindThreadEndpointRequest {
+    ResolveCheckpoint(ResolveCheckpointRequest),
+    Bind(BindThreadRequest),
 }
 
 #[derive(Debug)]
@@ -189,6 +234,52 @@ impl PendingJobBindStore {
     }
 
     fn register_at(&self, mut bind: PendingJobBind, now: Instant) -> Result<String, JobBindError> {
+        if let Some(ref expected) = bind.expected_thread_root {
+            if !is_hex64(expected) {
+                return Err(JobBindError::Unauthorized(
+                    "invalid expected_thread_root on job bind reservation",
+                ));
+            }
+        }
+        if let Some(DirectStart(ref start)) = bind.direct {
+            if let Some(ref recovery) = start.recovery {
+                if bind.read_only || start.job_events.read_only {
+                    return Err(JobBindError::Unauthorized(
+                        "read-only review job cannot register checkpoint recovery",
+                    ));
+                }
+                if recovery.mode == DirectJobRecoveryMode::Checkpoint {
+                    let Some(ref expected) = bind.expected_thread_root else {
+                        return Err(JobBindError::Unauthorized(
+                            "checkpoint recovery reservation requires expected_thread_root",
+                        ));
+                    };
+                    if start.thread_root != *expected {
+                        return Err(JobBindError::Unauthorized(
+                            "checkpoint recovery start thread_root does not match expected_thread_root",
+                        ));
+                    }
+                    let Some(ref source) = start.checkpoint_source else {
+                        return Err(JobBindError::Unauthorized(
+                            "checkpoint recovery reservation requires verified checkpoint_source",
+                        ));
+                    };
+                    if source.validate(&start.job_events.scope).is_err() {
+                        return Err(JobBindError::Unauthorized(
+                            "checkpoint recovery reservation has invalid checkpoint_source",
+                        ));
+                    }
+                } else if start.checkpoint_source.is_some() {
+                    return Err(JobBindError::Unauthorized(
+                        "checkpoint_source requires recovery.mode=checkpoint",
+                    ));
+                }
+            } else if start.checkpoint_source.is_some() {
+                return Err(JobBindError::Unauthorized(
+                    "checkpoint_source requires recovery.mode=checkpoint",
+                ));
+            }
+        }
         let mut guard = self.lock();
         prune_expired(&mut guard, now);
         if guard.pending.len() >= MAX_PENDING_BINDS {
@@ -228,6 +319,82 @@ impl PendingJobBindStore {
         guard.direct.remove(nonce);
     }
 
+    /// Non-consuming lookup invoked by hosted `buzz acp-bridge` before signing
+    /// a checkpoint-recovery reply. Returns the pinned 64-hex `thread_root`
+    /// only for a matching, unexpired direct checkpoint reservation without
+    /// consuming the nonce or starting any sandbox.
+    pub fn resolve_checkpoint(
+        &self,
+        req: &ResolveCheckpointRequest,
+    ) -> Result<String, JobBindError> {
+        self.resolve_checkpoint_at(req, Instant::now())
+    }
+
+    fn resolve_checkpoint_at(
+        &self,
+        req: &ResolveCheckpointRequest,
+        now: Instant,
+    ) -> Result<String, JobBindError> {
+        if !is_hex32(&req.nonce) {
+            return Err(JobBindError::Unauthorized("invalid bind nonce format"));
+        }
+        if !is_hex64(&req.agent) {
+            return Err(JobBindError::Unauthorized("invalid agent pubkey"));
+        }
+        let Ok(req_channel) = Uuid::parse_str(req.channel_id.trim()) else {
+            return Err(JobBindError::Unauthorized("invalid channel_id UUID"));
+        };
+        let mut guard = self.lock();
+        prune_expired(&mut guard, now);
+        let Some(pending) = guard.pending.get(&req.nonce) else {
+            return Err(JobBindError::Unauthorized(
+                "unknown, expired, or already-used bind nonce",
+            ));
+        };
+        let pending_channel = Uuid::parse_str(pending.channel_id.trim()).ok();
+        if pending.agent_pubkey != req.agent || pending_channel != Some(req_channel) {
+            return Err(JobBindError::Unauthorized(
+                "agent or channel does not match controller launch reservation",
+            ));
+        }
+        let Some(DirectStart(ref start)) = pending.direct else {
+            return Err(JobBindError::Unauthorized(
+                "reservation is not an authorized direct checkpoint recovery",
+            ));
+        };
+        if pending.read_only
+            || start.job_events.read_only
+            || !start
+                .recovery
+                .is_some_and(|r| r.mode == DirectJobRecoveryMode::Checkpoint)
+        {
+            return Err(JobBindError::Unauthorized(
+                "reservation is not an authorized direct checkpoint recovery",
+            ));
+        }
+        let Some(ref source) = start.checkpoint_source else {
+            return Err(JobBindError::Unauthorized(
+                "reservation is missing verified checkpoint_source",
+            ));
+        };
+        if source.validate(&start.job_events.scope).is_err() {
+            return Err(JobBindError::Unauthorized(
+                "reservation has invalid checkpoint_source",
+            ));
+        }
+        let Some(ref expected_root) = pending.expected_thread_root else {
+            return Err(JobBindError::Unauthorized(
+                "reservation is missing pinned checkpoint thread_root",
+            ));
+        };
+        if !is_hex64(expected_root) || start.thread_root != *expected_root {
+            return Err(JobBindError::Unauthorized(
+                "reservation thread_root does not match direct checkpoint target",
+            ));
+        }
+        Ok(expected_root.clone())
+    }
+
     fn take_verified(
         &self,
         req: &BindThreadRequest,
@@ -257,6 +424,13 @@ impl PendingJobBindStore {
             return Err(JobBindError::Unauthorized(
                 "agent or channel does not match controller launch reservation",
             ));
+        }
+        if let Some(ref expected_root) = pending.expected_thread_root {
+            if req.thread_root != *expected_root {
+                return Err(JobBindError::Unauthorized(
+                    "thread_root does not match verified checkpoint recovery target",
+                ));
+            }
         }
         if pending.is_direct() {
             // Track the start under the same lock so a concurrent cancel sees it.
@@ -368,7 +542,20 @@ async fn start_direct_job(
             "direct sandbox manager client is unavailable".to_owned(),
         ));
     };
-    start.thread_root = thread_root.to_owned();
+    if start.recovery.is_some() {
+        if start.job_events.read_only {
+            return Err(JobBindError::Failed(
+                "read-only direct job must never request sandbox recovery".to_owned(),
+            ));
+        }
+        if !is_hex64(&start.thread_root) || start.thread_root != thread_root {
+            return Err(JobBindError::Failed(
+                "direct checkpoint recovery thread_root mismatch".to_owned(),
+            ));
+        }
+    } else {
+        start.thread_root = thread_root.to_owned();
+    }
     let mut stop = DirectJobStopRequest {
         developer: start.developer.clone(),
         sandbox_name: None,
@@ -617,6 +804,7 @@ mod tests {
             sandbox_manager_token_file: None,
             ingest_url: None,
             developer: None,
+            sandbox_checkpoint_recovery: false,
         }
     }
 
@@ -762,6 +950,8 @@ mod tests {
                 isolated: true,
             },
             env: BTreeMap::new(),
+            recovery: None,
+            checkpoint_source: None,
         };
         pending.with_direct_start(start)
     }
@@ -1036,5 +1226,243 @@ mod tests {
         agent.as_object_mut().unwrap().remove("channel");
         write(&[&agent]);
         assert!(resolve(&cfg).is_err());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_recovery_bind_pins_thread_root_and_rejects_mismatch() {
+        use order_up_adapters::buzz::MockDirectSandboxManagerClient;
+        let store = PendingJobBindStore::new();
+        let channel = Uuid::new_v4().to_string();
+        let expected_root = "c".repeat(64);
+        let wrong_root = "d".repeat(64);
+        let mgr = Arc::new(MockDirectSandboxManagerClient::new());
+        let mgr_dyn: Arc<dyn DirectSandboxManagerClient> = mgr.clone();
+        let runner = RecordingRunner {
+            stdout: String::new(),
+            calls: Mutex::new(Vec::new()),
+        };
+        let cfg = direct_cfg();
+
+        let make_valid_source = || order_up_adapters::buzz::DirectJobCheckpointSource {
+            session: "prior-sess-1".to_owned(),
+            attempt: "1".to_owned(),
+            checkpoint_key: "dev/gen1/11111111-2222-3333-4444-555555555555.tar.gz".to_owned(),
+        };
+
+        // 1. Registering recovery without expected_thread_root fails closed.
+        let mut missing_pin = direct_pending(&channel);
+        {
+            let start = &mut missing_pin.direct.as_mut().unwrap().0;
+            start.job_events.scope.attempt = "2".to_owned();
+            start.recovery = Some(order_up_adapters::buzz::DirectJobRecovery::checkpoint());
+            start.checkpoint_source = Some(make_valid_source());
+        }
+        assert!(matches!(
+            store.register(missing_pin),
+            Err(JobBindError::Unauthorized(_))
+        ));
+
+        // 2. Registering recovery with mismatched start.thread_root fails closed.
+        let mut mismatched_start =
+            direct_pending(&channel).with_expected_thread_root(expected_root.clone());
+        {
+            let start = &mut mismatched_start.direct.as_mut().unwrap().0;
+            start.job_events.scope.attempt = "2".to_owned();
+            start.thread_root = wrong_root.clone();
+            start.recovery = Some(order_up_adapters::buzz::DirectJobRecovery::checkpoint());
+            start.checkpoint_source = Some(make_valid_source());
+        }
+        assert!(matches!(
+            store.register(mismatched_start),
+            Err(JobBindError::Unauthorized(_))
+        ));
+
+        // 3. Registering recovery without verified checkpoint_source or with invalid proof fails closed.
+        let mut missing_source =
+            direct_pending(&channel).with_expected_thread_root(expected_root.clone());
+        {
+            let start = &mut missing_source.direct.as_mut().unwrap().0;
+            start.job_events.scope.attempt = "2".to_owned();
+            start.thread_root = expected_root.clone();
+            start.recovery = Some(order_up_adapters::buzz::DirectJobRecovery::checkpoint());
+        }
+        assert!(matches!(
+            store.register(missing_source),
+            Err(JobBindError::Unauthorized(_))
+        ));
+
+        let mut same_session_source =
+            direct_pending(&channel).with_expected_thread_root(expected_root.clone());
+        {
+            let start = &mut same_session_source.direct.as_mut().unwrap().0;
+            start.job_events.scope.attempt = "2".to_owned();
+            start.thread_root = expected_root.clone();
+            start.recovery = Some(order_up_adapters::buzz::DirectJobRecovery::checkpoint());
+            start.checkpoint_source = Some(order_up_adapters::buzz::DirectJobCheckpointSource {
+                session: start.job_events.scope.session.clone(),
+                ..make_valid_source()
+            });
+        }
+        assert!(matches!(
+            store.register(same_session_source),
+            Err(JobBindError::Unauthorized(_))
+        ));
+
+        let mut ro_recovery = direct_pending(&channel)
+            .with_read_only(None)
+            .with_expected_thread_root(expected_root.clone());
+        {
+            let start = &mut ro_recovery.direct.as_mut().unwrap().0;
+            start.job_events.scope.attempt = "2".to_owned();
+            start.thread_root = expected_root.clone();
+            start.job_events.read_only = true;
+            start.recovery = Some(order_up_adapters::buzz::DirectJobRecovery::checkpoint());
+            start.checkpoint_source = Some(make_valid_source());
+        }
+        assert!(matches!(
+            store.register(ro_recovery),
+            Err(JobBindError::Unauthorized(_))
+        ));
+
+        // 4. Mismatched callback thread_root fails closed, burns nonce, and never starts sandbox.
+        let make_valid_recovery = || {
+            let mut bind =
+                direct_pending(&channel).with_expected_thread_root(expected_root.clone());
+            bind.attempt = 2;
+            let start = &mut bind.direct.as_mut().unwrap().0;
+            start.job_events.scope.attempt = "2".to_owned();
+            start.thread_root = expected_root.clone();
+            start.recovery = Some(order_up_adapters::buzz::DirectJobRecovery::checkpoint());
+            start.checkpoint_source = Some(make_valid_source());
+            bind
+        };
+        let resolve_req = |nonce: &str, agent: &str, ch: &str| ResolveCheckpointRequest {
+            op: ResolveCheckpointOp::ResolveCheckpoint,
+            nonce: nonce.to_owned(),
+            agent: agent.to_owned(),
+            channel_id: ch.to_owned(),
+        };
+
+        let nonce_bad = store.register(make_valid_recovery()).unwrap();
+        let err = store
+            .bind_thread(
+                &runner,
+                &cfg,
+                Some(&mgr_dyn),
+                bind_req(&nonce_bad, &channel, &wrong_root),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, JobBindError::Unauthorized(_)), "{err}");
+        assert!(mgr.start_calls().is_empty());
+        // Nonce is single-use even after rejection.
+        let burned = store
+            .bind_thread(
+                &runner,
+                &cfg,
+                Some(&mgr_dyn),
+                bind_req(&nonce_bad, &channel, &expected_root),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(burned, JobBindError::Unauthorized(_)), "{burned}");
+
+        // 5. Non-consuming resolve_checkpoint lookup succeeds only for matching unexpired
+        //    direct checkpoint reservations, without starting anything or consuming the nonce.
+        let nonce_ok = store.register(make_valid_recovery()).unwrap();
+        // Wrong agent or channel fails closed without consuming the reservation.
+        assert!(matches!(
+            store.resolve_checkpoint(&resolve_req(&nonce_ok, &"b".repeat(64), &channel)),
+            Err(JobBindError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            store.resolve_checkpoint(&resolve_req(
+                &nonce_ok,
+                &"a".repeat(64),
+                &Uuid::new_v4().to_string(),
+            )),
+            Err(JobBindError::Unauthorized(_))
+        ));
+        assert_eq!(
+            store
+                .resolve_checkpoint(&resolve_req(&nonce_ok, &"a".repeat(64), &channel))
+                .expect("matching resolve_checkpoint must return pinned thread_root"),
+            expected_root
+        );
+        assert!(
+            mgr.start_calls().is_empty(),
+            "resolve_checkpoint must not start a sandbox"
+        );
+        // Repeated lookup before bind still works (non-consuming).
+        assert_eq!(
+            store
+                .resolve_checkpoint(&resolve_req(&nonce_ok, &"a".repeat(64), &channel))
+                .unwrap(),
+            expected_root
+        );
+
+        // Final bind consumes the nonce once and forwards recovery + checkpoint_source.
+        store
+            .bind_thread(
+                &runner,
+                &cfg,
+                Some(&mgr_dyn),
+                bind_req(&nonce_ok, &channel, &expected_root),
+            )
+            .await
+            .expect("matching thread_root must succeed");
+        let calls = mgr.start_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].thread_root, expected_root);
+        assert_eq!(
+            calls[0].recovery,
+            Some(order_up_adapters::buzz::DirectJobRecovery::checkpoint())
+        );
+        assert_eq!(calls[0].checkpoint_source, Some(make_valid_source()));
+
+        // Replay of resolve_checkpoint or bind_thread after bind fails closed.
+        assert!(matches!(
+            store.resolve_checkpoint(&resolve_req(&nonce_ok, &"a".repeat(64), &channel)),
+            Err(JobBindError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            store
+                .bind_thread(
+                    &runner,
+                    &cfg,
+                    Some(&mgr_dyn),
+                    bind_req(&nonce_ok, &channel, &expected_root),
+                )
+                .await,
+            Err(JobBindError::Unauthorized(_))
+        ));
+
+        // 6. Ordinary direct jobs, legacy non-direct jobs, cancelled reservations, and expired
+        //    reservations all fail closed on resolve_checkpoint.
+        let ordinary_nonce = store.register(direct_pending(&channel)).unwrap();
+        assert!(matches!(
+            store.resolve_checkpoint(&resolve_req(&ordinary_nonce, &"a".repeat(64), &channel)),
+            Err(JobBindError::Unauthorized(_))
+        ));
+        let legacy_nonce = store.register(sample_pending(&channel)).unwrap();
+        assert!(matches!(
+            store.resolve_checkpoint(&resolve_req(&legacy_nonce, &"a".repeat(64), &channel)),
+            Err(JobBindError::Unauthorized(_))
+        ));
+        let cancelled_nonce = store.register(make_valid_recovery()).unwrap();
+        assert!(store.cancel(&cancelled_nonce).is_none());
+        assert!(matches!(
+            store.resolve_checkpoint(&resolve_req(&cancelled_nonce, &"a".repeat(64), &channel)),
+            Err(JobBindError::Unauthorized(_))
+        ));
+        let t0 = Instant::now();
+        let expiring_nonce = store.register_at(make_valid_recovery(), t0).unwrap();
+        assert!(matches!(
+            store.resolve_checkpoint_at(
+                &resolve_req(&expiring_nonce, &"a".repeat(64), &channel),
+                t0 + PENDING_BIND_TTL + Duration::from_secs(1),
+            ),
+            Err(JobBindError::Unauthorized(_))
+        ));
     }
 }

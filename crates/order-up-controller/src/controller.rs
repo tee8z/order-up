@@ -1549,6 +1549,18 @@ impl Controller {
         }
     }
 
+    /// Non-consuming lookup for hosted `buzz acp-bridge` before signing a
+    /// checkpoint-recovery reply on an existing thread.
+    pub fn resolve_checkpoint(
+        &self,
+        req: &crate::job_events::ResolveCheckpointRequest,
+    ) -> std::result::Result<String, crate::job_events::JobBindError> {
+        if self.deps.config.job_events.is_none() {
+            return Err(crate::job_events::JobBindError::NotConfigured);
+        }
+        self.job_binds.resolve_checkpoint(req)
+    }
+
     /// Consume a single-use launch nonce from hosted `buzz acp-bridge` before the
     /// signed mention event is published: start the direct job sandbox on the real
     /// thread root, or execute `buzz-job-receiver bind` in legacy mode.

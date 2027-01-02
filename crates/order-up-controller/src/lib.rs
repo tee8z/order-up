@@ -77,7 +77,10 @@ pub use fanout::{
     UnitOutcome, DEFAULT_TEARDOWN_GRACE,
 };
 pub use friction_triage::{FrictionRoute, FrictionTriageSummary};
-pub use job_events::{BindThreadRequest, JobBindError, PendingJobBind, PendingJobBindStore};
+pub use job_events::{
+    BindThreadEndpointRequest, BindThreadRequest, JobBindError, PendingJobBind,
+    PendingJobBindStore, ResolveCheckpointOp, ResolveCheckpointRequest, ResolveCheckpointResponse,
+};
 pub use loop_guard::{LoopDetection, LoopGuardMode, LoopGuardPolicy, LoopKind};
 pub use order_up_adapters::cluster;
 pub use provider_onboarding::{

@@ -348,3 +348,271 @@ async fn ghost_kitchen_remote_mode_surfaces_host_mode_and_refuses_local_cook_act
 
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn bind_thread_resolve_checkpoint_http_contract_and_loopback_auth() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("runs.sqlite3");
+    let metrics = Arc::new(ServerMetrics::default());
+    let (write_db, writer) = OrderUpWriteDb::open(&db_path, 8, Some(metrics.clone()))
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    tokio::spawn({
+        let cancel = cancel.clone();
+        async move { writer.run(cancel).await }
+    });
+
+    let token_file = tmp.path().join("manager.token");
+    std::fs::write(&token_file, "direct-token\n").unwrap();
+    let cfg: ControllerConfig = serde_json::from_value(json!({
+        "state": tmp.path().join("state"),
+        "runtime": "remote",
+        "owner": "alice",
+        "repositories": {},
+        "job_events": {
+            "relay_url": "wss://relay.example.com",
+            "chat_owner_pubkey": "1".repeat(64),
+            "namespace": "buzz",
+            "sandbox_manager_url": "http://manager:8081",
+            "sandbox_manager_token_file": token_file,
+            "ingest_url": "http://order-up:8741/api/v1/job-events",
+            "sandbox_checkpoint_recovery": true
+        }
+    }))
+    .unwrap();
+    let deps = support::build_hermetic_controller_deps(cfg, Arc::new(write_db.clone()), tmp.path());
+    #[derive(Default)]
+    struct StubDirectSandboxManager {
+        starts: std::sync::Mutex<Vec<order_up_adapters::buzz::DirectJobStartRequest>>,
+    }
+
+    #[async_trait::async_trait]
+    impl order_up_adapters::buzz::DirectSandboxManagerClient for StubDirectSandboxManager {
+        async fn start_job(
+            &self,
+            req: &order_up_adapters::buzz::DirectJobStartRequest,
+        ) -> order_up_adapters::error::AdapterResult<order_up_adapters::buzz::DirectJobStartResponse>
+        {
+            self.starts.lock().unwrap().push(req.clone());
+            Ok(order_up_adapters::buzz::DirectJobStartResponse {
+                ok: true,
+                sandbox_name: "sb-http-1".to_owned(),
+                namespace: "buzz".to_owned(),
+                pod_uid: Some("pod-http-1".to_owned()),
+            })
+        }
+
+        async fn stop_job(
+            &self,
+            req: &order_up_adapters::buzz::DirectJobStopRequest,
+        ) -> order_up_adapters::error::AdapterResult<order_up_adapters::buzz::DirectJobStopResponse>
+        {
+            Ok(order_up_adapters::buzz::DirectJobStopResponse {
+                ok: true,
+                sandbox_name: req
+                    .sandbox_name
+                    .clone()
+                    .unwrap_or_else(|| "sb-http-1".to_owned()),
+                namespace: "buzz".to_owned(),
+                state: "stopped".to_owned(),
+            })
+        }
+    }
+
+    let mock_manager = Arc::new(StubDirectSandboxManager::default());
+    let controller =
+        Arc::new(Controller::new(deps).with_direct_sandbox_manager(mock_manager.clone()));
+
+    let builder = Arc::new(BuilderConfig {
+        home: tmp.path().to_path_buf(),
+        policy: tmp.path().join("missing-policy.toml"),
+        units: Units::Fixed {
+            states: HashMap::new(),
+            memory: HashMap::new(),
+        },
+        host: None,
+        now: Some(1_797_160_000.0),
+        allowed_hosts: vec!["127.0.0.1".to_owned(), "order-up.lab.example".to_owned()],
+        paseo_url: None,
+        paseo_cgroup: None,
+    });
+    let state = AppState::new(AppStateInner {
+        db: write_db.read_handle(),
+        writer: Some(write_db),
+        controller: Some(Arc::clone(&controller)),
+        api_write_token: None,
+        forecasts: None,
+        builder,
+        logs_dir: None,
+        bundled_benchmarks: None,
+        projects_file: None,
+        fallback_registry: ProjectRegistry::default(),
+        limits: Limits::default(),
+        live_environments: vec![],
+        allowed_hosts: vec!["127.0.0.1".to_owned(), "order-up.lab.example".to_owned()],
+        paseo_url: None,
+        host_alias: Some("lab".to_owned()),
+        public_url: None,
+        fleet: None,
+        fixed_now: Some(datetime!(2026-12-29 23:00:00 UTC)),
+        metrics,
+    });
+    let app = router(state);
+
+    let agent_pk = "a".repeat(64);
+    let channel_id = uuid::Uuid::new_v4().to_string();
+    let expected_root = "e".repeat(64);
+    let prior_source = order_up_adapters::buzz::DirectJobCheckpointSource {
+        session: "prior-sess-1".to_owned(),
+        attempt: "1".to_owned(),
+        checkpoint_key: "dev/gen1/11111111-2222-3333-4444-555555555555.tar.gz".to_owned(),
+    };
+    let bind = order_up_controller::PendingJobBind::new(
+        agent_pk.clone(),
+        channel_id.clone(),
+        "kitchen-1".to_owned(),
+        "run-1".to_owned(),
+        2,
+        "new-sess-2".to_owned(),
+        "tee8z/order-up".to_owned(),
+        "order-up".to_owned(),
+    )
+    .with_expected_thread_root(expected_root.clone())
+    .with_direct_start(order_up_adapters::buzz::DirectJobStartRequest {
+        developer: "alice".to_owned(),
+        agent_pubkey: agent_pk.clone(),
+        channel_id: channel_id.clone(),
+        thread_root: expected_root.clone(),
+        relay_url: Some("wss://relay.example.com".to_owned()),
+        auth_tag: None,
+        owner_pubkey: Some("1".repeat(64)),
+        job_events: order_up_adapters::buzz::DirectJobEventsSpec {
+            owner: None,
+            grant: None,
+            scope: order_up_adapters::buzz::DirectJobScope {
+                kitchen: "kitchen-1".to_owned(),
+                run: "run-1".to_owned(),
+                session: "new-sess-2".to_owned(),
+                attempt: "2".to_owned(),
+                project: "order-up".to_owned(),
+            },
+            repository: Some("tee8z/order-up".to_owned()),
+            ingest_url: Some("http://order-up:8741/api/v1/job-events".to_owned()),
+            ingest_token: Some("scoped-token-2".to_owned()),
+            allow_open_revision: false,
+            revision: None,
+            read_only: false,
+            review_pr: None,
+            isolated: true,
+        },
+        env: std::collections::BTreeMap::new(),
+        recovery: Some(order_up_adapters::buzz::DirectJobRecovery::checkpoint()),
+        checkpoint_source: Some(prior_source.clone()),
+    });
+    let nonce = controller.job_bind_store().register(bind).unwrap();
+
+    let post_bind = |host: &str, with_local_hdr: bool, body: Value| {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/job-events/bind-thread")
+            .header(header::HOST, host)
+            .header(header::CONTENT_TYPE, "application/json");
+        if with_local_hdr {
+            builder = builder.header(LOCAL_API_HEADER, "1");
+        }
+        builder.body(Body::from(body.to_string())).unwrap()
+    };
+
+    let resolve_body = json!({
+        "op": "resolve_checkpoint",
+        "nonce": nonce,
+        "agent": agent_pk,
+        "channel_id": channel_id,
+    });
+
+    // Non-loopback or missing x-order-up-local header is rejected with 403.
+    let resp = app
+        .clone()
+        .oneshot(post_bind(
+            "order-up.lab.example",
+            true,
+            resolve_body.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = app
+        .clone()
+        .oneshot(post_bind("127.0.0.1:8741", false, resolve_body.clone()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Unknown op is rejected cleanly (422).
+    let resp = app
+        .clone()
+        .oneshot(post_bind(
+            "127.0.0.1:8741",
+            true,
+            json!({
+                "op": "unexpected",
+                "nonce": nonce,
+                "agent": agent_pk,
+                "channel_id": channel_id,
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Valid authenticated loopback lookup returns HTTP 200 {"thread_root":"<64 hex>"}
+    // without consuming the nonce or starting any sandbox.
+    let resp = app
+        .clone()
+        .oneshot(post_bind("127.0.0.1:8741", true, resolve_body.clone()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body, json!({ "thread_root": expected_root }));
+    assert!(mock_manager.starts.lock().unwrap().is_empty());
+
+    // Final bind consumes the nonce once and starts the job with recovery + checkpoint_source.
+    let final_bind_body = json!({
+        "nonce": nonce,
+        "agent": agent_pk,
+        "channel_id": channel_id,
+        "thread_root": expected_root,
+    });
+    let resp = app
+        .clone()
+        .oneshot(post_bind("127.0.0.1:8741", true, final_bind_body.clone()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let calls = mock_manager.starts.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].thread_root, expected_root);
+    assert_eq!(
+        calls[0].recovery,
+        Some(order_up_adapters::buzz::DirectJobRecovery::checkpoint())
+    );
+    assert_eq!(calls[0].checkpoint_source, Some(prior_source));
+
+    // Replay of resolve_checkpoint and final bind both fail closed with 403.
+    let resp = app
+        .clone()
+        .oneshot(post_bind("127.0.0.1:8741", true, resolve_body))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = app
+        .oneshot(post_bind("127.0.0.1:8741", true, final_bind_body))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    cancel.cancel();
+}

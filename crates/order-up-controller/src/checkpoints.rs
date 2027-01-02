@@ -1537,6 +1537,9 @@ pub struct RemoteRestoreOutcome {
     /// Present when same-provider recovery can reply inside an existing Buzz
     /// thread to trigger `mention-launch` S3 checkpoint restoration.
     pub resume_target: Option<CoderResumeTarget>,
+    /// Present when live `SandboxControl` verified the prior attempt's session,
+    /// attempt number, and checkpoint key for direct sandbox-manager recovery.
+    pub verified_checkpoint_source: Option<order_up_adapters::buzz::DirectJobCheckpointSource>,
     /// Present when cross-provider failover or post-packaging retry verified a
     /// pushed Git branch (`remote_git_ref`) on top of `current_base`.
     pub verified_remote_branch: Option<String>,
@@ -1546,10 +1549,20 @@ pub struct RemoteRestoreOutcome {
 fn is_valid_buzz_s3_checkpoint(key: Option<&str>, src: Option<&str>) -> bool {
     let key_ok = key.is_some_and(|k| {
         let t = k.trim();
-        !t.is_empty() && t != "missing" && t != "unconfigured"
+        !t.is_empty()
+            && t.len() <= 512
+            && t != "missing"
+            && t != "unconfigured"
+            && !t.starts_with('/')
+            && !t.contains("..")
+            && !t.chars().any(|c| c.is_control() || c.is_whitespace())
     });
     let src_ok = matches!(src, Some("receipt" | "listed" | "inherited"));
     key_ok && src_ok
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn is_safe_remote_branch(branch: &str) -> bool {
@@ -1758,6 +1771,7 @@ pub async fn verify_remote_checkpoint(
             progress,
         },
         resume_target: None,
+        verified_checkpoint_source: None,
         verified_remote_branch: None,
         verified_remote_head: None,
     };
@@ -1804,58 +1818,46 @@ pub async fn verify_remote_checkpoint(
 
     let mut buzz_rejection: Option<String> = None;
 
-    // 2. Path A: Same-provider Buzz S3 checkpoint restore via in-thread mention.
+    // 2. Path A: Same-provider Buzz S3 checkpoint restore.
+    // Fail closed unless live SandboxControl confirms an ended, Suspended,
+    // non-deleting, non-quarantined tombstone with matching identity and base.
+    // Never claim a recoverable workspace from database metadata alone.
     let same_provider = cp.provider.as_deref() == Some(selected_provider);
     if same_provider && cp.storage_kind == "buzz_sandbox" {
-        let live_sb = match (sandbox_control, prior_session_id) {
-            (Some(sc), Some(sid)) => sc.checkpoint_status(sid).await.ok().flatten(),
-            _ => None,
-        };
-        let eff_src = live_sb
-            .as_ref()
-            .and_then(|s| s.checkpoint_source.as_deref())
-            .or(cp.buzz_checkpoint_src.as_deref());
-        let eff_key = live_sb
-            .as_ref()
-            .and_then(|s| s.checkpoint.as_deref())
-            .or(cp.buzz_checkpoint_key.as_deref());
-        let eff_channel = live_sb
-            .as_ref()
-            .and_then(|s| s.channel_id.as_deref())
-            .or(cp.buzz_channel_id.as_deref());
-        let eff_root = live_sb
-            .as_ref()
-            .and_then(|s| s.thread_root.as_deref())
-            .or(cp.buzz_thread_root.as_deref());
-        let eff_pubkey = live_sb
-            .as_ref()
-            .and_then(|s| s.agent_pubkey.as_deref())
-            .or(cp.buzz_agent_pubkey.as_deref());
-        let lifecycle_ended = live_sb
-            .as_ref()
-            .is_none_or(|s| s.lifecycle.as_deref() == Some("ended"));
+        let cp_base = cp.base_sha.trim();
+        let cur_base = current_base.trim();
+        let prior_session = prior_session_id.map(str::trim).filter(|s| !s.is_empty());
 
-        if eff_src == Some("quarantine") || cp.verification_status == "quarantined" {
-            let reason =
+        if cp.verification_status == "quarantined" {
+            buzz_rejection = Some(
                 "Buzz sandbox checkpoint is quarantined (failed secret scan); refusing auto-restore"
+                    .to_owned(),
+            );
+        } else if cp.verification_status == "invalidated" {
+            buzz_rejection = Some(cp.invalidation_reason.clone().unwrap_or_else(|| {
+                "Buzz sandbox checkpoint was previously invalidated".to_owned()
+            }));
+        } else if !is_hex40(cp_base) {
+            let reason =
+                "Buzz sandbox checkpoint has missing or invalid base_sha; refusing auto-restore"
                     .to_owned();
             let _ = db
                 .update_checkpoint_verification(
                     cp.id.clone(),
-                    "quarantined".to_owned(),
+                    "invalidated".to_owned(),
                     Some(reason.clone()),
                 )
                 .await;
             buzz_rejection = Some(reason);
-        } else if !lifecycle_ended {
+        } else if !is_hex40(cur_base) {
             buzz_rejection = Some(
-                "prior Buzz sandbox is not in `ended` tombstone state; cannot restore S3 checkpoint"
+                "current run base_sha is missing or invalid; refusing Buzz sandbox checkpoint restore"
                     .to_owned(),
             );
-        } else if !is_valid_buzz_s3_checkpoint(eff_key, eff_src) {
+        } else if cp_base != cur_base {
             let reason = format!(
-                "Buzz sandbox checkpoint unavailable (source={:?}, key={:?})",
-                eff_src, eff_key
+                "Buzz sandbox checkpoint base_sha `{}` is stale for current base `{cur_base}`",
+                &cp_base[..cp_base.len().min(12)]
             );
             let _ = db
                 .update_checkpoint_verification(
@@ -1865,23 +1867,211 @@ pub async fn verify_remote_checkpoint(
                 )
                 .await;
             buzz_rejection = Some(reason);
-        } else if let (Some(ch), Some(root), Some(pk)) = (eff_channel, eff_root, eff_pubkey) {
-            let _ = db
-                .update_checkpoint_verification(cp.id.clone(), "valid".to_owned(), None)
-                .await;
-            out.base.workspace_restored = true;
-            out.resume_target = Some(CoderResumeTarget {
-                buzz_channel_id: ch.to_owned(),
-                buzz_thread_root: root.to_owned(),
-                buzz_agent_pubkey: pk.to_owned(),
-            });
-            return Ok(out);
+        } else if prior_session.is_none() {
+            buzz_rejection = Some(
+                "prior attempt job session_id is missing; refusing Buzz sandbox checkpoint restore"
+                    .to_owned(),
+            );
         } else {
-            buzz_rejection =
-                Some("Buzz sandbox checkpoint missing thread/channel/pubkey metadata".to_owned());
+            let live_sb = match (sandbox_control, prior_session) {
+                (Some(sc), Some(sid)) => match sc.checkpoint_status(sid).await {
+                    Ok(sb) => sb,
+                    Err(err) => {
+                        buzz_rejection = Some(format!(
+                            "live Buzz sandbox checkpoint probe failed ({err}); refusing restore from metadata alone"
+                        ));
+                        None
+                    }
+                },
+                _ => None,
+            };
+
+            if buzz_rejection.is_none() {
+                let Some(sb) = live_sb else {
+                    buzz_rejection = Some(
+                        "live Buzz sandbox tombstone is unavailable; refusing checkpoint restore from metadata alone"
+                            .to_owned(),
+                    );
+                    // Fall through to Path B / Path C below.
+                    return finalize_unverified_buzz_checkpoint(
+                        runner,
+                        git,
+                        db,
+                        run,
+                        cp,
+                        selected_provider,
+                        repo,
+                        remote_url,
+                        current_base,
+                        allow_root_agents_md_edits,
+                        enforce_secret_scan,
+                        same_provider,
+                        out,
+                        buzz_rejection,
+                    )
+                    .await;
+                };
+
+                let sb_src = sb.checkpoint_source.as_deref();
+                let sb_key = sb.checkpoint.as_deref();
+                let live_session = sb
+                    .session_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let session_matches = live_session.is_some() && live_session == prior_session;
+                let expected_sandbox_name = cp
+                    .buzz_sandbox_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let live_sandbox_name = (!sb.name.trim().is_empty()).then_some(sb.name.trim());
+                let sandbox_name_matches =
+                    expected_sandbox_name.is_some() && expected_sandbox_name == live_sandbox_name;
+                let cp_key = cp.buzz_checkpoint_key.as_deref().map(str::trim);
+                let live_key = sb_key.map(str::trim);
+                let checkpoint_identity_matches =
+                    is_valid_buzz_s3_checkpoint(cp_key, cp.buzz_checkpoint_src.as_deref())
+                        && cp_key == live_key;
+
+                if sb_src == Some("quarantine") {
+                    let reason =
+                        "Buzz sandbox checkpoint is quarantined (failed secret scan); refusing auto-restore"
+                            .to_owned();
+                    let _ = db
+                        .update_checkpoint_verification(
+                            cp.id.clone(),
+                            "quarantined".to_owned(),
+                            Some(reason.clone()),
+                        )
+                        .await;
+                    buzz_rejection = Some(reason);
+                } else if sb.deleting {
+                    buzz_rejection = Some(
+                        "prior Buzz sandbox tombstone is currently deleting; cannot restore S3 checkpoint"
+                            .to_owned(),
+                    );
+                } else if sb.lifecycle.as_deref() != Some("ended") {
+                    buzz_rejection = Some(format!(
+                        "prior Buzz sandbox is not in `ended` tombstone state (lifecycle={}); cannot restore S3 checkpoint",
+                        sb.lifecycle.as_deref().unwrap_or("unknown")
+                    ));
+                } else if sb.operating_mode.as_deref() != Some("Suspended") {
+                    buzz_rejection = Some(format!(
+                        "prior Buzz sandbox is not `Suspended` (operating_mode={}); cannot restore S3 checkpoint",
+                        sb.operating_mode.as_deref().unwrap_or("unknown")
+                    ));
+                } else if !session_matches || !sandbox_name_matches {
+                    buzz_rejection = Some(
+                        "live Buzz sandbox tombstone identity does not match prior attempt session"
+                            .to_owned(),
+                    );
+                } else if !is_valid_buzz_s3_checkpoint(sb_key, sb_src) {
+                    let reason = format!(
+                        "Buzz sandbox checkpoint unavailable (source={:?}, key={:?})",
+                        sb_src, sb_key
+                    );
+                    let _ = db
+                        .update_checkpoint_verification(
+                            cp.id.clone(),
+                            "invalidated".to_owned(),
+                            Some(reason.clone()),
+                        )
+                        .await;
+                    buzz_rejection = Some(reason);
+                } else if !checkpoint_identity_matches {
+                    buzz_rejection = Some(
+                        "live Buzz sandbox checkpoint key does not match recorded checkpoint identity"
+                            .to_owned(),
+                    );
+                } else if let (Some(ch), Some(root), Some(pk)) = (
+                    sb.channel_id.as_deref(),
+                    sb.thread_root.as_deref(),
+                    sb.agent_pubkey.as_deref(),
+                ) {
+                    let live_channel_uuid = uuid::Uuid::parse_str(ch.trim()).ok();
+                    let cp_channel_uuid = cp
+                        .buzz_channel_id
+                        .as_deref()
+                        .and_then(|c| uuid::Uuid::parse_str(c.trim()).ok());
+                    let valid_tuple = live_channel_uuid.is_some() && is_hex64(root) && is_hex64(pk);
+                    let channel_matches =
+                        cp_channel_uuid.is_some() && cp_channel_uuid == live_channel_uuid;
+                    let root_matches = cp.buzz_thread_root.as_deref() == Some(root);
+                    let pubkey_matches = cp.buzz_agent_pubkey.as_deref() == Some(pk);
+                    if !valid_tuple || !channel_matches || !root_matches || !pubkey_matches {
+                        buzz_rejection = Some(
+                            "live Buzz sandbox thread/channel/agent metadata is malformed or mismatched"
+                                .to_owned(),
+                        );
+                    } else {
+                        let _ = db
+                            .update_checkpoint_verification(cp.id.clone(), "valid".to_owned(), None)
+                            .await;
+                        out.base.workspace_restored = true;
+                        out.resume_target = Some(CoderResumeTarget {
+                            buzz_channel_id: ch.to_owned(),
+                            buzz_thread_root: root.to_owned(),
+                            buzz_agent_pubkey: pk.to_owned(),
+                        });
+                        if cp.attempt >= 1 {
+                            if let (Some(sid), Some(key)) = (live_session, live_key) {
+                                out.verified_checkpoint_source =
+                                    Some(order_up_adapters::buzz::DirectJobCheckpointSource {
+                                        session: sid.to_owned(),
+                                        attempt: cp.attempt.to_string(),
+                                        checkpoint_key: key.to_owned(),
+                                    });
+                            }
+                        }
+                        return Ok(out);
+                    }
+                } else {
+                    buzz_rejection = Some(
+                        "live Buzz sandbox tombstone missing thread/channel/pubkey metadata"
+                            .to_owned(),
+                    );
+                }
+            }
         }
     }
 
+    finalize_unverified_buzz_checkpoint(
+        runner,
+        git,
+        db,
+        run,
+        cp,
+        selected_provider,
+        repo,
+        remote_url,
+        current_base,
+        allow_root_agents_md_edits,
+        enforce_secret_scan,
+        same_provider,
+        out,
+        buzz_rejection,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_unverified_buzz_checkpoint(
+    runner: &dyn CommandRunner,
+    git: &GitOps,
+    db: &OrderUpWriteDb,
+    run: &RunRow,
+    cp: &RunCheckpointRow,
+    selected_provider: &str,
+    repo: &Path,
+    remote_url: &str,
+    current_base: &str,
+    allow_root_agents_md_edits: bool,
+    enforce_secret_scan: bool,
+    same_provider: bool,
+    mut out: RemoteRestoreOutcome,
+    buzz_rejection: Option<String>,
+) -> Result<RemoteRestoreOutcome> {
     // 3. Path B: Read-only verified `remote_git_ref` (cross-provider failover or post-packaging).
     if let (Some(branch), Some(expected_head)) = (
         cp.remote_branch
@@ -2020,7 +2210,7 @@ pub fn format_remote_recovery_brief(
     if outcome.resume_target.is_some() {
         base_brief = base_brief.replacen(
             "Workspace state: restored cleanly from verified checkpoint",
-            "Workspace state: resuming in-thread from verified Buzz S3 sandbox checkpoint",
+            "Workspace state: requesting in-thread recovery from verified Buzz S3 sandbox checkpoint (confirm workspace contents before continuing)",
             1,
         );
     } else if let (Some(ref branch), Some(ref head)) = (
@@ -4656,6 +4846,555 @@ mod tests {
         .await
         .expect("start-patch diff succeeds");
         assert_eq!(patch_vs_cp, vec!["src/session.rs".to_owned()]);
+
+        writer_cancel.cancel();
+        let _ = writer_task.await;
+    }
+
+    #[tokio::test]
+    async fn verify_remote_checkpoint_fails_closed_on_missing_stuck_stale_mismatched_and_quarantined_evidence(
+    ) {
+        use async_trait::async_trait;
+        use order_up_adapters::error::{AdapterError, AdapterResult};
+
+        enum StubStatus {
+            Found(Box<SandboxSummary>),
+            Missing,
+            Error,
+        }
+
+        struct StubSandboxControl(StubStatus);
+        #[async_trait]
+        impl SandboxControl for StubSandboxControl {
+            async fn stop_sandbox(&self, _sandbox_name: &str) -> AdapterResult<()> {
+                Ok(())
+            }
+            async fn cancel_worker_claim(&self, _claim_name: &str) -> AdapterResult<()> {
+                Ok(())
+            }
+            async fn checkpoint_status(
+                &self,
+                _session_id: &str,
+            ) -> AdapterResult<Option<SandboxSummary>> {
+                match &self.0 {
+                    StubStatus::Found(sb) => Ok(Some((**sb).clone())),
+                    StubStatus::Missing => Ok(None),
+                    StubStatus::Error => Err(AdapterError::unavailable("k8s api unreachable")),
+                }
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("remote-fail-closed.sqlite3");
+        let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+        let writer_cancel = tokio_util::sync::CancellationToken::new();
+        let writer_task = tokio::spawn(writer.run(writer_cancel.clone()));
+        let runner = TokioCommandRunner;
+        let git = GitOps::new(std::sync::Arc::new(TokioCommandRunner));
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let run_id = "run-fail-closed".to_owned();
+        let run = insert_remote_checkpoint_run(&db, &run_id).await;
+        let base_sha = "1".repeat(40);
+        let stale_base_sha = "2".repeat(40);
+        let channel_id = "00000000-0000-4000-8000-000000000001".to_owned();
+        let thread_root = "9".repeat(64);
+        let agent_pk = "a".repeat(64);
+
+        let valid_listed_sb: SandboxSummary = serde_json::from_value(serde_json::json!({
+            "name": "sb-listed-1",
+            "session_id": "sess-1",
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "agent_pubkey": agent_pk,
+            "operating_mode": "Suspended",
+            "lifecycle": "ended",
+            "ended_reason": "lost",
+            "checkpoint": "dev/gen1/11111111-2222-3333-4444-555555555555.tar.gz",
+            "checkpoint_source": "listed",
+            "agent_started": true,
+            "deleting": false,
+        }))
+        .unwrap();
+
+        capture_remote_checkpoint(
+            &db,
+            RemoteCheckpointCaptureParams {
+                run: &run,
+                base_sha: &base_sha,
+                trigger: "sandbox_ended",
+                provider: Some("codex"),
+                model: Some("gpt-5.4"),
+                last_error: Some("spot pod lost"),
+                sandbox: Some(&valid_listed_sb),
+                remote_branch: None,
+                head_sha: None,
+                tree_sha: None,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("cp created");
+        let cp = db
+            .latest_run_checkpoint(&run_id, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 1. Metadata alone (no SandboxControl, missing tombstone, or probe error) NEVER claims recovery.
+        for (label, sc_opt) in [
+            ("no_sandbox_control", None),
+            (
+                "missing_tombstone",
+                Some(StubSandboxControl(StubStatus::Missing)),
+            ),
+            ("probe_error", Some(StubSandboxControl(StubStatus::Error))),
+        ] {
+            let out = verify_remote_checkpoint(
+                &runner,
+                &git,
+                &db,
+                sc_opt.as_ref().map(|s| s as &dyn SandboxControl),
+                &run,
+                &cp,
+                Some("sess-1"),
+                "codex",
+                &work,
+                "https://example.invalid/repo.git",
+                &base_sha,
+                "stage-r1",
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !out.base.workspace_restored && out.resume_target.is_none(),
+                "{label} must fail closed and never claim recovery from metadata alone"
+            );
+        }
+
+        // 2. Stuck/pending tombstones, deleting, mismatched identity, and bad keys fail closed.
+        let mut ending = valid_listed_sb.clone();
+        ending.lifecycle = Some("ending".to_owned());
+
+        let mut still_live = valid_listed_sb.clone();
+        still_live.lifecycle = Some("live".to_owned());
+
+        let mut not_suspended = valid_listed_sb.clone();
+        not_suspended.operating_mode = Some("Active".to_owned());
+
+        let mut deleting = valid_listed_sb.clone();
+        deleting.deleting = true;
+
+        let mut wrong_session = valid_listed_sb.clone();
+        wrong_session.session_id = Some("sess-other".to_owned());
+
+        let mut wrong_thread = valid_listed_sb.clone();
+        wrong_thread.thread_root = Some("b".repeat(64));
+
+        let mut bad_source = valid_listed_sb.clone();
+        bad_source.checkpoint_source = Some("manual".to_owned());
+
+        let mut traversal_key = valid_listed_sb.clone();
+        traversal_key.checkpoint = Some("../escape.tar.gz".to_owned());
+
+        for (label, bad_sb) in [
+            ("ending", ending),
+            ("live", still_live),
+            ("active_operating_mode", not_suspended),
+            ("deleting", deleting),
+            ("wrong_session", wrong_session),
+            ("wrong_thread", wrong_thread),
+            ("unsupported_source", bad_source),
+            ("traversal_key", traversal_key),
+        ] {
+            // Re-capture clean pending checkpoint row so earlier invalidation tests don't mask later ones.
+            capture_remote_checkpoint(
+                &db,
+                RemoteCheckpointCaptureParams {
+                    run: &run,
+                    base_sha: &base_sha,
+                    trigger: "sandbox_ended",
+                    provider: Some("codex"),
+                    model: Some("gpt-5.4"),
+                    last_error: Some("spot pod lost"),
+                    sandbox: Some(&valid_listed_sb),
+                    remote_branch: None,
+                    head_sha: None,
+                    tree_sha: None,
+                },
+            )
+            .await
+            .unwrap();
+            let fresh_cp = db
+                .latest_run_checkpoint(&run_id, Some(1))
+                .await
+                .unwrap()
+                .unwrap();
+            let sc = StubSandboxControl(StubStatus::Found(Box::new(bad_sb)));
+            let out = verify_remote_checkpoint(
+                &runner,
+                &git,
+                &db,
+                Some(&sc),
+                &run,
+                &fresh_cp,
+                Some("sess-1"),
+                "codex",
+                &work,
+                "https://example.invalid/repo.git",
+                &base_sha,
+                "stage-r1",
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !out.base.workspace_restored && out.resume_target.is_none(),
+                "{label} must fail closed"
+            );
+        }
+
+        // 3. Stale base_sha fails closed.
+        let sc_ok = StubSandboxControl(StubStatus::Found(Box::new(valid_listed_sb.clone())));
+        capture_remote_checkpoint(
+            &db,
+            RemoteCheckpointCaptureParams {
+                run: &run,
+                base_sha: &base_sha,
+                trigger: "sandbox_ended",
+                provider: Some("codex"),
+                model: Some("gpt-5.4"),
+                last_error: Some("spot pod lost"),
+                sandbox: Some(&valid_listed_sb),
+                remote_branch: None,
+                head_sha: None,
+                tree_sha: None,
+            },
+        )
+        .await
+        .unwrap();
+        let stale_cp = db
+            .latest_run_checkpoint(&run_id, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let stale_out = verify_remote_checkpoint(
+            &runner,
+            &git,
+            &db,
+            Some(&sc_ok),
+            &run,
+            &stale_cp,
+            Some("sess-1"),
+            "codex",
+            &work,
+            "https://example.invalid/repo.git",
+            &stale_base_sha,
+            "stage-r1",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!stale_out.base.workspace_restored);
+        assert!(stale_out.resume_target.is_none());
+
+        // 4. Valid listed intermediate checkpoint succeeds and brief requests confirmation.
+        capture_remote_checkpoint(
+            &db,
+            RemoteCheckpointCaptureParams {
+                run: &run,
+                base_sha: &base_sha,
+                trigger: "sandbox_ended",
+                provider: Some("codex"),
+                model: Some("gpt-5.4"),
+                last_error: Some("spot pod lost"),
+                sandbox: Some(&valid_listed_sb),
+                remote_branch: None,
+                head_sha: None,
+                tree_sha: None,
+            },
+        )
+        .await
+        .unwrap();
+        let valid_cp = db
+            .latest_run_checkpoint(&run_id, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let ok_out = verify_remote_checkpoint(
+            &runner,
+            &git,
+            &db,
+            Some(&sc_ok),
+            &run,
+            &valid_cp,
+            Some("sess-1"),
+            "codex",
+            &work,
+            "https://example.invalid/repo.git",
+            &base_sha,
+            "stage-r1",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(ok_out.base.workspace_restored);
+        assert_eq!(
+            ok_out.resume_target,
+            Some(CoderResumeTarget {
+                buzz_channel_id: channel_id,
+                buzz_thread_root: thread_root,
+                buzz_agent_pubkey: agent_pk,
+            })
+        );
+        let brief = format_remote_recovery_brief(&ok_out, &[]);
+        assert!(brief.contains("requesting in-thread recovery"));
+        assert!(brief.contains("Buzz S3 sandbox checkpoint"));
+
+        writer_cancel.cancel();
+        let _ = writer_task.await;
+    }
+
+    #[tokio::test]
+    async fn verify_remote_checkpoint_fails_closed_on_missing_session_base_or_checkpoint_identity()
+    {
+        use async_trait::async_trait;
+        use order_up_adapters::error::AdapterResult;
+
+        struct StaticSandboxControl(Option<SandboxSummary>);
+        #[async_trait]
+        impl SandboxControl for StaticSandboxControl {
+            async fn stop_sandbox(&self, _sandbox_name: &str) -> AdapterResult<()> {
+                Ok(())
+            }
+            async fn cancel_worker_claim(&self, _claim_name: &str) -> AdapterResult<()> {
+                Ok(())
+            }
+            async fn checkpoint_status(
+                &self,
+                _session_id: &str,
+            ) -> AdapterResult<Option<SandboxSummary>> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("remote-missing-evidence.sqlite3");
+        let (db, writer) = OrderUpWriteDb::open(&db_path, 32, None).await.unwrap();
+        let writer_cancel = tokio_util::sync::CancellationToken::new();
+        let writer_task = tokio::spawn(writer.run(writer_cancel.clone()));
+        let runner = TokioCommandRunner;
+        let git = GitOps::new(std::sync::Arc::new(TokioCommandRunner));
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+
+        let run_id = "run-missing-evidence".to_owned();
+        let run = insert_remote_checkpoint_run(&db, &run_id).await;
+        let base_sha = "1".repeat(40);
+        let channel_id = "00000000-0000-4000-8000-000000000001".to_owned();
+        let thread_root = "9".repeat(64);
+        let agent_pk = "a".repeat(64);
+
+        let valid_sb: SandboxSummary = serde_json::from_value(serde_json::json!({
+            "name": "sb-strict-1",
+            "session_id": "sess-1",
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "agent_pubkey": agent_pk,
+            "operating_mode": "Suspended",
+            "lifecycle": "ended",
+            "ended_reason": "lost",
+            "checkpoint": "dev/gen1/11111111-2222-3333-4444-555555555555.tar.gz",
+            "checkpoint_source": "listed",
+            "agent_started": true,
+            "deleting": false,
+        }))
+        .unwrap();
+
+        capture_remote_checkpoint(
+            &db,
+            RemoteCheckpointCaptureParams {
+                run: &run,
+                base_sha: &base_sha,
+                trigger: "sandbox_ended",
+                provider: Some("codex"),
+                model: Some("gpt-5.4"),
+                last_error: Some("spot pod lost"),
+                sandbox: Some(&valid_sb),
+                remote_branch: None,
+                head_sha: None,
+                tree_sha: None,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("cp created");
+        let base_cp = db
+            .latest_run_checkpoint(&run_id, Some(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let sc_valid = StaticSandboxControl(Some(valid_sb.clone()));
+
+        // 1. Missing or blank prior_session_id fails closed.
+        for (label, prior_sid) in [
+            ("none_prior_session", None),
+            ("blank_prior_session", Some("   ")),
+        ] {
+            let out = verify_remote_checkpoint(
+                &runner,
+                &git,
+                &db,
+                Some(&sc_valid),
+                &run,
+                &base_cp,
+                prior_sid,
+                "codex",
+                &work,
+                "https://example.invalid/repo.git",
+                &base_sha,
+                "stage-r1",
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !out.base.workspace_restored && out.resume_target.is_none(),
+                "{label} must fail closed"
+            );
+            assert!(
+                out.base
+                    .downgrade_reason
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("session_id"),
+                "{label} should report missing prior session_id"
+            );
+        }
+
+        // 2. Live tombstone missing or blank session_id fails closed.
+        for (label, sb_sid) in [
+            ("missing_live_session", None),
+            ("blank_live_session", Some("  ".to_owned())),
+        ] {
+            let mut sb = valid_sb.clone();
+            sb.session_id = sb_sid;
+            let sc = StaticSandboxControl(Some(sb));
+            let out = verify_remote_checkpoint(
+                &runner,
+                &git,
+                &db,
+                Some(&sc),
+                &run,
+                &base_cp,
+                Some("sess-1"),
+                "codex",
+                &work,
+                "https://example.invalid/repo.git",
+                &base_sha,
+                "stage-r1",
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !out.base.workspace_restored && out.resume_target.is_none(),
+                "{label} must fail closed"
+            );
+        }
+
+        // 3. Empty or non-hex40 checkpoint base_sha or current_base fails closed.
+        for (label, cp_base, cur_base) in [
+            ("empty_cp_base", "".to_owned(), base_sha.as_str()),
+            ("short_cp_base", "deadbeef".to_owned(), base_sha.as_str()),
+            ("empty_current_base", base_sha.clone(), ""),
+            ("invalid_current_base", base_sha.clone(), "not-a-sha"),
+        ] {
+            let mut cp = base_cp.clone();
+            cp.base_sha = cp_base;
+            let out = verify_remote_checkpoint(
+                &runner,
+                &git,
+                &db,
+                Some(&sc_valid),
+                &run,
+                &cp,
+                Some("sess-1"),
+                "codex",
+                &work,
+                "https://example.invalid/repo.git",
+                cur_base,
+                "stage-r1",
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !out.base.workspace_restored && out.resume_target.is_none(),
+                "{label} must fail closed"
+            );
+        }
+
+        // 4. Missing or mismatched recorded checkpoint identity fields fail closed.
+        let mut missing_sb_name = base_cp.clone();
+        missing_sb_name.buzz_sandbox_name = None;
+
+        let mut missing_cp_key = base_cp.clone();
+        missing_cp_key.buzz_checkpoint_key = None;
+
+        let mut mismatched_cp_key = base_cp.clone();
+        mismatched_cp_key.buzz_checkpoint_key =
+            Some("dev/gen1/99999999-2222-3333-4444-555555555555.tar.gz".to_owned());
+
+        let mut missing_channel = base_cp.clone();
+        missing_channel.buzz_channel_id = None;
+
+        let mut missing_root = base_cp.clone();
+        missing_root.buzz_thread_root = None;
+
+        let mut missing_pubkey = base_cp.clone();
+        missing_pubkey.buzz_agent_pubkey = None;
+
+        for (label, bad_cp) in [
+            ("missing_sandbox_name", missing_sb_name),
+            ("missing_checkpoint_key", missing_cp_key),
+            ("mismatched_checkpoint_key", mismatched_cp_key),
+            ("missing_channel_id", missing_channel),
+            ("missing_thread_root", missing_root),
+            ("missing_agent_pubkey", missing_pubkey),
+        ] {
+            let out = verify_remote_checkpoint(
+                &runner,
+                &git,
+                &db,
+                Some(&sc_valid),
+                &run,
+                &bad_cp,
+                Some("sess-1"),
+                "codex",
+                &work,
+                "https://example.invalid/repo.git",
+                &base_sha,
+                "stage-r1",
+                false,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !out.base.workspace_restored && out.resume_target.is_none(),
+                "{label} must fail closed"
+            );
+        }
 
         writer_cancel.cancel();
         let _ = writer_task.await;

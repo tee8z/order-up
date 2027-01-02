@@ -22066,6 +22066,7 @@ async fn direct_sandbox_manager_starts_job_from_bind_callback_on_real_thread_roo
                 sandbox_manager_token_file: Some(token_file.clone()),
                 ingest_url: Some(ingest_url.to_owned()),
                 developer: Some("tee8z".to_owned()),
+                sandbox_checkpoint_recovery: false,
             });
         },
     )
@@ -22321,6 +22322,7 @@ fn direct_job_events_config(token_file: &Path) -> order_up_adapters::buzz::BuzzJ
             "http://order-up-server.buzz-paseo.svc.cluster.local:8741/api/v1/job-events".to_owned(),
         ),
         developer: Some("tee8z".to_owned()),
+        sandbox_checkpoint_recovery: false,
     }
 }
 
@@ -22758,6 +22760,7 @@ async fn legacy_job_events_without_sandbox_manager_url_preserves_bind_marker_and
                 sandbox_manager_token_file: None,
                 ingest_url: None,
                 developer: None,
+                sandbox_checkpoint_recovery: false,
             });
         },
     )
@@ -48241,6 +48244,663 @@ mod unlaunched_over_limit_coder_cleanup_tests {
         assert_ne!(s6.queued_runs[0], flaky_3);
 
         close_writer(h.writer).await;
+    }
+
+    struct DynamicSandboxControl {
+        by_session: std::sync::Mutex<
+            std::collections::HashMap<String, order_up_adapters::cluster::SandboxSummary>,
+        >,
+    }
+
+    impl DynamicSandboxControl {
+        fn new() -> Self {
+            Self {
+                by_session: std::sync::Mutex::new(std::collections::HashMap::new()),
+            }
+        }
+
+        fn set(&self, session: &str, sb: order_up_adapters::cluster::SandboxSummary) {
+            self.by_session
+                .lock()
+                .unwrap()
+                .insert(session.to_owned(), sb);
+        }
+    }
+
+    #[async_trait]
+    impl order_up_adapters::cluster::SandboxControl for DynamicSandboxControl {
+        async fn stop_sandbox(&self, _: &str) -> AdapterResult<()> {
+            Ok(())
+        }
+        async fn cancel_worker_claim(&self, _: &str) -> AdapterResult<()> {
+            Ok(())
+        }
+        async fn checkpoint_status(
+            &self,
+            session: &str,
+        ) -> AdapterResult<Option<order_up_adapters::cluster::SandboxSummary>> {
+            Ok(self.by_session.lock().unwrap().get(session).cloned())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_tombstone_summary(
+        name: &str,
+        session_id: &str,
+        channel_id: &str,
+        thread_root: &str,
+        agent_pubkey: &str,
+        lifecycle: &str,
+        operating_mode: &str,
+        checkpoint_source: Option<&str>,
+        deleting: bool,
+    ) -> order_up_adapters::cluster::SandboxSummary {
+        serde_json::from_value(json!({
+            "name": name,
+            "session_id": session_id,
+            "channel_id": channel_id,
+            "thread_root": thread_root,
+            "agent_pubkey": agent_pubkey,
+            "operating_mode": operating_mode,
+            "lifecycle": lifecycle,
+            "ended_reason": "lost",
+            "checkpoint": checkpoint_source
+                .map(|_| "dev/gen1/11111111-2222-3333-4444-555555555555.tar.gz"),
+            "checkpoint_source": checkpoint_source,
+            "agent_started": true,
+            "deleting": deleting,
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn direct_job_interrupted_first_attempt_to_confirmed_checkpoint_resume() {
+        let roster_dir = tempfile::tempdir().unwrap();
+        let channel_id = Uuid::new_v4().to_string();
+        let agent_pk = "a".repeat(64);
+        let roster_path = roster_dir.path().join("buzz-paseo-agents.json");
+        std::fs::write(
+            &roster_path,
+            json!([
+                { "id": "codex", "label": "Codex", "agent": agent_pk, "channel": channel_id },
+                { "id": "claude", "label": "Claude", "agent": "b".repeat(64), "channel": channel_id }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let token_file = roster_dir.path().join("sandbox-manager.token");
+        std::fs::write(&token_file, "direct-token\n").unwrap();
+
+        let h = setup_harness_with_config(
+            CoderBehavior::AddFeatureAndTest,
+            MockVerifier::new(true),
+            None,
+            1,
+            1,
+            0,
+            |cfg| {
+                cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+                cfg.buzz_agents_file = Some(roster_path.clone());
+                let mut je = direct_job_events_config(&token_file);
+                je.sandbox_checkpoint_recovery = true;
+                cfg.job_events = Some(je);
+            },
+        )
+        .await;
+
+        let mock_manager = Arc::new(order_up_adapters::buzz::MockDirectSandboxManagerClient::new());
+        let sandbox_control = Arc::new(DynamicSandboxControl::new());
+        let mut h = restart_with_sandbox(h, Some(sandbox_control.clone())).await;
+        h.controller = h
+            .controller
+            .with_direct_sandbox_manager(mock_manager.clone());
+        *h.paseo.coder_status_override.lock().unwrap() = Some("running".to_owned());
+
+        // Attempt 1: normal direct job launch omits recovery.
+        let queued = h
+            .controller
+            .handle_rpc(json!({
+                "action": "queue",
+                "issue_id": 92,
+                "seq": 1,
+                "target_id": "demo"
+            }))
+            .await
+            .unwrap();
+        let run_id = queued["run_id"].as_str().unwrap().to_owned();
+        let (stage, summary) = run_until_stage(&h, &run_id, "coding", 10).await;
+        assert_eq!(stage, "coding", "summary: {summary}");
+
+        let nonce1 = {
+            let prompts = h.paseo.coder_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 1);
+            let lines: Vec<&str> = prompts[0].lines().collect();
+            assert_ne!(
+                lines.get(1).copied(),
+                Some(order_up_adapters::buzz::JOB_CHECKPOINT_MARKER),
+                "ordinary attempt 1 launch must not emit checkpoint marker on line 2"
+            );
+            bind_marker_nonce(&prompts[0])
+        };
+        let root1 = "e".repeat(64);
+        h.controller
+            .bind_job_thread(order_up_controller::BindThreadRequest {
+                nonce: nonce1,
+                agent: agent_pk.clone(),
+                channel_id: channel_id.clone(),
+                thread_root: root1.clone(),
+            })
+            .await
+            .expect("attempt 1 bind succeeds");
+        let calls1 = mock_manager.start_calls();
+        assert_eq!(calls1.len(), 1);
+        assert_eq!(calls1[0].thread_root, root1);
+        assert_eq!(calls1[0].recovery, None);
+        assert_eq!(calls1[0].checkpoint_source, None);
+        let session1 = calls1[0].job_events.scope.session.clone();
+        let token1 = calls1[0].job_events.ingest_token.clone();
+
+        // Simulate abrupt Sandbox loss during Turn 1 with reaper listed intermediate tombstone.
+        sandbox_control.set(
+            &session1,
+            make_tombstone_summary(
+                "sandbox-1",
+                &session1,
+                &channel_id,
+                &root1,
+                &agent_pk,
+                "ended",
+                "Suspended",
+                Some("listed"),
+                false,
+            ),
+        );
+
+        // Next ticks detect sandbox loss, capture buzz_sandbox checkpoint, and auto-recover to Attempt 2.
+        for _ in 0..8 {
+            h.controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            let run =
+                h.db.read_handle()
+                    .run_by_id(&run_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            if run.attempt == 2 && run.stage == "coding" {
+                break;
+            }
+        }
+        let run2 =
+            h.db.read_handle()
+                .run_by_id(&run_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(run2.attempt, 2);
+        assert_eq!(run2.stage, "coding");
+
+        let nonce2 = {
+            let prompts = h.paseo.coder_prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 2);
+            let lines: Vec<&str> = prompts[1].lines().collect();
+            assert_eq!(
+                lines.get(1).copied(),
+                Some(order_up_adapters::buzz::JOB_CHECKPOINT_MARKER),
+                "verified direct checkpoint retry must place exact checkpoint marker on line 2"
+            );
+            assert!(
+                prompts[1].contains("Buzz S3 sandbox checkpoint"),
+                "attempt 2 brief should note verified S3 checkpoint recovery request"
+            );
+            bind_marker_nonce(&prompts[1])
+        };
+
+        // Pre-sign bridge lookup returns pinned thread_root without consuming nonce or starting job.
+        let resolved_root = h
+            .controller
+            .resolve_checkpoint(&order_up_controller::ResolveCheckpointRequest {
+                op: order_up_controller::ResolveCheckpointOp::ResolveCheckpoint,
+                nonce: nonce2.clone(),
+                agent: agent_pk.clone(),
+                channel_id: channel_id.clone(),
+            })
+            .expect("resolve_checkpoint returns pinned thread_root");
+        assert_eq!(resolved_root, root1);
+        assert_eq!(
+            mock_manager.start_calls().len(),
+            1,
+            "resolve_checkpoint must not start the sandbox"
+        );
+
+        // Confirmed resume on the exact same (channel_id, root1) sends recovery={"mode":"checkpoint"}
+        // alongside verified prior-attempt checkpoint_source while binding scope/token to attempt 2.
+        h.controller
+            .bind_job_thread(order_up_controller::BindThreadRequest {
+                nonce: nonce2.clone(),
+                agent: agent_pk.clone(),
+                channel_id: channel_id.clone(),
+                thread_root: resolved_root,
+            })
+            .await
+            .expect("attempt 2 checkpoint recovery bind succeeds");
+
+        // Replay of resolve_checkpoint or bind_job_thread after final bind fails closed.
+        assert!(h
+            .controller
+            .resolve_checkpoint(&order_up_controller::ResolveCheckpointRequest {
+                op: order_up_controller::ResolveCheckpointOp::ResolveCheckpoint,
+                nonce: nonce2.clone(),
+                agent: agent_pk.clone(),
+                channel_id: channel_id.clone(),
+            })
+            .is_err());
+
+        let calls2 = mock_manager.start_calls();
+        assert_eq!(calls2.len(), 2);
+        assert_eq!(calls2[1].thread_root, root1);
+        assert_eq!(calls2[1].channel_id, channel_id);
+        assert_eq!(calls2[1].agent_pubkey, agent_pk);
+        assert_eq!(calls2[1].job_events.scope.run, run_id);
+        assert_eq!(calls2[1].job_events.scope.attempt, "2");
+        assert_ne!(calls2[1].job_events.scope.session, session1);
+        assert_ne!(calls2[1].job_events.ingest_token, token1);
+        assert_eq!(
+            calls2[1].recovery,
+            Some(order_up_adapters::buzz::DirectJobRecovery::checkpoint())
+        );
+        assert_eq!(
+            calls2[1].checkpoint_source,
+            Some(order_up_adapters::buzz::DirectJobCheckpointSource {
+                session: session1.clone(),
+                attempt: "1".to_owned(),
+                checkpoint_key: "dev/gen1/11111111-2222-3333-4444-555555555555.tar.gz".to_owned(),
+            })
+        );
+
+        // Existing retry limits preserved: losing Attempt 2 stops in needs_you (no new automatic retries).
+        let session2 = calls2[1].job_events.scope.session.clone();
+        sandbox_control.set(
+            &session2,
+            make_tombstone_summary(
+                "sandbox-2",
+                &session2,
+                &channel_id,
+                &root1,
+                &agent_pk,
+                "ended",
+                "Suspended",
+                Some("listed"),
+                false,
+            ),
+        );
+        let (stage_after, _) = run_until_stage(&h, &run_id, "needs_you", 10).await;
+        assert_eq!(stage_after, "needs_you");
+        let run_final =
+            h.db.read_handle()
+                .run_by_id(&run_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            run_final.attempt, 2,
+            "max_auto_recoveries=1 must not launch a 3rd attempt automatically"
+        );
+
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn direct_job_checkpoint_recovery_stuck_tombstone_refusal_and_rollout_compatibility() {
+        let roster_dir = tempfile::tempdir().unwrap();
+        let channel_id = Uuid::new_v4().to_string();
+        let agent_pk = "a".repeat(64);
+        let roster_path = roster_dir.path().join("buzz-paseo-agents.json");
+        std::fs::write(
+            &roster_path,
+            json!([
+                { "id": "codex", "label": "Codex", "agent": agent_pk, "channel": channel_id },
+                { "id": "claude", "label": "Claude", "agent": "b".repeat(64), "channel": channel_id }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let token_file = roster_dir.path().join("sandbox-manager.token");
+        std::fs::write(&token_file, "direct-token\n").unwrap();
+
+        // Subcase A: Rollout gate OFF (default) preserves older buzz-sandbox-reaper compatibility.
+        {
+            let h = setup_harness_with_config(
+                CoderBehavior::AddFeatureAndTest,
+                MockVerifier::new(true),
+                None,
+                1,
+                1,
+                0,
+                |cfg| {
+                    cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+                    cfg.buzz_agents_file = Some(roster_path.clone());
+                    let je = direct_job_events_config(&token_file);
+                    assert!(!je.sandbox_checkpoint_recovery);
+                    cfg.job_events = Some(je);
+                },
+            )
+            .await;
+            let mock_manager =
+                Arc::new(order_up_adapters::buzz::MockDirectSandboxManagerClient::new());
+            let sandbox_control = Arc::new(DynamicSandboxControl::new());
+            let mut h = restart_with_sandbox(h, Some(sandbox_control.clone())).await;
+            h.controller = h
+                .controller
+                .with_direct_sandbox_manager(mock_manager.clone());
+            *h.paseo.coder_status_override.lock().unwrap() = Some("running".to_owned());
+
+            let queued = h
+                .controller
+                .handle_rpc(
+                    json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}),
+                )
+                .await
+                .unwrap();
+            let run_id = queued["run_id"].as_str().unwrap().to_owned();
+            let (stage, _) = run_until_stage(&h, &run_id, "coding", 10).await;
+            assert_eq!(stage, "coding");
+            let nonce1 = bind_marker_nonce(&h.paseo.coder_prompts.lock().unwrap()[0]);
+            let root1 = "e".repeat(64);
+            h.controller
+                .bind_job_thread(order_up_controller::BindThreadRequest {
+                    nonce: nonce1,
+                    agent: agent_pk.clone(),
+                    channel_id: channel_id.clone(),
+                    thread_root: root1.clone(),
+                })
+                .await
+                .unwrap();
+            let session1 = mock_manager.start_calls()[0]
+                .job_events
+                .scope
+                .session
+                .clone();
+            sandbox_control.set(
+                &session1,
+                make_tombstone_summary(
+                    "sandbox-1",
+                    &session1,
+                    &channel_id,
+                    &root1,
+                    &agent_pk,
+                    "ended",
+                    "Suspended",
+                    Some("listed"),
+                    false,
+                ),
+            );
+            for _ in 0..8 {
+                h.controller
+                    .run_tick(CancellationToken::new(), true)
+                    .await
+                    .unwrap();
+                let run =
+                    h.db.read_handle()
+                        .run_by_id(&run_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                if run.attempt == 2 && run.stage == "coding" {
+                    break;
+                }
+            }
+            let prompt2 = h.paseo.coder_prompts.lock().unwrap()[1].clone();
+            assert!(
+                !prompt2.contains("Buzz S3 sandbox checkpoint"),
+                "rollout-disabled retry must not claim Buzz S3 checkpoint recovery"
+            );
+            let nonce2 = bind_marker_nonce(&prompt2);
+            let root2 = "f".repeat(64);
+            h.controller
+                .bind_job_thread(order_up_controller::BindThreadRequest {
+                    nonce: nonce2,
+                    agent: agent_pk.clone(),
+                    channel_id: channel_id.clone(),
+                    thread_root: root2.clone(),
+                })
+                .await
+                .unwrap();
+            let calls = mock_manager.start_calls();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1].recovery, None);
+            assert_eq!(calls[1].thread_root, root2);
+            close_writer(h.writer).await;
+        }
+
+        // Subcase B: Stuck/pending tombstone (deleting=true at Attempt 2 verification) fails closed.
+        {
+            let h = setup_harness_with_config(
+                CoderBehavior::AddFeatureAndTest,
+                MockVerifier::new(true),
+                None,
+                1,
+                1,
+                0,
+                |cfg| {
+                    cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+                    cfg.buzz_agents_file = Some(roster_path.clone());
+                    let mut je = direct_job_events_config(&token_file);
+                    je.sandbox_checkpoint_recovery = true;
+                    cfg.job_events = Some(je);
+                },
+            )
+            .await;
+            let mock_manager =
+                Arc::new(order_up_adapters::buzz::MockDirectSandboxManagerClient::new());
+            let sandbox_control = Arc::new(DynamicSandboxControl::new());
+            let mut h = restart_with_sandbox(h, Some(sandbox_control.clone())).await;
+            h.controller = h
+                .controller
+                .with_direct_sandbox_manager(mock_manager.clone());
+            *h.paseo.coder_status_override.lock().unwrap() = Some("running".to_owned());
+
+            let queued = h
+                .controller
+                .handle_rpc(
+                    json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}),
+                )
+                .await
+                .unwrap();
+            let run_id = queued["run_id"].as_str().unwrap().to_owned();
+            let (stage, _) = run_until_stage(&h, &run_id, "coding", 10).await;
+            assert_eq!(stage, "coding");
+            let nonce1 = bind_marker_nonce(&h.paseo.coder_prompts.lock().unwrap()[0]);
+            let root1 = "e".repeat(64);
+            h.controller
+                .bind_job_thread(order_up_controller::BindThreadRequest {
+                    nonce: nonce1,
+                    agent: agent_pk.clone(),
+                    channel_id: channel_id.clone(),
+                    thread_root: root1.clone(),
+                })
+                .await
+                .unwrap();
+            let session1 = mock_manager.start_calls()[0]
+                .job_events
+                .scope
+                .session
+                .clone();
+            // Initially ended/Suspended so Attempt 1 detects loss and queues Attempt 2.
+            sandbox_control.set(
+                &session1,
+                make_tombstone_summary(
+                    "sandbox-1",
+                    &session1,
+                    &channel_id,
+                    &root1,
+                    &agent_pk,
+                    "ended",
+                    "Suspended",
+                    Some("listed"),
+                    false,
+                ),
+            );
+            // Step once to transition to retry_queued / queued for Attempt 2.
+            h.controller
+                .run_tick(CancellationToken::new(), true)
+                .await
+                .unwrap();
+            // Now tombstone enters stuck/deleting state before Attempt 2 launches.
+            sandbox_control.set(
+                &session1,
+                make_tombstone_summary(
+                    "sandbox-1",
+                    &session1,
+                    &channel_id,
+                    &root1,
+                    &agent_pk,
+                    "ended",
+                    "Suspended",
+                    Some("listed"),
+                    true,
+                ),
+            );
+            for _ in 0..8 {
+                h.controller
+                    .run_tick(CancellationToken::new(), true)
+                    .await
+                    .unwrap();
+                let run =
+                    h.db.read_handle()
+                        .run_by_id(&run_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                if run.attempt == 2 && run.stage == "coding" {
+                    break;
+                }
+            }
+            let prompt2 = h.paseo.coder_prompts.lock().unwrap()[1].clone();
+            assert!(
+                !prompt2.contains("Buzz S3 sandbox checkpoint"),
+                "stuck/deleting tombstone must fail closed and not claim Buzz S3 checkpoint recovery"
+            );
+            let nonce2 = bind_marker_nonce(&prompt2);
+            let root2 = "d".repeat(64);
+            h.controller
+                .bind_job_thread(order_up_controller::BindThreadRequest {
+                    nonce: nonce2,
+                    agent: agent_pk.clone(),
+                    channel_id: channel_id.clone(),
+                    thread_root: root2.clone(),
+                })
+                .await
+                .unwrap();
+            let calls = mock_manager.start_calls();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[1].recovery, None);
+            close_writer(h.writer).await;
+        }
+
+        // Subcase C: Manager refusal (e.g. 409 job_binding_conflict) fails closed without extra retries.
+        {
+            let h = setup_harness_with_config(
+                CoderBehavior::AddFeatureAndTest,
+                MockVerifier::new(true),
+                None,
+                1,
+                1,
+                0,
+                |cfg| {
+                    cfg.runtime = order_up_core::config::RuntimeMode::Remote;
+                    cfg.buzz_agents_file = Some(roster_path.clone());
+                    let mut je = direct_job_events_config(&token_file);
+                    je.sandbox_checkpoint_recovery = true;
+                    cfg.job_events = Some(je);
+                },
+            )
+            .await;
+            let mock_manager =
+                Arc::new(order_up_adapters::buzz::MockDirectSandboxManagerClient::new());
+            let sandbox_control = Arc::new(DynamicSandboxControl::new());
+            let mut h = restart_with_sandbox(h, Some(sandbox_control.clone())).await;
+            h.controller = h
+                .controller
+                .with_direct_sandbox_manager(mock_manager.clone());
+            *h.paseo.coder_status_override.lock().unwrap() = Some("running".to_owned());
+
+            let queued = h
+                .controller
+                .handle_rpc(
+                    json!({"action": "queue", "issue_id": 92, "seq": 1, "target_id": "demo"}),
+                )
+                .await
+                .unwrap();
+            let run_id = queued["run_id"].as_str().unwrap().to_owned();
+            let (stage, _) = run_until_stage(&h, &run_id, "coding", 10).await;
+            assert_eq!(stage, "coding");
+            let nonce1 = bind_marker_nonce(&h.paseo.coder_prompts.lock().unwrap()[0]);
+            let root1 = "e".repeat(64);
+            h.controller
+                .bind_job_thread(order_up_controller::BindThreadRequest {
+                    nonce: nonce1,
+                    agent: agent_pk.clone(),
+                    channel_id: channel_id.clone(),
+                    thread_root: root1.clone(),
+                })
+                .await
+                .unwrap();
+            let session1 = mock_manager.start_calls()[0]
+                .job_events
+                .scope
+                .session
+                .clone();
+            sandbox_control.set(
+                &session1,
+                make_tombstone_summary(
+                    "sandbox-1",
+                    &session1,
+                    &channel_id,
+                    &root1,
+                    &agent_pk,
+                    "ended",
+                    "Suspended",
+                    Some("listed"),
+                    false,
+                ),
+            );
+            for _ in 0..8 {
+                h.controller
+                    .run_tick(CancellationToken::new(), true)
+                    .await
+                    .unwrap();
+                let run =
+                    h.db.read_handle()
+                        .run_by_id(&run_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                if run.attempt == 2 && run.stage == "coding" {
+                    break;
+                }
+            }
+            let nonce2 = bind_marker_nonce(&h.paseo.coder_prompts.lock().unwrap()[1]);
+            mock_manager.fail_next_start("HTTP 409: job_binding_conflict: journal pin mismatch");
+            let err = h
+                .controller
+                .bind_job_thread(order_up_controller::BindThreadRequest {
+                    nonce: nonce2,
+                    agent: agent_pk.clone(),
+                    channel_id: channel_id.clone(),
+                    thread_root: root1.clone(),
+                })
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("job_binding_conflict"), "{err}");
+            assert_eq!(
+                mock_manager.start_calls().len(),
+                1,
+                "refused recovery start must not succeed or trigger extra start calls"
+            );
+            close_writer(h.writer).await;
+        }
     }
 
     #[tokio::test]
