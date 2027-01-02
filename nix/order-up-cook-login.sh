@@ -73,6 +73,9 @@ model_turn() {
     gemini)
       answer=$(timeout 180 env -u PASEO_AGENT_CWD "order-up-cook-$provider" -p "$probe" 2>"$errors" </dev/null) || status=$?
       ;;
+    grok)
+      answer=$(timeout 180 env -u PASEO_AGENT_CWD "order-up-cook-$provider" -p "$probe" --output-format plain 2>"$errors" </dev/null) || status=$?
+      ;;
     *)
       rm -f "$errors"
       die "unsupported adapter '$adapter' for provider '$provider'"
@@ -215,6 +218,25 @@ EOF
   model_turn "$provider" || die "$provider is signed in but could not complete a turn; see the output above."
 }
 
+login_grok() {
+  local provider=$1 cred_name
+  cred_name=$(provider_field "$provider" credentialFile)
+  if [ -n "$cred_name" ]; then
+    login_api_key "$provider"
+    return
+  fi
+  need_terminal
+  say "$provider device sign-in"
+  cat <<'EOF'
+Open the link below on any device and sign in with the Grok account order up
+should code with, then enter the code printed below.
+EOF
+  launch "$provider" login --device-auth \
+    || die "$provider sign-in did not finish (cancelled or refused by the proxy)."
+  say "Checking $provider through the launcher"
+  model_turn "$provider" || die "$provider is signed in but could not complete a turn; see the output above."
+}
+
 login_api_key() {
   local provider=$1 cred_name key_file key=""
   cred_name=$(provider_field "$provider" credentialFile)
@@ -235,6 +257,11 @@ EOF
   printf 'Found a %d-character key: %s...%s\n' "${#key}" "${key:0:8}" "${key: -4}"
   save_credential "$key_file" "$key"
   key=""
+  if [ "$(provider_field "$provider" adapter)" = grok ]; then
+    # Grok prefers a cached ~/.grok/auth.json over XAI_API_KEY, so clear any
+    # previous subscription login only after the replacement key is saved.
+    launch "$provider" logout >/dev/null 2>&1 || true
+  fi
   say "Checking $provider through the launcher"
   model_turn "$provider" || die "the key is saved but $provider could not complete a turn; see the output above. Rerun to replace it."
 }
@@ -267,6 +294,7 @@ elif [ -n "$cmd" ] && provider_has "$cmd"; then
     codex) login_codex "$cmd" ;;
     claude) login_claude "$cmd" ;;
     antigravity) login_antigravity "$cmd" ;;
+    grok) login_grok "$cmd" ;;
     opencode|gemini) login_api_key "$cmd" ;;
     *) die "unsupported adapter '$adapter' for provider '$cmd'" ;;
   esac
