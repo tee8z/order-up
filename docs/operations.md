@@ -916,3 +916,18 @@ The controller checks the closed head before and after reading the lifecycle rec
 It settles the existing hold without changing the original publication or writing to GitHub.
 Require `action: "reconcile_pr_close"`, matching heads and the confirmed `already_closed` result.
 An open, merged or mismatched PR keeps the hold.
+
+## Restrict providers by repository data tier
+
+Set `data_tier` on each target in `projects.toml` and `max_data_tier` on each provider in `agents.toml` (via `services.order-up.providers.<name>.dataTier` on NixOS) to match provider subscription terms against repository confidentiality.
+
+Valid ordered tiers are `public`, `private`, and `confidential`:
+
+- `public`: open-source repositories where broad consumer model terms are acceptable.
+- `private`: default tier when `data_tier` is omitted from `projects.toml`.
+- `confidential`: customer, partner, or regulated repositories restricted to TEE or verified enterprise accounts.
+
+The controller allows a provider on a target only when `max_data_tier` is at or above the target's `data_tier`.
+This filter applies across coding, review, specialist fan-out, tie-breaker, advisor, recon, discovery, quality scorers, agent approvers, and benchmark suites.
+Cross-target roles (`expediter` and `builder_watcher`) require the highest `data_tier` among enrolled targets.
+If a provider omits `max_data_tier`, it remains unrestricted for backward compatibility.

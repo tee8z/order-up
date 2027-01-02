@@ -4579,15 +4579,20 @@ impl Controller {
             return Ok(crate::scorers::QualityScorerSweepReport::default());
         }
         let cfg_for_reg = self.deps.config.clone();
-        let registry = tokio::task::spawn_blocking(move || cfg_for_reg.try_load_registry())
-            .await
-            .map_err(|err| anyhow!("load registry task panicked: {err}"))??;
-        crate::scorers::run_quality_scorer_sweep(
+        let (registry, agent_policy) = tokio::task::spawn_blocking(move || {
+            let registry = cfg_for_reg.try_load_registry()?;
+            let agent_policy = cfg_for_reg.load_agent_policy();
+            Ok::<_, anyhow::Error>((registry, agent_policy))
+        })
+        .await
+        .map_err(|err| anyhow!("load registry task panicked: {err}"))??;
+        crate::scorers::run_quality_scorer_sweep_with_policy(
             &self.deps.db,
             self.deps.paseo.as_ref(),
             &registry,
             &self.deps.config.state,
             cancel,
+            &agent_policy,
         )
         .await
     }
@@ -6980,6 +6985,15 @@ impl Controller {
                         )
                     })?
                     .to_owned();
+                let policy = self.deps.config.load_agent_policy_for_target(&target_id);
+                if let Err(err) = crate::benchmark::runner::validate_suite_data_tier(
+                    &suite.spec.defaults,
+                    &suite.spec.profiles,
+                    &policy,
+                    &target_id,
+                ) {
+                    return Err(order_up_core::OrderUpError::InvalidInput(err.to_string()));
+                }
                 let configured_repo = self
                     .deps
                     .config
@@ -10237,7 +10251,7 @@ impl Controller {
             .flatten()
             .and_then(|v| v.get("enabled").and_then(Value::as_bool))
             .unwrap_or(false);
-        let policy = self.deps.config.load_agent_policy();
+        let policy = self.deps.config.load_agent_policy_for_all_targets();
         let stored_agents = self.deps.db.setting_value("agents").await.ok().flatten();
         let prefs = policy.effective_preferences(stored_agents.as_ref());
         let (_paseo_ok, live_providers) = self.live_paseo_providers(false).await;
@@ -11191,7 +11205,10 @@ impl Controller {
             .run_by_id(&req.run_id)
             .await?
             .ok_or_else(|| anyhow!("Unknown run `{}`", req.run_id))?;
-        let policy = self.deps.config.load_agent_policy();
+        let policy = self
+            .deps
+            .config
+            .load_agent_policy_for_target(&run.target_id);
         let (_, providers) = self.live_paseo_providers(false).await;
         let available: BTreeSet<String> = providers
             .iter()

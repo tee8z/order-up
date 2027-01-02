@@ -809,6 +809,7 @@ mod tests {
             pr_advance: Default::default(),
             scorers: Default::default(),
             post_staging_revert: Default::default(),
+            data_tier: Default::default(),
         }
     }
 

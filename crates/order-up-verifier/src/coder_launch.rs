@@ -1322,10 +1322,19 @@ pub fn run_coder_launch(
     };
 
     if let Some(spec) = spec {
+        // Only open and mark `state_fd` inheritable when the adapter will actually
+        // consume it via `--bind-fd`. Leaving an unconsumed inheritable FD open
+        // would leak a host directory descriptor past bwrap into the sandbox.
         let state_host = home.join(&spec.state_dir);
-        let state_fd = owned_directory(None, &state_host, account.uid, false)?;
-        set_inheritable(state_fd)?;
-        kept_fds.as_mut_vec().push(state_fd);
+        let uses_persistent_state = !(spec.adapter == "grok" && spec.credential_file.is_some());
+        let state_fd = if uses_persistent_state {
+            let fd = owned_directory(None, &state_host, account.uid, false)?;
+            set_inheritable(fd)?;
+            kept_fds.as_mut_vec().push(fd);
+            Some(fd)
+        } else {
+            None
+        };
 
         match &network_mode {
             NetworkMode::Offline => unreachable!("provider spec never uses Offline mode"),
@@ -1350,7 +1359,7 @@ pub fn run_coder_launch(
             "codex" => {
                 args.extend([
                     "--bind-fd".into(),
-                    state_fd.to_string(),
+                    state_fd.expect("persistent state_fd required").to_string(),
                     state_host.to_string_lossy().into_owned(),
                     "--ro-bind".into(),
                     spec.managed_config.clone(),
@@ -1364,7 +1373,7 @@ pub fn run_coder_launch(
             "claude" => {
                 args.extend([
                     "--bind-fd".into(),
-                    state_fd.to_string(),
+                    state_fd.expect("persistent state_fd required").to_string(),
                     state_host.to_string_lossy().into_owned(),
                     "--ro-bind".into(),
                     spec.managed_config.clone(),
@@ -1402,7 +1411,7 @@ pub fn run_coder_launch(
                     "--dir".into(),
                     home.join(".gemini").to_string_lossy().into_owned(),
                     "--bind-fd".into(),
-                    state_fd.to_string(),
+                    state_fd.expect("persistent state_fd required").to_string(),
                     state_guest.to_string_lossy().into_owned(),
                     "--ro-bind".into(),
                     spec.managed_config.clone(),
@@ -1428,7 +1437,7 @@ pub fn run_coder_launch(
                     "--dir".into(),
                     home.join(".cache").to_string_lossy().into_owned(),
                     "--bind-fd".into(),
-                    state_fd.to_string(),
+                    state_fd.expect("persistent state_fd required").to_string(),
                     state_guest.to_string_lossy().into_owned(),
                     "--ro-bind".into(),
                     spec.managed_config.clone(),
@@ -1485,7 +1494,7 @@ pub fn run_coder_launch(
                 let state_guest = home.join(".gemini");
                 args.extend([
                     "--bind-fd".into(),
-                    state_fd.to_string(),
+                    state_fd.expect("persistent state_fd required").to_string(),
                     state_guest.to_string_lossy().into_owned(),
                     "--ro-bind".into(),
                     spec.managed_config.clone(),
@@ -1503,23 +1512,42 @@ pub fn run_coder_launch(
                 }
             }
             "grok" => {
-                let state_guest = home.join(".grok");
+                // Mount Grok policy at both `/etc/grok/requirements.toml` (tamper-resistant
+                // admin pin overriding user/repo config.toml) and `/etc/grok/managed_config.toml`.
                 args.extend([
-                    "--bind-fd".into(),
-                    state_fd.to_string(),
-                    state_guest.to_string_lossy().into_owned(),
+                    "--ro-bind".into(),
+                    spec.managed_config.clone(),
+                    "/etc/grok/requirements.toml".into(),
                     "--ro-bind".into(),
                     spec.managed_config.clone(),
                     "/etc/grok/managed_config.toml".into(),
                 ]);
-                env.insert(
-                    "GROK_HOME".into(),
-                    state_guest.to_string_lossy().into_owned(),
-                );
+                env.insert("DISABLE_TELEMETRY".into(), "1".into());
+                env.insert("DISABLE_ERROR_REPORTING".into(), "1".into());
+                env.insert("GROK_TELEMETRY_ENABLED".into(), "false".into());
+                env.insert("GROK_TELEMETRY_TRACE_UPLOAD".into(), "false".into());
+                env.insert("GROK_TELEMETRY_MIXPANEL_ENABLED".into(), "false".into());
+                env.insert("GROK_DISABLE_EXPERIMENTS".into(), "1".into());
                 if let Some(ref cred) = spec.credential_file {
+                    // API-key mode: use an ephemeral GROK_HOME inside the sandbox so a stale
+                    // persistent `~/.grok/auth.json` can never silently take precedence over
+                    // `XAI_API_KEY`.
+                    args.extend(["--dir".into(), "/tmp/grok-home".into()]);
+                    env.insert("GROK_HOME".into(), "/tmp/grok-home".into());
                     if let Some(key) = secret_file(home, cred, provider)? {
                         env.insert("XAI_API_KEY".into(), key);
                     }
+                } else {
+                    let state_guest = home.join(".grok");
+                    args.extend([
+                        "--bind-fd".into(),
+                        state_fd.expect("persistent state_fd required").to_string(),
+                        state_guest.to_string_lossy().into_owned(),
+                    ]);
+                    env.insert(
+                        "GROK_HOME".into(),
+                        state_guest.to_string_lossy().into_owned(),
+                    );
                 }
             }
             other => bail!("Unknown provider adapter: {other}"),

@@ -581,6 +581,7 @@ impl BuzzSettings {
             advisor_policy: None,
             recon_policy: None,
             review_fanout: None,
+            active_data_tier: None,
         })
     }
 }
@@ -740,6 +741,7 @@ pub fn parse_buzz_paseo_agents_policy(
         advisor_policy: None,
         recon_policy: None,
         review_fanout: None,
+        active_data_tier: None,
     })
 }
 
@@ -1307,6 +1309,32 @@ impl ControllerConfig {
         default_agent_policy()
     }
 
+    /// Load the reviewed agent policy scoped to `target_id`'s configured `data_tier`
+    /// (defaulting fail-closed to `DataTier::Private` when the target is unknown or
+    /// omits `data_tier`).
+    pub fn load_agent_policy_for_target(&self, target_id: &str) -> Arc<AgentPolicy> {
+        let tier = self
+            .load_registry()
+            .targets
+            .get(target_id)
+            .map(|t| t.data_tier)
+            .unwrap_or(order_up_core::config::DataTier::Private);
+        Arc::new(self.load_agent_policy().for_data_tier(tier))
+    }
+
+    /// Load the reviewed agent policy scoped to the highest `data_tier` across all
+    /// enrolled targets (for cross-target roles such as expediter and builder watcher).
+    pub fn load_agent_policy_for_all_targets(&self) -> Arc<AgentPolicy> {
+        let tier = self
+            .load_registry()
+            .targets
+            .values()
+            .map(|t| t.data_tier)
+            .max()
+            .unwrap_or(order_up_core::config::DataTier::Private);
+        Arc::new(self.load_agent_policy().for_data_tier(tier))
+    }
+
     /// Resolve effective review fan-out policy: an enabled `config.json`
     /// `review_fanout` takes precedence (inheriting `agents.toml`
     /// `lens_providers` when `config.json` leaves them empty); otherwise falls
@@ -1600,6 +1628,11 @@ pub struct ProviderSpec {
     pub advisor: Option<bool>,
     #[serde(default)]
     pub recon: Option<bool>,
+    /// Optional maximum repository data sensitivity tier this provider's
+    /// subscription terms are cleared for (`public` < `private` < `confidential`).
+    /// Unset preserves existing unrestricted behavior (`confidential`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_data_tier: Option<order_up_core::config::DataTier>,
     /// Bound remote execution identity for provider-routed transports (such as
     /// a direct Buzz agent's Nostr pubkey or a `paseo-buzz` agent ID).
     /// Populated by transport policy builders so tie-breaker selection never
@@ -1610,6 +1643,11 @@ pub struct ProviderSpec {
 }
 
 impl ProviderSpec {
+    pub fn effective_max_data_tier(&self) -> order_up_core::config::DataTier {
+        self.max_data_tier
+            .unwrap_or(order_up_core::config::DataTier::Confidential)
+    }
+
     pub(crate) fn allows(&self, role: AgentRole) -> bool {
         match role {
             AgentRole::Coder => self.coder,
@@ -1935,6 +1973,9 @@ pub struct AgentPolicy {
     pub recon_policy: Option<ReconRoutingPolicy>,
     #[serde(default)]
     pub review_fanout: Option<crate::review_fanout::ReviewFanoutPolicy>,
+    /// Runtime target data sensitivity tier filter applied by `for_data_tier`.
+    #[serde(skip)]
+    pub(crate) active_data_tier: Option<order_up_core::config::DataTier>,
 }
 
 impl AgentPolicy {
@@ -2136,6 +2177,7 @@ impl Default for AgentPolicy {
             advisor_policy: None,
             recon_policy: None,
             review_fanout: None,
+            active_data_tier: None,
         }
     }
 }
@@ -2199,8 +2241,29 @@ enum ReviewModelMode<'a> {
 }
 
 impl AgentPolicy {
+    /// Return a copy of this policy restricted to providers cleared for `required`
+    /// (`spec.effective_max_data_tier().allows(required)`).
+    pub fn for_data_tier(&self, required: order_up_core::config::DataTier) -> Self {
+        let mut scoped = self.clone();
+        scoped.active_data_tier = Some(required);
+        scoped
+    }
+
+    pub fn allows_data_tier(&self, provider: &str) -> bool {
+        let Some(required) = self.active_data_tier else {
+            return true;
+        };
+        let Some(resolved) = self.resolve_provider_key(provider) else {
+            return false;
+        };
+        let Some(spec) = self.providers.get(resolved) else {
+            return false;
+        };
+        spec.effective_max_data_tier().allows(required)
+    }
+
     pub(crate) fn is_enrolled(&self, provider: &str) -> bool {
-        if !self.providers.contains_key(provider) {
+        if !self.providers.contains_key(provider) || !self.allows_data_tier(provider) {
             return false;
         }
         self.enrolled.is_empty() || self.enrolled.iter().any(|name| name == provider)
@@ -2208,11 +2271,17 @@ impl AgentPolicy {
 
     pub fn enrolled_providers(&self) -> BTreeSet<String> {
         if self.enrolled.is_empty() {
-            self.providers.keys().cloned().collect()
+            self.providers
+                .keys()
+                .filter(|name| self.allows_data_tier(name))
+                .cloned()
+                .collect()
         } else {
             self.enrolled
                 .iter()
-                .filter(|name| self.providers.contains_key(name.as_str()))
+                .filter(|name| {
+                    self.providers.contains_key(name.as_str()) && self.allows_data_tier(name)
+                })
                 .cloned()
                 .collect()
         }
@@ -2236,7 +2305,7 @@ impl AgentPolicy {
         order
     }
 
-    fn resolve_provider_key(&self, name: &str) -> Option<&str> {
+    pub(crate) fn resolve_provider_key(&self, name: &str) -> Option<&str> {
         if let Some((key, _)) = self.providers.get_key_value(name) {
             return Some(key.as_str());
         }
@@ -2472,14 +2541,20 @@ impl AgentPolicy {
             "recon" => AgentRole::Recon,
             _ => bail!("Invalid agent role: {role}"),
         };
+        let resolved = self.resolve_provider_key(provider).unwrap_or(provider);
+        if let Some(required_tier) = self.active_data_tier {
+            if !self.allows_data_tier(resolved) {
+                bail!("Provider {provider} is not cleared for target data tier `{required_tier}`");
+            }
+        }
         if self
             .providers
-            .get(provider)
+            .get(resolved)
             .is_some_and(|spec| !spec.allows(required))
         {
             bail!("Provider {provider} is not enabled for role {role}");
         }
-        let adapter = self.adapter_name(provider);
+        let adapter = self.adapter_name(resolved);
         if required == AgentRole::Coder {
             Ok(match adapter {
                 // Grok Build ACP (`grok agent stdio`) exposes `models` and `configOptions`
@@ -3506,6 +3581,7 @@ mod tests {
             advisor_policy: None,
             recon_policy: None,
             review_fanout: None,
+            active_data_tier: None,
         };
         let available: BTreeSet<String> =
             ["codex", "claude"].into_iter().map(str::to_owned).collect();
@@ -6098,6 +6174,7 @@ review_model = "maple/kimi-k3-1-pro"
                 review: Some(true),
                 advisor: None,
                 recon: None,
+                max_data_tier: None,
                 bound_agent_id: None,
             },
         );
@@ -6331,5 +6408,146 @@ review_model = "maple/kimi-k3-1-pro"
         )
         .unwrap();
         assert!(ControllerConfig::from_json_file(&bad_grace_path).is_err());
+    }
+
+    #[test]
+    fn data_tier_filters_providers_across_all_roles_and_fails_closed_on_pins() {
+        use order_up_core::config::DataTier;
+
+        let raw = r#"
+version = 2
+enrolled = ["kitchen-grok", "kitchen-codex", "kitchen-maple"]
+default_order = ["kitchen-grok", "kitchen-codex", "kitchen-maple"]
+
+[defaults]
+coder = ["kitchen-grok", "kitchen-codex", "kitchen-maple"]
+advisor = ["kitchen-grok", "kitchen-codex", "kitchen-maple"]
+recon = ["kitchen-grok", "kitchen-maple"]
+
+[providers.kitchen-grok]
+adapter = "grok"
+family = "x-ai"
+models = ["grok-4.6"]
+review_model = "grok-4.6"
+recon_model = "grok-4.6"
+max_data_tier = "public"
+
+[providers.kitchen-codex]
+adapter = "codex"
+family = "openai"
+models = ["gpt-6.2-sol"]
+review_model = "gpt-6.2-sol"
+max_data_tier = "private"
+
+[providers.kitchen-maple]
+adapter = "opencode"
+family = "deepseek"
+models = ["maple/deepseek-v4-1-flash-1214"]
+review_model = "maple/deepseek-v4-1-flash-1214"
+recon_model = "maple/deepseek-v4-1-flash-1214"
+max_data_tier = "confidential"
+"#;
+        let base: AgentPolicy = toml::from_str(raw).unwrap();
+        let avail: BTreeSet<String> = ["kitchen-grok", "kitchen-codex", "kitchen-maple"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let none = BTreeSet::new();
+
+        // 1. Public target admits public-only Grok first.
+        let public_policy = base.for_data_tier(DataTier::Public);
+        let public_prefs = public_policy.effective_preferences(None);
+        assert_eq!(
+            public_policy
+                .select_coder(&public_prefs, &avail, &none)
+                .unwrap()
+                .provider,
+            "kitchen-grok"
+        );
+        assert_eq!(
+            public_policy
+                .select_recon(&public_prefs, &avail, &none)
+                .unwrap()
+                .provider,
+            "kitchen-grok"
+        );
+
+        // 2. Private target blocks Grok across coder, reviewer, advisor, recon, and explicit pins.
+        let private_policy = base.for_data_tier(DataTier::Private);
+        let private_prefs = private_policy.effective_preferences(None);
+        let private_coder = private_policy
+            .select_coder(&private_prefs, &avail, &none)
+            .unwrap();
+        assert_eq!(private_coder.provider, "kitchen-codex");
+        let (private_rev, _) = private_policy
+            .select_reviewer(
+                &private_prefs,
+                &avail,
+                &none,
+                &private_coder,
+                Some("openai"),
+            )
+            .unwrap();
+        assert_eq!(private_rev.provider, "kitchen-maple");
+        let (private_adv, _) = private_policy
+            .select_advisor(
+                &private_prefs,
+                &avail,
+                &none,
+                &private_coder,
+                Some("openai"),
+                true,
+            )
+            .unwrap();
+        assert_eq!(private_adv.provider, "kitchen-maple");
+        assert_eq!(
+            private_policy
+                .select_recon(&private_prefs, &avail, &none)
+                .unwrap()
+                .provider,
+            "kitchen-maple"
+        );
+        let grok_pin = AgentPreferences {
+            coder: Some("kitchen-grok".into()),
+            ..private_prefs.clone()
+        };
+        assert!(private_policy
+            .select_coder(&grok_pin, &avail, &none)
+            .is_err());
+
+        // 3. Confidential target admits only confidential-cleared providers (Maple).
+        let conf_policy = base.for_data_tier(DataTier::Confidential);
+        let conf_prefs = conf_policy.effective_preferences(None);
+        assert_eq!(
+            conf_policy
+                .select_coder(&conf_prefs, &avail, &none)
+                .unwrap()
+                .provider,
+            "kitchen-maple"
+        );
+        let codex_pin = AgentPreferences {
+            coder: Some("kitchen-codex".into()),
+            ..conf_prefs
+        };
+        assert!(conf_policy.select_coder(&codex_pin, &avail, &none).is_err());
+
+        // 4. enrolled_providers() and mode_for_role() enforce active_data_tier as defense in depth.
+        assert_eq!(
+            private_policy.enrolled_providers(),
+            ["kitchen-codex", "kitchen-maple"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+        assert!(private_policy
+            .mode_for_role("kitchen-grok", "review")
+            .is_err());
+        assert!(public_policy
+            .mode_for_role("kitchen-grok", "review")
+            .is_ok());
+        // 5. Bare provider names resolve cleanly to `kitchen-*` entries in mode_for_role.
+        assert!(private_policy.mode_for_role("codex", "implement").is_ok());
+        assert!(private_policy.mode_for_role("grok", "implement").is_err());
+        assert!(public_policy.mode_for_role("grok", "implement").is_ok());
     }
 }

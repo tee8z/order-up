@@ -1123,6 +1123,36 @@ async fn run_single_trial(
     };
 
     let target_profile = resolve_target_profile(suite, task, registry);
+    let effective_tier = match (
+        agent_policy.active_data_tier,
+        target_profile.map(|p| p.data_tier),
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let scoped_policy = effective_tier.map(|tier| agent_policy.for_data_tier(tier));
+    let agent_policy = scoped_policy.as_ref().unwrap_or(agent_policy);
+    let target_label = task
+        .target
+        .as_deref()
+        .or(suite.spec.default_target.as_deref())
+        .unwrap_or("benchmark");
+    if let Err(err) = validate_suite_data_tier(
+        &suite.spec.defaults,
+        std::slice::from_ref(profile),
+        agent_policy,
+        target_label,
+    ) {
+        return error_trial(
+            task,
+            profile,
+            repeat,
+            base_sha,
+            trial_start,
+            err.to_string(),
+            cleanup_errors,
+        );
+    }
     let data_dir = opts.projects_file.as_deref().and_then(|p| p.parent());
     let fallback_manifest = resolve_fallback_manifest(target_profile, data_dir);
 
@@ -2195,7 +2225,50 @@ fn select_expected_stages(
     Ok((selected.into_iter().map(|(k, _)| k).collect(), skipped))
 }
 
+/// Ensure every model tier configured on a benchmark suite (`defaults.reviewer`,
+/// `defaults.judge`, and each profile's `coder`/`advisor`/`recon`/`reviewer`) is
+/// cleared for `agent_policy`'s active `DataTier`.
+pub(crate) fn validate_suite_data_tier(
+    defaults: &crate::benchmark::spec::SuiteDefaults,
+    profiles: &[RoutingProfile],
+    agent_policy: &AgentPolicy,
+    target_label: &str,
+) -> Result<()> {
+    let Some(required) = agent_policy.active_data_tier else {
+        return Ok(());
+    };
+    for tier in
+        defaults
+            .reviewer
+            .iter()
+            .chain(defaults.judge.iter())
+            .chain(profiles.iter().flat_map(|p| {
+                std::iter::once(&p.coder)
+                    .chain(p.advisor.iter())
+                    .chain(p.recon.iter())
+                    .chain(p.reviewer.iter())
+            }))
+    {
+        if let Some(resolved) = agent_policy.resolve_provider_key(&tier.provider) {
+            ensure!(
+                agent_policy.allows_data_tier(resolved),
+                "benchmark provider `{resolved}` is not cleared for target `{target_label}` data tier `{required}`"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn resolve_read_only_mode(tier: &ModelTier, agent_policy: &AgentPolicy) -> Result<String> {
+    if let Some(required) = agent_policy.active_data_tier {
+        if let Some(resolved) = agent_policy.resolve_provider_key(&tier.provider) {
+            ensure!(
+                agent_policy.allows_data_tier(resolved),
+                "provider `{}` is not cleared for target data tier `{required}`",
+                tier.provider
+            );
+        }
+    }
     if let Some(ref mode) = tier.mode {
         ensure!(
             matches!(mode.as_str(), "read-only" | "plan"),
@@ -6755,5 +6828,90 @@ success_criteria:
         let pre_done = build_pre_done_packet(&task, &["src/lib.rs".into()], "diff --git");
         assert!(pre_done.contains(AdvisorCheckpoint::PreDone.prompt_directive()));
         assert!(!pre_done.contains(AdvisorCheckpoint::RepeatedError.prompt_directive()));
+    }
+
+    #[test]
+    fn benchmark_data_tier_blocks_public_only_judge_and_explicit_mode_tiers() {
+        use crate::benchmark::spec::{ModelTier, RoutingProfile, SuiteDefaults};
+        use crate::config::ProviderSpec;
+        use order_up_core::config::DataTier;
+
+        let mut policy = AgentPolicy::default();
+        policy.providers.insert(
+            "kitchen-grok".into(),
+            ProviderSpec {
+                adapter: Some("grok".into()),
+                models: vec!["grok-4.6".into()],
+                review_model: Some("grok-4.6".into()),
+                family: Some("x-ai".into()),
+                max_data_tier: Some(DataTier::Public),
+                ..Default::default()
+            },
+        );
+        policy.providers.insert(
+            "kitchen-codex".into(),
+            ProviderSpec {
+                adapter: Some("codex".into()),
+                models: vec!["gpt-6.2-sol".into()],
+                review_model: Some("gpt-6.2-sol".into()),
+                family: Some("openai".into()),
+                max_data_tier: Some(DataTier::Private),
+                ..Default::default()
+            },
+        );
+
+        let judge_tier = ModelTier {
+            provider: "grok".into(),
+            model: "grok-4.6".into(),
+            mode: Some("read-only".into()),
+        };
+        let defaults = SuiteDefaults {
+            judge: Some(judge_tier.clone()),
+            ..Default::default()
+        };
+        let profile = RoutingProfile {
+            id: "solo".into(),
+            description: None,
+            coder: ModelTier {
+                provider: "codex".into(),
+                model: "gpt-6.2-sol".into(),
+                mode: None,
+            },
+            prompt_version: "implement-v1".into(),
+            advisor: None,
+            advisor_policy: None,
+            recon: None,
+            reviewer: None,
+            review_mode: Default::default(),
+            code_intel_mcp: false,
+        };
+
+        let public_policy = policy.for_data_tier(DataTier::Public);
+        validate_suite_data_tier(
+            &defaults,
+            std::slice::from_ref(&profile),
+            &public_policy,
+            "oss",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_read_only_mode(&judge_tier, &public_policy).unwrap(),
+            "read-only"
+        );
+
+        let private_policy = policy.for_data_tier(DataTier::Private);
+        let err = validate_suite_data_tier(
+            &defaults,
+            std::slice::from_ref(&profile),
+            &private_policy,
+            "trupe",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("kitchen-grok") && err.to_string().contains("private"),
+            "unexpected error: {err}"
+        );
+        // resolve_read_only_mode must also refuse even when tier.mode is explicitly set.
+        assert!(resolve_read_only_mode(&judge_tier, &private_policy).is_err());
     }
 }

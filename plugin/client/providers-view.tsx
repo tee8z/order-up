@@ -79,6 +79,7 @@ function slugFamily(modelId: string): string | null {
     return "openai";
   }
   if (lower.startsWith("gemini")) return "google";
+  if (lower.startsWith("grok")) return "x-ai";
   if (lower.includes("/")) {
     const clean = lower.replace(/^openrouter\//, "");
     const vendor = clean.split("/")[0]?.trim();

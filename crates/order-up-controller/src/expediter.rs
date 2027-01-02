@@ -1078,7 +1078,7 @@ async fn resolve_expediter_actor(
     paseo: &dyn Paseo,
     config: &ControllerConfig,
 ) -> Result<(String, String, String, std::path::PathBuf)> {
-    let policy = config.load_agent_policy();
+    let policy = config.load_agent_policy_for_all_targets();
     let stored_agents = db.setting_value("agents").await?;
     let prefs = policy.effective_preferences(stored_agents.as_ref());
     let live_providers = paseo.providers().await?;

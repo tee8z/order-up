@@ -233,7 +233,24 @@ let
         "grok_home": os.environ.get("GROK_HOME"),
         "grok_managed_config": Path("/etc/grok/managed_config.toml").read_text()
             if Path("/etc/grok/managed_config.toml").is_file() else None,
+        "grok_requirements_config": Path("/etc/grok/requirements.toml").read_text()
+            if Path("/etc/grok/requirements.toml").is_file() else None,
+        "grok_telemetry_env": {
+            k: os.environ.get(k) for k in (
+                "DISABLE_TELEMETRY",
+                "DISABLE_ERROR_REPORTING",
+                "GROK_TELEMETRY_ENABLED",
+                "GROK_TELEMETRY_TRACE_UPLOAD",
+                "GROK_TELEMETRY_MIXPANEL_ENABLED",
+                "GROK_DISABLE_EXPERIMENTS",
+            )
+        },
         "grok_api_key": os.environ.get("XAI_API_KEY"),
+        "open_fds": [
+            os.readlink(f"/proc/self/fd/{fd}")
+            for fd in os.listdir("/proc/self/fd")
+            if os.path.islink(f"/proc/self/fd/{fd}")
+        ],
         "no_browser": os.environ.get("NO_BROWSER"),
         "host_marker": Path("/run/host-marker").exists(),
         "net_ifaces": [
@@ -278,7 +295,7 @@ let
     policy = tomllib.loads(Path("/etc/paseo-kitchen/agents.toml").read_text())
     assert policy["version"] == 2, policy
     assert policy["enrolled"] == ["kitchen-antigravity", "kitchen-openrouter"], policy["enrolled"]
-    assert policy["defaults"]["coder"] == ["kitchen-antigravity", "kitchen-openrouter", "kitchen-maple", "kitchen-gemini", "kitchen-grok", "kitchen-antigravity-real", "kitchen-opencode-real", "kitchen-grok-real"], policy["defaults"]
+    assert policy["defaults"]["coder"] == ["kitchen-antigravity", "kitchen-openrouter", "kitchen-maple", "kitchen-gemini", "kitchen-grok", "kitchen-grok-apikey", "kitchen-antigravity-real", "kitchen-opencode-real", "kitchen-grok-real"], policy["defaults"]
     providers = policy["providers"]
     assert providers["kitchen-antigravity"]["adapter"] == "antigravity"
     assert providers["kitchen-openrouter"]["adapter"] == "opencode"
@@ -287,6 +304,8 @@ let
     assert providers["kitchen-gemini"]["adapter"] == "gemini"
     assert providers["kitchen-grok"]["adapter"] == "grok"
     assert providers["kitchen-grok"]["family"] == "x-ai"
+    assert providers["kitchen-grok"]["max_data_tier"] == "public", providers["kitchen-grok"]
+    assert providers["kitchen-grok-apikey"]["adapter"] == "grok"
     assert providers["kitchen-antigravity"]["family"] == "google"
     assert providers["kitchen-antigravity"]["model_families"]["claude-opus-5-5"] == "anthropic"
     assert providers["kitchen-openrouter"]["family"] == "moonshotai"
@@ -302,7 +321,7 @@ in pkgs.testers.runNixOSTest {
       enable = true;
       user = "operator";
       paseo.package = daemon;
-      defaults.coder = [ "antigravity" "openrouter" "maple" "gemini" "grok" "antigravity-real" "opencode-real" "grok-real" ];
+      defaults.coder = [ "antigravity" "openrouter" "maple" "gemini" "grok" "grok-apikey" "antigravity-real" "opencode-real" "grok-real" ];
       providers = {
         antigravity = {
           adapter = "antigravity";
@@ -384,7 +403,17 @@ in pkgs.testers.runNixOSTest {
           package = probeBin "grok";
           enable = false;
           label = "Kitchen Grok";
+          dataTier = "public";
           models = [ "grok-4.6" "grok-4.5" ];
+          reviewModel = "grok-4.6";
+        };
+        grok-apikey = {
+          adapter = "grok";
+          package = probeBin "grok";
+          enable = false;
+          label = "Kitchen Grok API Key";
+          credentialFile = "grok-api-key";
+          models = [ "grok-4.6" ];
           reviewModel = "grok-4.6";
         };
         grok-real = {
@@ -419,7 +448,7 @@ in pkgs.testers.runNixOSTest {
       preStart = ''
         ${pkgs.iproute2}/bin/ip address replace 192.0.2.44/32 dev lo
         ${pkgs.openssl}/bin/openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc \
-          -subj /CN=fixture -addext 'subjectAltName=DNS:www.googleapis.com,DNS:daily-cloudcode-pa.googleapis.com,DNS:aicode.googleapis.com,DNS:openrouter.ai,DNS:generativelanguage.googleapis.com,DNS:auth.x.ai,DNS:api.x.ai,DNS:cli-chat-proxy.grok.com,DNS:other.invalid,IP:192.0.2.44' \
+          -subj /CN=fixture -addext 'subjectAltName=DNS:www.googleapis.com,DNS:daily-cloudcode-pa.googleapis.com,DNS:aicode.googleapis.com,DNS:openrouter.ai,DNS:generativelanguage.googleapis.com,DNS:auth.x.ai,DNS:accounts.x.ai,DNS:api.x.ai,DNS:cli-chat-proxy.grok.com,DNS:other.invalid,IP:192.0.2.44' \
           -keyout fixture.key -out fixture.crt
         echo order-up-adapter-fixture > health.txt
       '';
@@ -538,11 +567,32 @@ in pkgs.testers.runNixOSTest {
     assert gk["proxy"] == "http://127.0.0.1:10841" and gk["net_ifaces"] == ["lo"], gk
     assert "disable_web_search = true" in gk["grok_managed_config"], gk
     assert "use_leader = false" in gk["grok_managed_config"], gk
+    assert "trace_upload = false" in gk["grok_managed_config"], gk
+    assert "error_reporting = false" in gk["grok_managed_config"], gk
+    assert "enabled = false" in gk["grok_managed_config"], gk
+    assert gk["grok_requirements_config"] == gk["grok_managed_config"], gk
+    assert gk["grok_telemetry_env"] == {
+        "DISABLE_TELEMETRY": "1",
+        "DISABLE_ERROR_REPORTING": "1",
+        "GROK_TELEMETRY_ENABLED": "false",
+        "GROK_TELEMETRY_TRACE_UPLOAD": "false",
+        "GROK_TELEMETRY_MIXPANEL_ENABLED": "false",
+        "GROK_DISABLE_EXPERIMENTS": "1",
+    }, gk
     assert '"WebFetch"' in gk["grok_managed_config"] and '"WebSearch"' in gk["grok_managed_config"], gk
     assert "order-up-adapter-fixture" in machine.succeed(operator + "order-up-cook-grok https-via-proxy auth.x.ai")
+    assert "order-up-adapter-fixture" in machine.succeed(operator + "order-up-cook-grok https-via-proxy accounts.x.ai")
     assert "order-up-adapter-fixture" in machine.succeed(operator + "order-up-cook-grok https-via-proxy api.x.ai")
     assert "order-up-adapter-fixture" in machine.succeed(operator + "order-up-cook-grok https-via-proxy cli-chat-proxy.grok.com")
     machine.fail(operator + "order-up-cook-grok https-via-proxy other.invalid")
+
+    # 5c. Grok API-key mode uses ephemeral GROK_HOME, injects XAI_API_KEY, and leaks no host home FD.
+    machine.succeed("printf 'gk-fixture-key\\n' | install -o order-up-cook -g order-up-cook -m 0600 /dev/stdin /var/lib/order-up-cook/home/grok-api-key")
+    gk_key = json.loads(machine.succeed(operator + "order-up-cook-grok-apikey"))
+    assert gk_key["grok_home"] == "/tmp/grok-home", gk_key
+    assert gk_key["grok_api_key"] == "gk-fixture-key", gk_key
+    assert not any("/var/lib/order-up-cook/home" in target for target in gk_key["open_fds"]), gk_key["open_fds"]
+    assert gk_key["grok_requirements_config"] == gk["grok_requirements_config"], gk_key
 
     # 6. Paseo registration and env-conflict refusal (LAB-67 reconciler fix).
     stored = json.loads(machine.succeed("cat /home/operator/.paseo/config.json"))["agents"]["providers"]

@@ -17,6 +17,12 @@ let
     model_verbosity = "low"
     model_reasoning_summary = "concise"
 
+    [analytics]
+    enabled = false
+
+    [feedback]
+    enabled = false
+
     [features]
     sleep_tool = false
 
@@ -99,6 +105,15 @@ let
     [features]
     telemetry = false
     remote_fetch = false
+
+    [telemetry]
+    trace_upload = false
+
+    [diagnostics]
+    error_reporting = false
+
+    [experiments]
+    enabled = false
 
     [permission]
     deny = ["WebFetch", "WebSearch"]

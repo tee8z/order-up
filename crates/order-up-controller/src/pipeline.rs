@@ -3784,7 +3784,7 @@ impl PipelineContext {
     /// retry on it. Returns `false` (caller escalates to `needs_you`) only when no
     /// alternate provider exists or the recovery budget is exhausted.
     async fn fail_over_subscription_busy(&self, run: &RunRow, provider: &str) -> bool {
-        let policy = self.config.load_agent_policy();
+        let policy = self.config.load_agent_policy_for_target(&run.target_id);
         let now_unix = self.db.now().unix_timestamp() as f64;
         let stored_prefs = self
             .db
@@ -3839,7 +3839,7 @@ impl PipelineContext {
         tail: &str,
         sig: &str,
     ) -> String {
-        let agent_policy = self.config.load_agent_policy();
+        let agent_policy = self.config.load_agent_policy_for_target(&run.target_id);
         let prior_conflicts = self.db.count_land_conflicts(&run.id).await.unwrap_or(0);
         let max_attempts = i64::try_from(self.config.limits.max_attempts)
             .unwrap_or(i64::MAX)
@@ -4533,7 +4533,7 @@ impl PipelineContext {
             .create_bundle_atomic(&repo, &self.inputs_dir, &bundle_name)
             .await?;
 
-        let agent_policy = self.config.load_agent_policy();
+        let agent_policy = self.config.load_agent_policy_for_target(&run.target_id);
         let stored_prefs = self
             .db
             .setting_typed(&order_up_core::settings::AGENTS)
@@ -9643,7 +9643,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             provider: coding.provider.clone(),
             model: coding.model.clone(),
         };
-        let policy = self.config.load_agent_policy();
+        let policy = self.config.load_agent_policy_for_target(&run.target_id);
         let stored_coding_prefs = serde_json::from_str::<Value>(&coding.preferences).ok();
         // Use the historical Buzz pubkey binding captured with the coding
         // session (never reconstructed from the review-time policy) so a Buzz
