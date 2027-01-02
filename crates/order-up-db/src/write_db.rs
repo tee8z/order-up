@@ -3788,6 +3788,302 @@ impl OrderUpWriteDb {
         crate::expediter::record_expediter_actions(&self.controller, conn, &req).await
     }
 
+    /// Durably creates a new workflow proposal with retained private candidate
+    /// reference and patch bytes.
+    #[sole_writer::write(conn, _now)]
+    pub async fn create_workflow_proposal(
+        &self,
+        req: crate::workflow_proposals::CreateWorkflowProposalRequest,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::create_workflow_proposal(conn, &req).await?;
+        Ok(())
+    }
+
+    /// Durably creates a permanently publication-denied `review_only` workflow
+    /// proposal for restricted owner review and sanitized audit only.
+    #[sole_writer::write(conn, _now)]
+    pub async fn create_review_only_workflow_proposal(
+        &self,
+        req: crate::workflow_proposals::CreateWorkflowProposalRequest,
+        sanitized_summary: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::create_review_only_workflow_proposal(
+            conn,
+            &req,
+            &sanitized_summary,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Marks a workflow proposal as independently verified by the verifier role.
+    #[sole_writer::write(conn, _now)]
+    pub async fn mark_workflow_proposal_verified(
+        &self,
+        proposal_id: String,
+        verified_at: u64,
+        summary: String,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        Ok(crate::workflow_proposals::mark_workflow_proposal_verified(
+            conn,
+            &proposal_id,
+            verified_at,
+            &summary,
+        )
+        .await?)
+    }
+
+    /// Atomically consumes a unique owner-signed event ID once for replay protection
+    /// and stores the original signed event JSON for independent trusted publisher verification.
+    #[sole_writer::write(conn, _now)]
+    pub async fn consume_workflow_approval_event(
+        &self,
+        proposal_id: String,
+        event_id: String,
+        event_json: String,
+        owner_pubkey: String,
+        expires_at: u64,
+        consumed_at: u64,
+    ) -> std::result::Result<crate::workflow_proposals::ConsumeApprovalEventOutcome, OrderWriteError>
+    {
+        Ok(crate::workflow_proposals::consume_workflow_approval_event(
+            conn,
+            &proposal_id,
+            &event_id,
+            &event_json,
+            &owner_pubkey,
+            expires_at,
+            consumed_at,
+        )
+        .await?)
+    }
+
+    /// Atomically claims an `approved` workflow proposal for single-flight publication
+    /// (`approved -> publishing`) before any publisher I/O occurs.
+    #[sole_writer::write(conn, _now)]
+    pub async fn claim_workflow_proposal_for_publish(
+        &self,
+        proposal_id: String,
+        claimed_at: u64,
+    ) -> std::result::Result<crate::workflow_proposals::ClaimPublishOutcome, OrderWriteError> {
+        Ok(
+            crate::workflow_proposals::claim_workflow_proposal_for_publish(
+                conn,
+                &proposal_id,
+                claimed_at,
+            )
+            .await?,
+        )
+    }
+
+    /// Persists an explicit owner-scoped workflow proposal authorization for `(run_id, attempt)`.
+    #[sole_writer::write(conn, _now)]
+    pub async fn upsert_workflow_proposal_scope(
+        &self,
+        scope: order_up_core::workflow_proposals::WorkflowProposalScope,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::upsert_workflow_proposal_scope(conn, &scope).await?;
+        Ok(())
+    }
+
+    /// Persists bounded metadata from a completed isolated `propose-workflow` job.
+    #[sole_writer::write(conn, _now)]
+    pub async fn upsert_pending_workflow_proposal_delivery(
+        &self,
+        pending: order_up_core::workflow_proposals::PendingWorkflowProposalDelivery,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::upsert_pending_workflow_proposal_delivery(conn, &pending)
+            .await?;
+        Ok(())
+    }
+
+    /// Records that `(run_id, attempt)` stopped solely to wait for explicit
+    /// owner workflow-proposal scope authorization after pinning `base`.
+    #[sole_writer::write(conn, _now)]
+    pub async fn record_workflow_proposal_scope_wait(
+        &self,
+        run_id: String,
+        attempt: i64,
+        base: String,
+        waited_at: u64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::record_workflow_proposal_scope_wait(
+            conn, &run_id, attempt, &base, waited_at,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Atomically continues a `workflow-proposal` run waiting solely for scope
+    /// authorization on the same attempt and pinned base, at most once.
+    #[sole_writer::write(conn, now)]
+    pub async fn resume_workflow_proposal_after_scope(
+        &self,
+        run_id: String,
+        attempt: i64,
+        expected_base: String,
+        resumed_at: u64,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        let stamp = order_up_core::format_utc_seconds(now);
+        Ok(
+            crate::workflow_proposals::resume_workflow_proposal_after_scope(
+                conn,
+                &run_id,
+                attempt,
+                &expected_base,
+                resumed_at,
+                &stamp,
+            )
+            .await?,
+        )
+    }
+
+    /// Revokes all active workflow proposal scopes and assignments for `run_id`.
+    #[sole_writer::write(conn, _now)]
+    pub async fn revoke_workflow_proposals_for_run(
+        &self,
+        run_id: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::revoke_workflow_proposals_for_run(conn, &run_id).await?;
+        Ok(())
+    }
+
+    /// Persists or updates a trusted controller workflow proposal assignment.
+    #[sole_writer::write(conn, _now)]
+    pub async fn upsert_workflow_proposal_assignment(
+        &self,
+        assignment: order_up_core::workflow_proposals::WorkflowProposalAssignment,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::upsert_workflow_proposal_assignment(conn, &assignment).await?;
+        Ok(())
+    }
+
+    /// Revokes a workflow proposal assignment so no further submissions or handoffs succeed.
+    #[sole_writer::write(conn, _now)]
+    pub async fn revoke_workflow_proposal_assignment(
+        &self,
+        run_id: String,
+        attempt: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::revoke_workflow_proposal_assignment(conn, &run_id, &attempt)
+            .await?;
+        Ok(())
+    }
+
+    /// Marks a workflow proposal as published to a signed draft PR.
+    #[sole_writer::write(conn, _now)]
+    pub async fn mark_workflow_proposal_published(
+        &self,
+        proposal_id: String,
+        published_head: String,
+        published_pr_url: String,
+        published_at: u64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::mark_workflow_proposal_published(
+            conn,
+            &proposal_id,
+            &published_head,
+            &published_pr_url,
+            published_at,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Records a typed failure on a workflow proposal while retaining its
+    /// recoverable private candidate reference, tree, patch, and any pushed head.
+    #[sole_writer::write(conn, _now)]
+    pub async fn record_workflow_proposal_failure(
+        &self,
+        proposal_id: String,
+        actor_role: order_up_core::workflow_proposals::WorkflowProposalActorRole,
+        failure_kind: order_up_core::workflow_proposals::WorkflowProposalFailureKind,
+        summary: String,
+        partial_published_head: Option<String>,
+        failed_at: u64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::record_workflow_proposal_failure(
+            conn,
+            &proposal_id,
+            actor_role,
+            failure_kind,
+            &summary,
+            partial_published_head.as_deref(),
+            failed_at,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Records an ambiguous publisher outcome (`publish_uncertain`) while retaining
+    /// durable consumption and recoverability.
+    #[sole_writer::write(conn, _now)]
+    pub async fn record_workflow_proposal_ambiguous_publish(
+        &self,
+        proposal_id: String,
+        failure_kind: order_up_core::workflow_proposals::WorkflowProposalFailureKind,
+        summary: String,
+        partial_published_head: Option<String>,
+        recorded_at: u64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::record_workflow_proposal_ambiguous_publish(
+            conn,
+            &proposal_id,
+            failure_kind,
+            &summary,
+            partial_published_head.as_deref(),
+            recorded_at,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Reconciles an ambiguous or partially pushed workflow proposal once the remote
+    /// draft PR and signed head are confirmed externally (never replays or re-pushes).
+    #[sole_writer::write(conn, _now)]
+    pub async fn reconcile_workflow_proposal_publication(
+        &self,
+        proposal_id: String,
+        observed_head: String,
+        observed_pr_url: String,
+        reconciled_at: u64,
+    ) -> std::result::Result<bool, OrderWriteError> {
+        Ok(
+            crate::workflow_proposals::reconcile_workflow_proposal_publication(
+                conn,
+                &proposal_id,
+                &observed_head,
+                &observed_pr_url,
+                reconciled_at,
+            )
+            .await?,
+        )
+    }
+
+    /// Appends one audit entry for a workflow proposal.
+    #[sole_writer::write(conn, _now)]
+    pub async fn append_workflow_proposal_audit(
+        &self,
+        proposal_id: String,
+        event_kind: String,
+        actor_role: order_up_core::workflow_proposals::WorkflowProposalActorRole,
+        failure_kind: Option<order_up_core::workflow_proposals::WorkflowProposalFailureKind>,
+        summary: String,
+        created_at: u64,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::append_audit_entry(
+            conn,
+            &proposal_id,
+            &event_kind,
+            actor_role,
+            failure_kind,
+            &summary,
+            created_at,
+        )
+        .await?;
+        Ok(())
+    }
+
     #[cfg(test)]
     /// Atomically revalidates live SQLite run, session, hold, ledger, question,
     /// queue/revision, and worker-progress evidence and records at most one
@@ -4062,6 +4358,7 @@ mod tests {
                 nightly: Default::default(),
                 pr_advance: Default::default(),
                 scorers: Default::default(),
+                workflow_proposals: Default::default(),
                 post_staging_revert: Default::default(),
                 data_tier: Default::default(),
             },

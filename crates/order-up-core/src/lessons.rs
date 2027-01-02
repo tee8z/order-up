@@ -71,6 +71,11 @@ pub const POST_STAGING_REVERT_TASK: &str = "post-staging-revert";
 /// (no coding agent, no branch push, and no commit SHA required).
 pub const PR_REVIEW_TASK: &str = "pr-review";
 
+/// Task kind identifier for isolated owner-authorized workflow proposal runs.
+/// Never grants authority by itself: dispatch still requires explicit controller
+/// and target opt-in plus an active, non-expired DB `WorkflowProposalScope`.
+pub const WORKFLOW_PROPOSAL_TASK: &str = "workflow-proposal";
+
 /// Inputs extracted from a `pr-review` `runs.task_spec` payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrReviewInputs {

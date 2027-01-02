@@ -9,3 +9,4 @@ pub mod integrity;
 pub mod scope;
 pub mod stages;
 pub mod test_weeding;
+pub mod workflow_proposals;

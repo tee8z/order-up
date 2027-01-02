@@ -56,8 +56,19 @@ pub struct PendingJobBind {
     pub project: String,
     pub read_only: bool,
     pub review_pr: Option<DirectReviewPrPin>,
+    /// Optional explicit owner-scoped workflow proposal authorization attached
+    /// ONLY when the controller DB holds an active pre-authorized scope for
+    /// `(run_id, attempt)`. Always `None` for ordinary jobs.
+    pub workflow_proposal: Option<order_up_core::workflow_proposals::WorkflowProposalScope>,
     direct: Option<DirectStart>,
     registered_at: Instant,
+}
+
+/// Verified job-thread binding returned after `bind_thread` succeeds.
+#[derive(Debug, Clone)]
+pub struct BoundJobThread {
+    pub pending: PendingJobBind,
+    pub thread_root: String,
 }
 
 /// Direct sandbox-manager start request held until the bridge reports the real
@@ -99,9 +110,21 @@ impl PendingJobBind {
             project,
             read_only: false,
             review_pr: None,
+            workflow_proposal: None,
             direct: None,
             registered_at: Instant::now(),
         }
+    }
+
+    /// Attach an explicit owner-scoped workflow proposal authorization to this
+    /// pending job reservation so `bind_job_thread` registers the trusted
+    /// assignment once the real `(agent, channel_id, thread_root)` binds.
+    pub fn with_workflow_proposal(
+        mut self,
+        scope: order_up_core::workflow_proposals::WorkflowProposalScope,
+    ) -> Self {
+        self.workflow_proposal = Some(scope);
+        self
     }
 
     /// Mark this reservation as an isolated read-only review job (no write grants),
@@ -283,11 +306,15 @@ impl PendingJobBindStore {
         cfg: &BuzzJobEventsConfig,
         manager: Option<&Arc<dyn DirectSandboxManagerClient>>,
         req: BindThreadRequest,
-    ) -> Result<(), JobBindError> {
+    ) -> Result<BoundJobThread, JobBindError> {
         let mut pending = self.take_verified(&req, Instant::now())?;
         if let Some(DirectStart(start)) = pending.direct.take() {
             let started = start_direct_job(runner, cfg, manager, *start, &req.thread_root).await;
-            return self.finish_direct(&req.nonce, manager, started).await;
+            self.finish_direct(&req.nonce, manager, started).await?;
+            return Ok(BoundJobThread {
+                pending,
+                thread_root: req.thread_root,
+            });
         }
         let attempt_str = pending.attempt.to_string();
         let expanded = expand_job_events_config(cfg);
@@ -310,7 +337,11 @@ impl PendingJobBindStore {
             },
         )
         .await
-        .map_err(|err| JobBindError::Failed(err.to_string()))
+        .map_err(|err| JobBindError::Failed(err.to_string()))?;
+        Ok(BoundJobThread {
+            pending,
+            thread_root: req.thread_root,
+        })
     }
 
     /// Record a started direct sandbox for launch-failure cleanup, or stop it when
@@ -376,6 +407,7 @@ async fn start_direct_job(
         channel_id: Some(start.channel_id.clone()),
         thread_root: Some(start.thread_root.clone()),
     };
+    let requires_workflow_proposal_only = start.job_events.workflow_proposal.is_some();
     let budget = cfg.bind_timeout().min(DIRECT_START_BUDGET);
     let started = tokio::time::timeout(budget, async {
         // Direct HTTP jobs authenticate via the manager bearer token and the
@@ -394,6 +426,12 @@ async fn start_direct_job(
     match started {
         Ok(Ok(started)) => {
             stop.sandbox_name = Some(started.sandbox_name);
+            if requires_workflow_proposal_only && !started.workflow_proposal_only {
+                let _ = tokio::time::timeout(DIRECT_STOP_BUDGET, manager.stop_job(&stop)).await;
+                return Err(JobBindError::Failed(
+                    "direct sandbox manager did not acknowledge workflow_proposal_only=true; sandbox stopped and launch refused".to_owned(),
+                ));
+            }
             Ok(stop)
         }
         Ok(Err(msg)) => Err(JobBindError::Failed(msg)),
@@ -760,6 +798,7 @@ mod tests {
                 read_only: false,
                 review_pr: None,
                 isolated: true,
+                workflow_proposal: None,
             },
             env: BTreeMap::new(),
         };
@@ -870,6 +909,7 @@ mod tests {
                 sandbox_name: "sandbox-gated".to_owned(),
                 namespace: "buzz-agent-alice".to_owned(),
                 pod_uid: None,
+                workflow_proposal_only: false,
             })
         }
 

@@ -808,6 +808,7 @@ mod tests {
             nightly: Default::default(),
             pr_advance: Default::default(),
             scorers: Default::default(),
+            workflow_proposals: Default::default(),
             post_staging_revert: Default::default(),
             data_tier: Default::default(),
         }

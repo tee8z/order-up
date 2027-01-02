@@ -1585,6 +1585,43 @@ impl GitHub for HttpGitHubClient {
         })
         .await
     }
+
+    async fn branch_head_oid(&self, repository: &str, branch: &str) -> AdapterResult<String> {
+        let _ = crate::github::split_safe_repo(repository)?;
+        crate::github::validate_safe_branch_ref(branch)?;
+        let raw = self
+            .get_json(&format!("repos/{repository}/git/ref/heads/{branch}"))
+            .await?;
+        crate::github::parse_branch_head_oid(&raw)
+    }
+
+    async fn inspect_draft_pr_evidence(
+        &self,
+        repository: &str,
+        branch: &str,
+        expected_pr_url: Option<&str>,
+    ) -> AdapterResult<Option<crate::github::DraftPrForgeEvidence>> {
+        let (owner, _) = crate::github::split_safe_repo(repository)?;
+        crate::github::validate_safe_branch_ref(branch)?;
+        let head_param = crate::github::encode_query_component(&format!("{owner}:{branch}"));
+        let pulls = self
+            .get_json(&format!(
+                "repos/{repository}/pulls?state=open&head={head_param}&per_page=10"
+            ))
+            .await?;
+        let Some(matched) =
+            crate::github::parse_draft_pr_list_match(repository, branch, expected_pr_url, &pulls)?
+        else {
+            return Ok(None);
+        };
+        let commit = self
+            .get_json(&format!(
+                "repos/{repository}/commits/{}",
+                matched.head_commit
+            ))
+            .await?;
+        crate::github::parse_commit_forge_evidence(matched, &commit).map(Some)
+    }
 }
 
 /// Parse `name=/path,...`. `HttpGitHubClient::new` rejects an empty path, so a malformed

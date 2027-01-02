@@ -25,6 +25,7 @@ use order_up_core::{
         POST_STAGING_REVERT_TASK, PR_REVIEW_TASK, TEST_WEEDING_TASK,
     },
     model::RunRow,
+    workflow_proposals::WORKFLOW_PROPOSAL_TASK,
 };
 use order_up_db::{EnqueueLandOutcome, EnqueueLandRequest, OrderUpWriteDb};
 use serde::{Deserialize, Serialize};
@@ -240,6 +241,7 @@ fn is_approval_paseo_excluded_task(run: &RunRow) -> bool {
                 | TEST_WEEDING_TASK
                 | POST_STAGING_REVERT_TASK
                 | PR_REVIEW_TASK
+                | WORKFLOW_PROPOSAL_TASK
         )
     )
 }
@@ -253,6 +255,7 @@ fn eligible(run: &RunRow, profile: &TargetProfile) -> bool {
                     | LINT_GRADUATION_TASK
                     | TEST_WEEDING_TASK
                     | POST_STAGING_REVERT_TASK
+                    | WORKFLOW_PROPOSAL_TASK
             )
         )
         && if profile.uses_git_queue() {

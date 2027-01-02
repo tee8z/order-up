@@ -48,6 +48,8 @@ async-trait.workspace = true
 ctor.workspace = true
 http-body-util.workspace = true
 order-up-adapters = { path = "../order-up-adapters" }
+order-up-controller = { path = "../order-up-controller", features = ["test-support"] }
+order-up-core = { path = "../order-up-core", features = ["test-support"] }
 proptest.workspace = true
 sole-writer = { workspace = true, features = ["durable", "test-support"] }
 tracing-subscriber.workspace = true

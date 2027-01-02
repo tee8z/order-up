@@ -282,6 +282,42 @@ pub fn router(state: AppState) -> Router {
             post(api::cancel_provider_onboarding),
         )
         .route("/api/v1/operations/{id}", get(api::operation_status))
+        .route(
+            "/api/v1/workflow-proposals/scopes",
+            post(api::authorize_workflow_proposal_scope),
+        )
+        .route(
+            "/api/v1/workflow-proposals",
+            post(api::submit_workflow_proposal),
+        )
+        .route(
+            "/api/v1/workflow-proposals/runs/{run_id}/continue",
+            post(api::continue_workflow_proposal_after_scope),
+        )
+        .route(
+            "/api/v1/workflow-proposals/runs/{run_id}/ingest",
+            post(api::ingest_pending_workflow_proposal),
+        )
+        .route(
+            "/api/v1/workflow-proposals/{id}",
+            get(api::get_workflow_proposal),
+        )
+        .route(
+            "/api/v1/workflow-proposals/{id}/review",
+            get(api::get_workflow_proposal_review),
+        )
+        .route(
+            "/api/v1/workflow-proposals/{id}/approve",
+            post(api::approve_workflow_proposal),
+        )
+        .route(
+            "/api/v1/workflow-proposals/{id}/handoff",
+            post(api::handoff_workflow_proposal),
+        )
+        .route(
+            "/api/v1/workflow-proposals/{id}/reconcile",
+            post(api::reconcile_workflow_proposal),
+        )
         // Outer middleware order: count -> Host allow-list (421) -> write/CSRF guard (405/403)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -391,14 +427,42 @@ async fn known_host(State(state): State<AppState>, mut request: Request, next: N
     }
 }
 
+fn is_workflow_proposal_private_review_path(path: &str) -> bool {
+    path.strip_prefix("/api/v1/workflow-proposals/")
+        .and_then(|rest| rest.strip_suffix("/review"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
 /// Enforces the read-only boundary (`405`) in Phase 1 mode and mandatory CSRF / loopback
-/// local-API guards (`403`) on every non-safe method once `--read-write` is active.
+/// local-API guards (`403`) on every non-safe method once `--read-write` is active,
+/// plus strong owner authentication for private workflow-proposal diff review (`GET`/`HEAD`).
 async fn write_security_guard(
     State(state): State<AppState>,
     mut request: Request,
     next: Next,
 ) -> Response {
     if matches!(*request.method(), Method::GET | Method::HEAD) {
+        if is_workflow_proposal_private_review_path(request.uri().path()) {
+            let Some(VerifiedHost(host)) = request.extensions().get::<VerifiedHost>().cloned()
+            else {
+                state.metrics.inc_rejected_host();
+                return (StatusCode::MISDIRECTED_REQUEST, "unverified host\n").into_response();
+            };
+            let Some(expected_token) = state.api_write_token.as_deref() else {
+                state.metrics.inc_rejected_csrf();
+                return (
+                    StatusCode::FORBIDDEN,
+                    "private workflow proposal review requires configured owner API token\n",
+                )
+                    .into_response();
+            };
+            if let Err(reason) =
+                verify_local_api_write(&host, request.headers(), Some(expected_token))
+            {
+                state.metrics.inc_rejected_csrf();
+                return (StatusCode::FORBIDDEN, format!("{reason}\n")).into_response();
+            }
+        }
         return next.run(request).await;
     }
 

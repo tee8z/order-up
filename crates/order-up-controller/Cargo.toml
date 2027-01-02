@@ -8,6 +8,9 @@ rust-version = "1.89"
 description = "Rust controller tick loops, pipeline supervisor, rollout/metrics/triage workers, and RPC service for order up"
 publish = false
 
+[features]
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
@@ -35,6 +38,7 @@ uuid.workspace = true
 [dev-dependencies]
 ctor.workspace = true
 order-up-adapters = { path = "../order-up-adapters", features = ["test-support"] }
+order-up-core = { path = "../order-up-core", features = ["test-support"] }
 order-up-db = { path = "../order-up-db", features = ["test-support"] }
 proptest.workspace = true
 sole-writer = { workspace = true, features = ["durable", "test-support"] }

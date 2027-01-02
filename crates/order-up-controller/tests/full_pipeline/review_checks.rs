@@ -207,6 +207,7 @@ auto_open_pr = false
         quality_scorers_enabled: false,
         job_events: None,
         external_feedback: Default::default(),
+        workflow_proposals: Default::default(),
     };
     customize(&mut config);
 

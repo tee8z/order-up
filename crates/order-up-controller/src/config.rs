@@ -250,6 +250,9 @@ pub struct ControllerConfig {
     /// untrusted external GitHub PR feedback before Land Queue merges.
     #[serde(default)]
     pub external_feedback: order_up_core::external_feedback::ExternalFeedbackConfig,
+    /// Opt-in owner-authorized workflow draft proposals (strictly disabled by default).
+    #[serde(default)]
+    pub workflow_proposals: crate::workflow_proposals::WorkflowProposalControllerConfig,
 }
 
 /// Policy governing automatic bounded coder recovery on transient failures

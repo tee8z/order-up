@@ -3067,6 +3067,7 @@ apps = ["demo"]
         quality_scorers_enabled: false,
         job_events: None,
         external_feedback: Default::default(),
+        workflow_proposals: Default::default(),
     };
     customize(&mut config);
     let use_sandbox =
@@ -7839,6 +7840,7 @@ deployment = "Manual."
         quality_scorers_enabled: false,
         job_events: None,
         external_feedback: Default::default(),
+        workflow_proposals: Default::default(),
     };
 
     let issue = Issue {
@@ -8144,6 +8146,7 @@ deployment = "Manual."
         quality_scorers_enabled: false,
         job_events: None,
         external_feedback: Default::default(),
+        workflow_proposals: Default::default(),
     };
 
     let issue = Issue {
@@ -8656,6 +8659,7 @@ deployment = "Manual."
         quality_scorers_enabled: false,
         job_events: None,
         external_feedback: Default::default(),
+        workflow_proposals: Default::default(),
     };
 
     let issue = Issue {
@@ -8953,6 +8957,7 @@ deployment = "Manual."
         quality_scorers_enabled: false,
         job_events: None,
         external_feedback: Default::default(),
+        workflow_proposals: Default::default(),
     };
 
     let issue = Issue {

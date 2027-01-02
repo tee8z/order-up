@@ -2167,6 +2167,107 @@ impl OrderUpReadDb {
         snap.rollback().await;
         res
     }
+
+    /// Reads sanitized workflow proposal metadata ONLY (observer role; never returns patch bytes).
+    pub async fn get_workflow_proposal_metadata(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<order_up_core::workflow_proposals::WorkflowProposalRecord>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::workflow_proposals::get_workflow_proposal_metadata(snap.conn(), proposal_id)
+                .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads the restricted workflow proposal bundle including private patch bytes and
+    /// original signed event JSON (verifier and trusted publisher roles only).
+    pub async fn get_workflow_proposal_restricted(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Option<crate::workflow_proposals::RestrictedWorkflowProposalBundle>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::workflow_proposals::get_workflow_proposal_restricted(snap.conn(), proposal_id)
+                .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads the trusted controller workflow proposal assignment for `(run_id, attempt)`.
+    pub async fn get_workflow_proposal_assignment(
+        &self,
+        run_id: &str,
+        attempt: &str,
+    ) -> Result<Option<order_up_core::workflow_proposals::WorkflowProposalAssignment>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::workflow_proposals::get_workflow_proposal_assignment(
+            snap.conn(),
+            run_id,
+            attempt,
+        )
+        .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads the explicit owner-scoped workflow proposal authorization for `(run_id, attempt)`.
+    pub async fn get_workflow_proposal_scope(
+        &self,
+        run_id: &str,
+        attempt: &str,
+    ) -> Result<Option<order_up_core::workflow_proposals::WorkflowProposalScope>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::workflow_proposals::get_workflow_proposal_scope(snap.conn(), run_id, attempt)
+                .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Reads the persisted pending workflow proposal delivery for `(run_id, attempt)`.
+    pub async fn get_pending_workflow_proposal_delivery(
+        &self,
+        run_id: &str,
+        attempt: &str,
+    ) -> Result<Option<order_up_core::workflow_proposals::PendingWorkflowProposalDelivery>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::workflow_proposals::get_pending_workflow_proposal_delivery(
+            snap.conn(),
+            run_id,
+            attempt,
+        )
+        .await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Lists chronological audit entries for one workflow proposal (observer role).
+    pub async fn list_workflow_proposal_audit(
+        &self,
+        proposal_id: &str,
+    ) -> Result<Vec<order_up_core::workflow_proposals::WorkflowProposalAuditEntry>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::workflow_proposals::list_workflow_proposal_audit(snap.conn(), proposal_id).await;
+        snap.rollback().await;
+        res
+    }
+
+    /// Returns true if a run ID or PR URL belongs to a workflow proposal.
+    pub async fn is_workflow_proposal_pr_or_run(
+        &self,
+        run_id: Option<&str>,
+        pr_url: Option<&str>,
+    ) -> Result<bool> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::workflow_proposals::is_workflow_proposal_pr_or_run(snap.conn(), run_id, pr_url)
+                .await;
+        snap.rollback().await;
+        res
+    }
 }
 
 struct SnapshotGuard<'a> {

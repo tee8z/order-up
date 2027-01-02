@@ -1,0 +1,85 @@
+{
+  "description": "Offline golden fixture for SignedWorkflowDraftPayload v2 (kind 24212, purpose buzz:workflow-draft:v2). Signed with deterministic test-only key material.",
+  "event": {
+    "content": "{\"version\":2,\"purpose\":\"buzz:workflow-draft:v2\",\"developer\":\"dev\",\"owner\":\"4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa\",\"agent\":\"466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27\",\"channel_id\":\"b462f128-d11a-4ee1-951b-dcef9fccbbd6\",\"thread_root\":\"4444444444444444444444444444444444444444444444444444444444444444\",\"scope\":{\"kitchen\":\"kitchen-1\",\"run\":\"d37c716d-e5dc-4178-8bb1-1cddaaa3e383\",\"session\":\"session-1\",\"attempt\":\"attempt-1\",\"project\":\"ghost-kitchen\"},\"repository\":\"voltagecloud/ghost-kitchen\",\"base_ref\":\"main\",\"base\":\"da95a2b7c79bd3d4591da31a599fd87e2add8ac0\",\"paths\":[\".github/workflows/ci.yml\",\"voltage/images/buzz-agent/test-job-git-workflow.py\"],\"candidate_tree\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"patch_sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"draft_only\":true,\"branch\":\"order-up/pa-d37c716d-d37c716d\",\"expires\":1800001800,\"merge_mode\":\"human_manual\"}",
+    "created_at": 1800000000,
+    "id": "c502b51739de7af2ce4909d824f861badcc4818cd23de1be74089a44c7fcf71e",
+    "kind": 24212,
+    "pubkey": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+    "sig": "5f59c758da3179639aa191ffa68c4efc4546f8a0ab81cdb29dd229479b0c098eba71dfdb9bc614e4f57a1d0329520fa88af72d0d385511fc36833021d2c59601",
+    "tags": [
+      [
+        "purpose",
+        "buzz:workflow-draft:v2"
+      ],
+      [
+        "expiration",
+        "1800001800"
+      ]
+    ]
+  },
+  "expected_launch": {
+    "agent": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+    "channel_id": "b462f128-d11a-4ee1-951b-dcef9fccbbd6",
+    "developer": "dev",
+    "owner": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+    "repository": "voltagecloud/ghost-kitchen",
+    "scope": {
+      "attempt": "attempt-1",
+      "kitchen": "kitchen-1",
+      "project": "ghost-kitchen",
+      "run": "d37c716d-e5dc-4178-8bb1-1cddaaa3e383",
+      "session": "session-1"
+    },
+    "thread_root": "4444444444444444444444444444444444444444444444444444444444444444"
+  },
+  "normalized": {
+    "base": "da95a2b7c79bd3d4591da31a599fd87e2add8ac0",
+    "base_ref": "main",
+    "branch": "order-up/pa-d37c716d-d37c716d",
+    "candidate_tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "draft_only": true,
+    "expires": 1800001800,
+    "merge_mode": "human_manual",
+    "owner": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+    "patch_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "paths": [
+      ".github/workflows/ci.yml",
+      "voltage/images/buzz-agent/test-job-git-workflow.py"
+    ],
+    "purpose": "buzz:workflow-draft:v2",
+    "repository": "voltagecloud/ghost-kitchen",
+    "run": "d37c716d-e5dc-4178-8bb1-1cddaaa3e383",
+    "version": 2
+  },
+  "now": 1800000000,
+  "payload": {
+    "agent": "466d7fcae563e5cb09a0d1870bb580344804617879a14949cf22285f1bae3f27",
+    "base": "da95a2b7c79bd3d4591da31a599fd87e2add8ac0",
+    "base_ref": "main",
+    "branch": "order-up/pa-d37c716d-d37c716d",
+    "candidate_tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "channel_id": "b462f128-d11a-4ee1-951b-dcef9fccbbd6",
+    "developer": "dev",
+    "draft_only": true,
+    "expires": 1800001800,
+    "merge_mode": "human_manual",
+    "owner": "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa",
+    "patch_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "paths": [
+      ".github/workflows/ci.yml",
+      "voltage/images/buzz-agent/test-job-git-workflow.py"
+    ],
+    "purpose": "buzz:workflow-draft:v2",
+    "repository": "voltagecloud/ghost-kitchen",
+    "scope": {
+      "attempt": "attempt-1",
+      "kitchen": "kitchen-1",
+      "project": "ghost-kitchen",
+      "run": "d37c716d-e5dc-4178-8bb1-1cddaaa3e383",
+      "session": "session-1"
+    },
+    "thread_root": "4444444444444444444444444444444444444444444444444444444444444444",
+    "version": 2
+  }
+}

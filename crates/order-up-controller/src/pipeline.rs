@@ -51,7 +51,7 @@ use order_up_core::lessons::{
     skill_consolidate_lesson_ids, skill_consolidate_repeat_rules, test_weeding_inputs,
     ParsedPrReviseTask, PrReviseInputs, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK,
     LINT_GRADUATION_TASK, PR_REVIEW_TASK, REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
-    TEST_WEEDING_TASK,
+    TEST_WEEDING_TASK, WORKFLOW_PROPOSAL_TASK,
 };
 use order_up_core::model::RunRow;
 use order_up_core::review_disputes::{FindingId, REVIEW_RESPONSE_FIELDS};
@@ -683,6 +683,7 @@ async fn prepare_hosted_review_job_bind_with(
             read_only: true,
             review_pr,
             isolated: true,
+            workflow_proposal: None,
         },
         env: BTreeMap::new(),
     });
@@ -5460,9 +5461,118 @@ impl PipelineContext {
             ));
         }
 
+        let is_workflow_proposal_task = task_kind.as_deref() == Some(WORKFLOW_PROPOSAL_TASK);
+        // Pre-dispatch scope gate for dedicated workflow-proposal tasks after
+        // `base` and `attempt` are pinned. Never infer authority from task text
+        // or worker input; missing/expired/revoked scope, absent operator
+        // opt-in, or missing authenticated direct isolated sandbox manager stops
+        // the proposal and never falls through to ordinary jobs.
+        let verified_workflow_proposal_scope = if is_workflow_proposal_task {
+            let now_unix = self.db.now().unix_timestamp().max(0) as u64;
+            if run.base.as_deref().map(str::trim) != Some(base.as_str()) {
+                let _ = self
+                    .db
+                    .update_run_fields(order_up_db::UpdateRunFieldsRequest {
+                        run_id: run.id.clone(),
+                        stage: None,
+                        head: None,
+                        tree: None,
+                        agent_id: None,
+                        summary: None,
+                        pr_url: None,
+                        base: Some(base.clone()),
+                        published_head: None,
+                        published_branch: None,
+                        stage_hash: None,
+                    })
+                    .await;
+            }
+            let direct_isolated_sandbox = self.config.runtime
+                == order_up_core::config::RuntimeMode::Remote
+                && self.config.buzz.is_none()
+                && self.direct_sandbox_manager.is_some()
+                && self.config.job_events.as_ref().is_some_and(|je| {
+                    je.isolated
+                        && je.uses_direct_sandbox_manager()
+                        && je
+                            .ingest_url
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|u| !u.is_empty())
+                });
+            let expected_branch =
+                order_up_core::workflow_proposals::expected_branch_for_run(&run.id);
+            let scope_opt = if direct_isolated_sandbox
+                && self.config.workflow_proposals.enabled
+                && profile.workflow_proposals.enabled
+            {
+                self.db
+                    .read_handle()
+                    .get_workflow_proposal_scope(&run.id, &run.attempt.to_string())
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|scope| {
+                        scope.active
+                            && now_unix < scope.expires_at
+                            && scope.target_id == run.target_id
+                            && scope.repository == profile.repository
+                            && scope.base_ref == profile.branch
+                            && scope.base == base
+                            && scope.branch == expected_branch
+                            && !scope.allowed_paths.is_empty()
+                    })
+            } else {
+                None
+            };
+            let Some(scope) = scope_opt else {
+                let reason = if !direct_isolated_sandbox {
+                    "Workflow proposal task requires an authenticated direct isolated sandbox manager (`job_events.isolated = true` and `job_events.sandbox_manager_url`)."
+                } else if !self.config.workflow_proposals.enabled
+                    || !profile.workflow_proposals.enabled
+                {
+                    "Workflow proposal task stopped: workflow_proposals opt-in is disabled on controller or target (default off)."
+                } else {
+                    self.db
+                        .record_workflow_proposal_scope_wait(
+                            run.id.clone(),
+                            run.attempt,
+                            base.clone(),
+                            now_unix,
+                        )
+                        .await?;
+                    "Workflow proposal task stopped: missing, expired, revoked, or base-mismatched explicit owner workflow_proposal_scope for this run and attempt."
+                };
+                self.db
+                    .record_run_event(RecordRunEventRequest {
+                        run_id: run.id.clone(),
+                        stage: "needs_you".to_owned(),
+                        summary: format!(
+                            "{reason} Pinned base=`{base}`, attempt={}. Authorize an explicit scope via POST /api/v1/workflow-proposals/scopes and continue once via POST /api/v1/workflow-proposals/runs/{}/continue. Attempt history: {}",
+                            run.attempt,
+                            run.id,
+                            self.attempt_history_link(&run.id)
+                        ),
+                        stamp: None,
+                        notice: Some("workflow_proposal_scope_unavailable".to_owned()),
+                        emit_outbox: true,
+                    })
+                    .await?;
+                return Ok(None);
+            };
+            Some(scope)
+        } else {
+            None
+        };
+
         let ordinary = !matches!(
             task_kind.as_deref(),
-            Some(SKILL_CONSOLIDATE_TASK | BOOTSTRAP_VERIFICATION_TASK | LINT_GRADUATION_TASK)
+            Some(
+                SKILL_CONSOLIDATE_TASK
+                    | BOOTSTRAP_VERIFICATION_TASK
+                    | LINT_GRADUATION_TASK
+                    | WORKFLOW_PROPOSAL_TASK
+            )
         );
         let protected_policy_paths: Vec<&str> = PROTECTED_PATHS
             .iter()
@@ -5486,18 +5596,20 @@ impl PipelineContext {
                 ));
             }
         }
-        prompt.push_str(
-            "\n\nOn success, disclose assumptions in your final reply as a JSON array in a fenced \
-             `order-up-assumptions` block before any result block. Omit it if empty. ",
-        );
-        prompt.push_str(ASSUMPTION_FIELDS);
-        prompt.push_str(
-            "\n\nIf repo or tooling friction slowed you down (flaky tests, broken scripts, stale \
-             docs, missing sandbox tools), report up to 2 worst complaints in a fenced \
-             `order-up-friction` JSON array before any result block. Do not fix them in this task; \
-             omit the block if smooth. ",
-        );
-        prompt.push_str(FRICTION_FIELDS);
+        if !is_workflow_proposal_task {
+            prompt.push_str(
+                "\n\nOn success, disclose assumptions in your final reply as a JSON array in a fenced \
+                 `order-up-assumptions` block before any result block. Omit it if empty. ",
+            );
+            prompt.push_str(ASSUMPTION_FIELDS);
+            prompt.push_str(
+                "\n\nIf repo or tooling friction slowed you down (flaky tests, broken scripts, stale \
+                 docs, missing sandbox tools), report up to 2 worst complaints in a fenced \
+                 `order-up-friction` JSON array before any result block. Do not fix them in this task; \
+                 omit the block if smooth. ",
+            );
+            prompt.push_str(FRICTION_FIELDS);
+        }
         if !self.buzz_execution_allowed(run).await? {
             bail!("Buzz dispatch unavailable");
         }
@@ -5519,7 +5631,22 @@ impl PipelineContext {
                     &profile.repository,
                 );
                 let mut repair = None;
-                if je.isolated {
+                if let Some(ref wp_scope) = verified_workflow_proposal_scope {
+                    let approved_list = wp_scope.allowed_paths.join(", ");
+                    prompt.push_str(&format!(
+                        "\n\nThe isolated shell has no provider credentials. Skip `buzz-subagent review` and leave independent verification and owner approval to Order Up.\n\
+This is an isolated owner-scoped workflow proposal task (NO push, NO commit signing, NO draft PR creation, NO `buzz-job-git publish`).\n\
+1. Run `buzz-job-git status` first and verify `workflow_proposal.enabled` is `true` and that `approved_workflows` / `approved_ci_tests` match ONLY the owner-approved paths: {approved_list}. Stop immediately if `workflow_proposal` is absent or paths do not match.\n\
+2. Run `buzz-job-git checkout DIR` for a fresh shallow checkout, then `cd DIR`. Confirm repository `{repo}`, branch `{branch}`, and pinned base commit `{base}` before editing. Never use `--pr`.\n\
+3. Edit and stage ONLY the approved paths listed above ({approved_list}). Do not modify any other protected or unapproved paths, do not seek credentials, and do not run `buzz-job-git publish`.\n\
+4. Run isolated offline tests/checks on your staged changes.\n\
+5. Run `buzz-job-git propose-workflow` to validate and retain the private candidate in `ProposalStore`. Never paste raw patch bytes or secrets into chat.\n\
+6. In your final reply, return ONLY the bounded JSON metadata returned by `buzz-job-git propose-workflow` inside a fenced `order-up-workflow-proposal` block (fields: `status`, `proposal_id`, `repository`, `base_ref`, `base`, `branch`, `run`, `paths`, `candidate_tree`, `patch_sha256`, `patch_bytes`, `draft_only`, optional `created_at` and `reviews`).",
+                        repo = wp_scope.repository,
+                        branch = wp_scope.branch,
+                        base = wp_scope.base,
+                    ));
+                } else if je.isolated {
                     if ordinary {
                         repair = self.rejected_draft_for_retry(run, profile).await?;
                     }
@@ -5552,6 +5679,19 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     profile.repository.clone(),
                     project.clone(),
                 );
+                // Attach the verified owner-scoped workflow proposal authorization
+                // ONLY for explicitly scoped `workflow-proposal` tasks. Ordinary
+                // and review jobs never receive a workflow proposal scope.
+                let direct_workflow_proposal = verified_workflow_proposal_scope.as_ref().map(|s| {
+                    order_up_adapters::buzz::DirectWorkflowProposalSpec {
+                        base: s.base.clone(),
+                        paths: s.allowed_paths.clone(),
+                        expires_at: s.expires_at,
+                    }
+                });
+                if let Some(scope) = verified_workflow_proposal_scope {
+                    bind = bind.with_workflow_proposal(scope);
+                }
                 let direct = je.uses_direct_sandbox_manager();
                 if direct {
                     if self.direct_sandbox_manager.is_none() {
@@ -5581,10 +5721,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         .await
                         .context("mint scoped observer token for direct sandbox manager launch")?;
                     // Only enable open-PR revision when revising an existing controller-owned
-                    // PR on `order-up/*`; never allow it on initial draft creation.
-                    let allow_open_revision =
-                        run.pr_url.as_deref().is_some_and(|u| !u.trim().is_empty())
-                            && Self::run_branch_name(run).starts_with("order-up/");
+                    // PR on `order-up/*`; never allow it on initial draft creation or workflow proposals.
+                    let allow_open_revision = direct_workflow_proposal.is_none()
+                        && run.pr_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                        && Self::run_branch_name(run).starts_with("order-up/");
                     let developer = je
                         .developer
                         .as_deref()
@@ -5620,16 +5760,18 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             ingest_token: Some(minted.token),
                             allow_open_revision,
                             // Only a revalidated PR checkout can select another run's branch.
-                            revision: revision.as_ref().filter(|_| je.isolated).map(|rev| {
-                                order_up_adapters::buzz::DirectPrRevision {
+                            revision: revision
+                                .as_ref()
+                                .filter(|_| je.isolated && direct_workflow_proposal.is_none())
+                                .map(|rev| order_up_adapters::buzz::DirectPrRevision {
                                     number: rev.pr_number,
                                     branch: rev.head_branch.clone(),
                                     head: rev.pr_head.clone(),
-                                }
-                            }),
+                                }),
                             read_only: false,
                             review_pr: None,
                             isolated: je.isolated,
+                            workflow_proposal: direct_workflow_proposal,
                         },
                         env: if je.isolated && ordinary {
                             BTreeMap::from([(
@@ -5863,6 +6005,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             return;
         };
         let stop = self.job_binds.cancel(nonce);
+        let _ = self
+            .db
+            .revoke_workflow_proposal_assignment(run.id.clone(), run.attempt.to_string())
+            .await;
         if !direct {
             return;
         }
@@ -5873,6 +6019,551 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .db
             .revoke_observer_tokens_for_run(run.id.clone(), Some(run.attempt))
             .await;
+    }
+
+    /// Dedicated completion path for isolated `workflow-proposal` tasks.
+    /// Consumes ONLY bounded `order-up-workflow-proposal` metadata from the
+    /// worker's reply, cross-checks the trusted bind/assignment (including
+    /// sanitized `project`), persists `PendingWorkflowProposalDelivery` so the
+    /// coder never needs to re-run, and either waits for private `ProposalStore`
+    /// delivery or surfaces the verified proposal for restricted owner review
+    /// (with NO automatic handoff or ordinary publication fallback).
+    async fn complete_workflow_proposal_coding(
+        &self,
+        run: &RunRow,
+        session: &order_up_db::CodingSessionRow,
+        agent_id: Uuid,
+    ) -> Result<()> {
+        use crate::workflow_proposals::{
+            extract_worker_propose_workflow_metadata, AuthoritativeProposalInput,
+            ControllerPrivateProposalStoreSource, PrivateArtifactFetchError,
+            PrivateCandidateArtifactSource, WorkflowProposalCoordinator,
+        };
+        use order_up_core::workflow_proposals::{
+            sha256_hex, PendingWorkflowProposalDelivery, WorkerProposalStatus,
+        };
+
+        let now_unix = self.db.now().unix_timestamp().max(0) as u64;
+        let history = self.attempt_history_link(&run.id);
+        let _ = self
+            .db
+            .update_worker_session_by_agent(
+                run.id.clone(),
+                run.attempt,
+                "implement".to_owned(),
+                agent_id.to_string(),
+                "completed".to_owned(),
+                Some("workflow_proposal_submitted".to_owned()),
+            )
+            .await;
+
+        let logs = match self.paseo.agent_logs(agent_id, 50).await {
+            Ok(logs) => logs,
+            Err(err) => {
+                self.db
+                    .stop_coding_for_owner(
+                        run.attempt,
+                        agent_id.to_string(),
+                        RecordRunEventRequest {
+                            run_id: run.id.clone(),
+                            stage: "needs_you".to_owned(),
+                            summary: format!(
+                                "Workflow proposal worker turn logs could not be read ({err}). Attempt history: {history}"
+                            ),
+                            stamp: None,
+                            notice: Some("workflow_proposal_invalid_result".to_owned()),
+                            emit_outbox: true,
+                        },
+                    )
+                    .await?;
+                return Ok(());
+            }
+        };
+        let turn = logs
+            .items
+            .rsplit(|item| item["type"] == "user_message")
+            .next()
+            .unwrap_or_default();
+        let meta = match extract_worker_propose_workflow_metadata(turn) {
+            Ok(meta) => meta,
+            Err(reason) => {
+                self.db
+                    .stop_coding_for_owner(
+                        run.attempt,
+                        agent_id.to_string(),
+                        RecordRunEventRequest {
+                            run_id: run.id.clone(),
+                            stage: "needs_you".to_owned(),
+                            summary: format!(
+                                "Workflow proposal worker did not return valid bounded `propose-workflow` metadata: {reason}. Attempt history: {history}"
+                            ),
+                            stamp: None,
+                            notice: Some("workflow_proposal_invalid_result".to_owned()),
+                            emit_outbox: true,
+                        },
+                    )
+                    .await?;
+                return Ok(());
+            }
+        };
+
+        let registry = self.config.load_registry();
+        let Some(profile) = registry.targets.get(&run.target_id) else {
+            self.db
+                .stop_coding_for_owner(
+                    run.attempt,
+                    agent_id.to_string(),
+                    RecordRunEventRequest {
+                        run_id: run.id.clone(),
+                        stage: "needs_you".to_owned(),
+                        summary: format!(
+                            "Workflow proposal target `{}` is not enrolled. Attempt history: {history}",
+                            run.target_id
+                        ),
+                        stamp: None,
+                        notice: Some("workflow_proposal_scope_drift".to_owned()),
+                        emit_outbox: true,
+                    },
+                )
+                .await?;
+            return Ok(());
+        };
+        let attempt_str = run.attempt.to_string();
+        let assignment_opt = self
+            .db
+            .read_handle()
+            .get_workflow_proposal_assignment(&run.id, &attempt_str)
+            .await?;
+        let expected_project = order_up_adapters::buzz::sanitize_scope_project(
+            Some(run.target_id.as_str()),
+            &profile.repository,
+        );
+        let Some(assignment) = assignment_opt else {
+            self.db
+                .stop_coding_for_owner(
+                    run.attempt,
+                    agent_id.to_string(),
+                    RecordRunEventRequest {
+                        run_id: run.id.clone(),
+                        stage: "needs_you".to_owned(),
+                        summary: format!(
+                            "Workflow proposal rejected: missing trusted controller bind assignment for run `{}` attempt {}. Attempt history: {history}",
+                            run.id, run.attempt
+                        ),
+                        stamp: None,
+                        notice: Some("workflow_proposal_scope_drift".to_owned()),
+                        emit_outbox: true,
+                    },
+                )
+                .await?;
+            return Ok(());
+        };
+        let paths_allowed = !meta.paths.is_empty()
+            && meta
+                .paths
+                .iter()
+                .all(|p| assignment.allowed_paths.iter().any(|allowed| allowed == p));
+        let project_ok = assignment.project.is_empty() || assignment.project == expected_project;
+        if !self.config.workflow_proposals.enabled
+            || !profile.workflow_proposals.enabled
+            || !assignment.active
+            || now_unix >= assignment.expires_at
+            || !project_ok
+            || meta.repository != assignment.repository
+            || meta.base_ref != assignment.base_ref
+            || meta.base != assignment.base
+            || meta.base != session.base
+            || meta.branch != assignment.branch
+            || meta.run != assignment.run_id
+            || !paths_allowed
+        {
+            self.db
+                .stop_coding_for_owner(
+                    run.attempt,
+                    agent_id.to_string(),
+                    RecordRunEventRequest {
+                        run_id: run.id.clone(),
+                        stage: "needs_you".to_owned(),
+                        summary: format!(
+                            "Workflow proposal rejected due to scope drift, expired/revoked assignment, or unapproved paths. Attempt history: {history}"
+                        ),
+                        stamp: None,
+                        notice: Some("workflow_proposal_scope_drift".to_owned()),
+                        emit_outbox: true,
+                    },
+                )
+                .await?;
+            return Ok(());
+        }
+
+        let awaiting_status = match meta.status {
+            WorkerProposalStatus::Proposed => "awaiting_delivery",
+            WorkerProposalStatus::ReviewOnly => "awaiting_delivery_review_only",
+        };
+        let mut pending = PendingWorkflowProposalDelivery {
+            run_id: run.id.clone(),
+            attempt: attempt_str.clone(),
+            gk_proposal_id: meta.proposal_id.clone(),
+            repository: meta.repository.clone(),
+            base_ref: meta.base_ref.clone(),
+            base: meta.base.clone(),
+            branch: meta.branch.clone(),
+            paths: meta.paths.clone(),
+            candidate_tree: meta.candidate_tree.clone(),
+            patch_sha256: meta.patch_sha256.clone(),
+            patch_bytes: meta.patch_bytes,
+            status: awaiting_status.to_owned(),
+            controller_proposal_id: None,
+            last_error: None,
+            created_at: now_unix,
+            updated_at: now_unix,
+        };
+        self.db
+            .upsert_pending_workflow_proposal_delivery(pending.clone())
+            .await?;
+
+        let private_artifact = match self.config.workflow_proposals.private_artifact_dir.as_ref() {
+            Some(dir) => {
+                let source = ControllerPrivateProposalStoreSource::new(dir.clone());
+                source
+                    .fetch_private_artifact(&assignment, &meta.proposal_id)
+                    .await
+            }
+            None => Err(PrivateArtifactFetchError::NotAvailable(
+                "controller-private ProposalStore directory (`private_artifact_dir`) is disabled"
+                    .to_owned(),
+            )),
+        };
+
+        let artifact = match private_artifact {
+            Ok(artifact) => {
+                let worker_denied: std::collections::BTreeSet<&str> = meta
+                    .reviews
+                    .iter()
+                    .filter(|r| !r.passed)
+                    .map(|r| r.path.as_str())
+                    .collect();
+                let private_denied: std::collections::BTreeSet<&str> = artifact
+                    .reviews
+                    .iter()
+                    .filter(|r| !r.passed)
+                    .map(|r| r.path.as_str())
+                    .collect();
+                let cross_check_ok = artifact.status == meta.status
+                    && artifact.paths == meta.paths
+                    && artifact.candidate_tree == meta.candidate_tree
+                    && artifact.patch_sha256 == meta.patch_sha256
+                    && artifact.patch_bytes.len() as u64 == meta.patch_bytes
+                    && sha256_hex(&artifact.patch_bytes) == meta.patch_sha256
+                    && (meta.status != WorkerProposalStatus::ReviewOnly
+                        || worker_denied == private_denied);
+                if !cross_check_ok {
+                    pending.status = "failed".to_owned();
+                    pending.last_error = Some(
+                        "private ProposalStore metadata, status, reviews, tree, or patch digest did not match worker metadata"
+                            .to_owned(),
+                    );
+                    pending.updated_at = now_unix;
+                    self.db
+                        .upsert_pending_workflow_proposal_delivery(pending)
+                        .await?;
+                    self.db
+                        .stop_coding_for_owner(
+                            run.attempt,
+                            agent_id.to_string(),
+                            RecordRunEventRequest {
+                                run_id: run.id.clone(),
+                                stage: "needs_you".to_owned(),
+                                summary: format!(
+                                    "Workflow proposal private artifact mismatch for `{}` (candidate_tree=`{}`, patch_sha256=`{}`). Attempt history: {history}",
+                                    meta.proposal_id, meta.candidate_tree, meta.patch_sha256
+                                ),
+                                stamp: None,
+                                notice: Some("workflow_proposal_rejected".to_owned()),
+                                emit_outbox: true,
+                            },
+                        )
+                        .await?;
+                    return Ok(());
+                }
+                artifact
+            }
+            Err(PrivateArtifactFetchError::Invalid(reason)) => {
+                pending.status = "failed".to_owned();
+                pending.last_error = Some(reason.clone());
+                pending.updated_at = now_unix;
+                self.db
+                    .upsert_pending_workflow_proposal_delivery(pending)
+                    .await?;
+                self.db
+                    .stop_coding_for_owner(
+                        run.attempt,
+                        agent_id.to_string(),
+                        RecordRunEventRequest {
+                            run_id: run.id.clone(),
+                            stage: "needs_you".to_owned(),
+                            summary: format!(
+                                "Workflow proposal private artifact rejected for `{}`: {reason}. Attempt history: {history}",
+                                meta.proposal_id
+                            ),
+                            stamp: None,
+                            notice: Some("workflow_proposal_rejected".to_owned()),
+                            emit_outbox: true,
+                        },
+                    )
+                    .await?;
+                return Ok(());
+            }
+            Err(PrivateArtifactFetchError::NotAvailable(reason)) => {
+                pending.last_error = Some(reason);
+                pending.updated_at = now_unix;
+                self.db
+                    .upsert_pending_workflow_proposal_delivery(pending)
+                    .await?;
+                self.db
+                    .stop_coding_for_owner(
+                        run.attempt,
+                        agent_id.to_string(),
+                        RecordRunEventRequest {
+                            run_id: run.id.clone(),
+                            stage: "needs_you".to_owned(),
+                            summary: format!(
+                                "Workflow proposal `{gk}` retained by worker and awaiting private ProposalStore delivery (no coder re-run required). candidate_tree=`{tree}`, patch_sha256=`{sha}`, paths=`{paths}`. Deliver `<private_artifact_dir>/{run_id}/{attempt}/{gk}.{{json,patch}}` then POST /api/v1/workflow-proposals/runs/{run_id}/ingest. Attempt history: {history}",
+                                gk = meta.proposal_id,
+                                tree = meta.candidate_tree,
+                                sha = meta.patch_sha256,
+                                paths = meta.paths.join(", "),
+                                run_id = run.id,
+                                attempt = run.attempt,
+                            ),
+                            stamp: None,
+                            notice: Some("workflow_proposal_awaiting_delivery".to_owned()),
+                            emit_outbox: true,
+                        },
+                    )
+                    .await?;
+                return Ok(());
+            }
+        };
+
+        let Some(repo_path) = self
+            .config
+            .repositories
+            .get(&run.target_id)
+            .map(PathBuf::from)
+        else {
+            pending.last_error =
+                Some("local verification repository path is not configured".to_owned());
+            pending.updated_at = now_unix;
+            self.db
+                .upsert_pending_workflow_proposal_delivery(pending)
+                .await?;
+            self.db
+                .stop_coding_for_owner(
+                    run.attempt,
+                    agent_id.to_string(),
+                    RecordRunEventRequest {
+                        run_id: run.id.clone(),
+                        stage: "needs_you".to_owned(),
+                        summary: format!(
+                            "Workflow proposal `{}` cannot be verified: local verification repository path for target `{}` is not configured. Attempt history: {history}",
+                            meta.proposal_id, run.target_id
+                        ),
+                        stamp: None,
+                        notice: Some("workflow_proposal_awaiting_delivery".to_owned()),
+                        emit_outbox: true,
+                    },
+                )
+                .await?;
+            return Ok(());
+        };
+
+        let coordinator = WorkflowProposalCoordinator::new(
+            self.config.workflow_proposals.clone(),
+            (*self.db).clone(),
+        );
+        let input = AuthoritativeProposalInput {
+            kitchen_id: assignment.kitchen_id.clone(),
+            session_id: assignment.session_id.clone(),
+            agent_pubkey: assignment.agent_pubkey.clone(),
+            channel_id: assignment.channel_id,
+            thread_root: assignment.thread_root.clone(),
+            paths: meta.paths.clone(),
+            candidate_tree: meta.candidate_tree.clone(),
+            retained_patch: artifact.patch_bytes,
+            expires_at: assignment.expires_at,
+        };
+
+        if meta.status == WorkerProposalStatus::ReviewOnly {
+            let proposal = match coordinator
+                .propose_review_only_for_authoritative_run(
+                    self.runner.as_ref(),
+                    &repo_path,
+                    run,
+                    profile,
+                    &session.base,
+                    input,
+                    &artifact.reviews,
+                    now_unix,
+                )
+                .await
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    pending.status = "failed".to_owned();
+                    pending.last_error = Some(err.to_string());
+                    pending.updated_at = now_unix;
+                    self.db
+                        .upsert_pending_workflow_proposal_delivery(pending)
+                        .await?;
+                    self.db
+                        .stop_coding_for_owner(
+                            run.attempt,
+                            agent_id.to_string(),
+                            RecordRunEventRequest {
+                                run_id: run.id.clone(),
+                                stage: "needs_you".to_owned(),
+                                summary: format!(
+                                    "Workflow proposal review_only intake refused: {err}. Attempt history: {history}"
+                                ),
+                                stamp: None,
+                                notice: Some("workflow_proposal_rejected".to_owned()),
+                                emit_outbox: true,
+                            },
+                        )
+                        .await?;
+                    return Ok(());
+                }
+            };
+
+            pending.status = "review_only".to_owned();
+            pending.controller_proposal_id = Some(proposal.proposal_id.clone());
+            pending.last_error = None;
+            pending.updated_at = now_unix;
+            self.db
+                .upsert_pending_workflow_proposal_delivery(pending)
+                .await?;
+
+            self.db
+                .stop_coding_for_owner(
+                    run.attempt,
+                    agent_id.to_string(),
+                    RecordRunEventRequest {
+                        run_id: run.id.clone(),
+                        stage: "needs_you".to_owned(),
+                        summary: format!(
+                            "Workflow proposal `{pid}` permanently denied for publication (`review_only`, `publication_policy_denied`; ineligible for approval or publication) and retained for restricted owner review only. candidate_tree=`{tree}`, patch_sha256=`{sha}`, paths=`{paths}`. Inspect privately at GET /api/v1/workflow-proposals/{pid}/review. Attempt history: {history}",
+                            pid = proposal.proposal_id,
+                            tree = proposal.candidate.candidate_tree,
+                            sha = proposal.candidate.patch_sha256,
+                            paths = proposal.paths.join(", "),
+                        ),
+                        stamp: None,
+                        notice: Some("workflow_proposal_review_only".to_owned()),
+                        emit_outbox: true,
+                    },
+                )
+                .await?;
+            return Ok(());
+        }
+
+        let proposal = match coordinator
+            .propose_for_authoritative_run(run, profile, &session.base, input, now_unix)
+            .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                pending.status = "failed".to_owned();
+                pending.last_error = Some(err.to_string());
+                pending.updated_at = now_unix;
+                self.db
+                    .upsert_pending_workflow_proposal_delivery(pending)
+                    .await?;
+                self.db
+                    .stop_coding_for_owner(
+                        run.attempt,
+                        agent_id.to_string(),
+                        RecordRunEventRequest {
+                            run_id: run.id.clone(),
+                            stage: "needs_you".to_owned(),
+                            summary: format!(
+                                "Workflow proposal intake refused: {err}. Attempt history: {history}"
+                            ),
+                            stamp: None,
+                            notice: Some("workflow_proposal_rejected".to_owned()),
+                            emit_outbox: true,
+                        },
+                    )
+                    .await?;
+                return Ok(());
+            }
+        };
+        if let Err(err) = coordinator
+            .verify_proposal(
+                self.runner.as_ref(),
+                &repo_path,
+                profile,
+                &proposal.proposal_id,
+                now_unix,
+            )
+            .await
+        {
+            pending.status = "failed".to_owned();
+            pending.controller_proposal_id = Some(proposal.proposal_id.clone());
+            pending.last_error = Some(err.to_string());
+            pending.updated_at = now_unix;
+            self.db
+                .upsert_pending_workflow_proposal_delivery(pending)
+                .await?;
+            self.db
+                .stop_coding_for_owner(
+                    run.attempt,
+                    agent_id.to_string(),
+                    RecordRunEventRequest {
+                        run_id: run.id.clone(),
+                        stage: "needs_you".to_owned(),
+                        summary: format!(
+                            "Workflow proposal `{}` failed independent diff/policy verification (retained for restricted review with zero publication capability): {err}. Review at GET /api/v1/workflow-proposals/{}/review. Attempt history: {history}",
+                            proposal.proposal_id, proposal.proposal_id
+                        ),
+                        stamp: None,
+                        notice: Some("workflow_proposal_rejected".to_owned()),
+                        emit_outbox: true,
+                    },
+                )
+                .await?;
+            return Ok(());
+        }
+
+        pending.status = "ready_for_review".to_owned();
+        pending.controller_proposal_id = Some(proposal.proposal_id.clone());
+        pending.last_error = None;
+        pending.updated_at = now_unix;
+        self.db
+            .upsert_pending_workflow_proposal_delivery(pending)
+            .await?;
+
+        self.db
+            .stop_coding_for_owner(
+                run.attempt,
+                agent_id.to_string(),
+                RecordRunEventRequest {
+                    run_id: run.id.clone(),
+                    stage: "needs_you".to_owned(),
+                    summary: format!(
+                        "Workflow proposal `{pid}` verified and awaiting signed owner approval (no automatic handoff). candidate_tree=`{tree}`, patch_sha256=`{sha}`, paths=`{paths}`. Inspect restricted review at GET /api/v1/workflow-proposals/{pid}/review, then submit signed kind 24212 approval to POST /api/v1/workflow-proposals/{pid}/approve. Attempt history: {history}",
+                        pid = proposal.proposal_id,
+                        tree = proposal.candidate.candidate_tree,
+                        sha = proposal.candidate.patch_sha256,
+                        paths = proposal.paths.join(", "),
+                    ),
+                    stamp: None,
+                    notice: Some("workflow_proposal_awaiting_owner_approval".to_owned()),
+                    emit_outbox: true,
+                },
+            )
+            .await?;
+        Ok(())
     }
 
     /// A hosted worker can return a progress-only turn while a build continues.
@@ -6304,6 +6995,25 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 drop(cook_session.cleanup());
             }
             let history = self.attempt_history_link(&run.id);
+            if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(WORKFLOW_PROPOSAL_TASK) {
+                self.db
+                    .stop_coding_for_owner(
+                        run.attempt,
+                        agent_id.to_string(),
+                        RecordRunEventRequest {
+                            run_id: run.id.clone(),
+                            stage: "needs_you".to_owned(),
+                            summary: format!(
+                                "Workflow proposal worker session stopped with an error ({error_summary}). No ordinary publication fallback was attempted. Attempt history: {history}"
+                            ),
+                            stamp: None,
+                            notice: Some("workflow_proposal_worker_failed".to_owned()),
+                            emit_outbox: true,
+                        },
+                    )
+                    .await?;
+                return Ok(());
+            }
             if denied {
                 // A cancel or a newer attempt wins: the guarded write then does nothing.
                 self.db
@@ -6471,6 +7181,16 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .checkpoints
             .remove(&run.id, run.attempt);
         self.ingest_coder_attempt_events(run, agent_id, true).await;
+        // Dedicated completion path for isolated workflow-proposal tasks:
+        // consumes ONLY bounded `propose-workflow` metadata, cross-checks the
+        // trusted bind/assignment and ProposalStore import, and persists
+        // waiting for private delivery or owner review without ever falling
+        // through to ordinary publication, retry, ready promotion, or landing.
+        if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(WORKFLOW_PROPOSAL_TASK) {
+            return self
+                .complete_workflow_proposal_coding(run, &session, agent_id)
+                .await;
+        }
         // A worker can finish a tool call and then ask for input. A request for a
         // missing report would send a second turn asking it to fail that attempt.
         if remote_candidate.is_none() {
@@ -13823,7 +14543,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         flaky_note: &str,
         remote_context: &str,
     ) -> String {
-        let handoff = Handoff::for_runtime(self.is_remote_runtime());
+        let is_workflow_proposal =
+            run_task_kind(run.task_spec.as_deref()).as_deref() == Some(WORKFLOW_PROPOSAL_TASK);
+        let handoff = Handoff::for_task(self.is_remote_runtime(), is_workflow_proposal);
         format!(
             "{}\n\n{}",
             handoff.contract(signoff),
@@ -13838,6 +14560,27 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         flaky_note: &str,
         remote_context: &str,
     ) -> String {
+        if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(WORKFLOW_PROPOSAL_TASK) {
+            let discussion = {
+                let extra = format!("{flaky_note}{remote_context}");
+                let trimmed = extra.trim();
+                if trimmed.is_empty() {
+                    "None.".to_owned()
+                } else {
+                    trimmed.to_owned()
+                }
+            };
+            return render_prompt_template(
+                "Workflow proposal task `$identifier`: $title\nTarget: $target_id\n\nTask instructions:\n$instructions\n\nAdditional context:\n$discussion",
+                &[
+                    ("identifier", &run.identifier),
+                    ("title", &run.title),
+                    ("target_id", &run.target_id),
+                    ("instructions", &run.instructions),
+                    ("discussion", &discussion),
+                ],
+            );
+        }
         if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(SKILL_CONSOLIDATE_TASK) {
             let template = handoff.adapt_template(&self.load_skill_consolidate_prompt());
             let repeat_rules = skill_consolidate_repeat_rules(run.task_spec.as_deref());
@@ -16271,6 +17014,7 @@ diff --git a/src/lib.rs b/src/lib.rs
                     sandbox_name: format!("sb-review-{idx}"),
                     namespace: "agent-ns-dev".to_owned(),
                     pod_uid: None,
+                    workflow_proposal_only: false,
                 })
             }
 

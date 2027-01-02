@@ -50,6 +50,7 @@ pub mod timeline;
 pub mod trace;
 pub mod unlaunched_coder_cleanup;
 pub mod visual_artifacts;
+pub mod workflow_proposals;
 pub mod write_db;
 pub mod write_store;
 
@@ -137,6 +138,10 @@ pub use store::{
 pub use unlaunched_coder_cleanup::{
     AwaitingSessionLookup, CheckoutCheckOutcome, CoderLookupObservation, ContradictoryCleanupHold,
     SessionCheckOutcome, UnlaunchedCookCandidate, UnlaunchedOverLimitCleanupProof,
+};
+pub use workflow_proposals::{
+    ClaimPublishOutcome, ConsumeApprovalEventOutcome, CreateWorkflowProposalRequest,
+    RestrictedWorkflowProposalBundle,
 };
 pub use write_db::{OrderUpWriteDb, OrderWriteError, DEFAULT_WRITE_CAPACITY};
 pub use write_store::{
