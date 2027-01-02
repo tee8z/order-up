@@ -71,7 +71,7 @@ Put the check key at the end of the same line.
 [AC-docs] Document the change
 ```
 
-Use `quick/<stage>`, `verification/<stage>`, `test/<exact_test_name>`, `browser/<criterion>`, `regression-proof`, `bootstrap-verify`, `independent-review` or `remote-ci`.
+Use `quick/<stage>`, `verification/<stage>`, `test/<exact_test_name>`, `browser/<criterion>`, `regression-proof`, `bootstrap-verify`, `lint-proof`, `independent-review` or `remote-ci`.
 Use up to 80 ASCII letters, digits, dots, hyphens, underscores or slashes per ID suffix and stage/criterion key.
 For `test/<exact_test_name>`, use an exact Rust libtest path (`foo` or `mod::foo`, up to 128 ASCII identifier characters).
 Named tests require a Rust workspace with tracked `Cargo.toml` and `Cargo.lock` files at its root.
@@ -190,3 +190,81 @@ argv = [
 Ensure `cargo-mutants` is available in the stage's environment (or wrap the command with `nix develop --no-update-lock-file --command`).
 Keep `paths` and `-p` scoped to critical crates, or use `trigger = ["extended"]` to run diff-scoped mutations outside routine PR verification.
 Updating `.order-up.toml` requires a separately reviewed CI policy PR; see [Land a reviewed CI policy update](operations.md#land-a-reviewed-ci-policy-or-nix-update).
+
+## Graduate recurring findings into declarative AST lints
+
+When recurring lessons are flagged `deterministic_check_candidate` across at least two distinct runs within the decay window, an enrolled target can opt into declarative AST lint graduation under `[targets.<id>.dreams]`:
+
+```toml
+[targets.example.dreams]
+enabled = true
+lint_graduation = true
+lint_graduation_max_per_sweep = 1
+lint_graduation_decay_days = 30
+```
+
+During Dreams sweeps, the controller deduplicates corroborated clusters and opens draft `lint-graduation` upkeep PRs for human review.
+The [verifier](../crates/order-up-verifier/src/tasks.rs) enforces a strict declarative allowlist:
+
+- Only non-executable regular files under `.ast-grep/rules/*.yml`, `.ast-grep/tests/*.yml`, and additive `disallowed-methods`, `disallowed-types`, or `disallowed-macros` entries in root `clippy.toml` are permitted.
+- `.order-up.toml`, `sgconfig.yml`, `scripts/`, `nix/`, and product code remain blocked.
+- Every added or updated `ast-grep` rule must include paired `valid:` and `invalid:` cases under `.ast-grep/tests/*.yml`, pass `ast-grep test` under a verifier-synthesized temporary `sgconfig.yml`, and scan cleanly against the frozen base commit.
+
+To enforce merged `.ast-grep/rules/*.yml` rules on later PRs without weakening them, use the base-frozen [ast-grep type](../kitchen/types/ast-grep.toml) (`type = "ast-grep"`).
+You can also add a `[stages.ast-grep]` stage in `.order-up.toml` that loads rules strictly from `KITCHEN_BASE`.
+Updating `.order-up.toml` requires a separately reviewed CI policy PR.
+
+## Scheduled test-suite weeding audit
+
+An enrolled target can opt into periodic read-only test-suite weeding audits under `[targets.<id>.dreams]` in `projects.toml` and optional `[test_weeding]` policy in `.order-up.toml`:
+
+```toml
+# projects.toml
+[targets.example.dreams]
+enabled = true
+test_weeding = true
+test_weeding_max_per_sweep = 1
+test_weeding_cooldown_days = 14
+test_weeding_slow_ms = 5000
+```
+
+```toml
+# .order-up.toml
+[test_weeding]
+enabled = true
+max_findings = 10
+slow_ms = 5000
+exclude_paths = ["vendor/**"]
+critical_paths = ["crates/core/**"]
+playground_paths = ["examples/**", "playground/**", "demos/**"]
+require_mutation_non_regression = true
+require_crap_non_regression = true
+max_removed_tests_per_pr = 10
+```
+
+During Dreams sweeps, the controller scans the frozen base tree read-only alongside persisted per-test runtime and flakiness telemetry (`test_case_results`) to flag four categories:
+
+- Brittle DOM, HTML, CSS snapshot, or private-field assertions coupled to internals.
+- Ad-hoc mock harnesses that diverge from production capability boundaries.
+- Slow or flaky tests exceeding `slow_ms` or relying on repeated wall-clock sleeps.
+- Over-tested playground or demo surfaces relative to configured `critical_paths`.
+
+When findings surface, the controller deduplicates by audit fingerprint and opens a bounded **draft** `test-weeding` cleanup PR (`never` auto-merged).
+The pipeline still rejects added skips, enforces `max_removed_tests_per_pr` and `protected_paths`, requires full verification plus independent review, and reports before/after test counts and wall-clock runtime on the draft PR.
+Updating `.order-up.toml` requires a separately reviewed CI policy PR.
+
+## Visual Browser QA Evidence
+
+The Rust CDP browser driver captures bounded JPEG screenshots for declared browser criteria.
+Each criterion records up to three frames, including final or failing states.
+Screenshots are validated for JPEG/PNG magic bytes, SHA-256 digests, and strict byte caps.
+Raw bytes stay in SQLite and never enter PR descriptions or local-path links.
+PR descriptions and Paseo run cards display sanitized artifact references, dimensions, and previews.
+
+## Opt-In Post-Staging Draft Revert PRs
+
+Targets can opt in via `[targets.<id>.post_staging_revert]` with `enabled = true`.
+When a `post-staging-deploy` stage fails on a newly landed commit, Order Up prepares a clean revert branch.
+Order Up opens a draft PR linking the failing stage, receipt, runtime trace diff, and screenshots.
+Draft revert PRs never auto-promote, never auto-merge, and leave all production release gates untouched.
+Production-deployed targets, merge commits, revert commits, stale commits, and conflicting reverts are skipped cleanly.

@@ -256,20 +256,44 @@ pub fn validate_review_command(payload: &Value, expected: &BTreeSet<String>) -> 
     Ok(())
 }
 
+/// Structured browser evaluation result: criterion pass/fail steps plus
+/// optional bounded visual QA screenshots captured by `browser-driver capture`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserEvaluation {
+    pub observations: BTreeMap<String, i64>,
+    pub visual_artifacts: Vec<order_up_core::visual_qa::BrowserVisualArtifactPayload>,
+}
+
+const MAX_BROWSER_DRIVER_STDOUT_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Runs `ORDER_UP_BROWSER_DRIVER` against `work` with `app` JSON on stdin and a 240s budget.
 pub fn evaluate(
     work: &Path,
     app: &Value,
 ) -> std::result::Result<BTreeMap<String, i64>, BrowserUnavailable> {
+    evaluate_with_visual(work, app).map(|eval| eval.observations)
+}
+
+/// Runs `ORDER_UP_BROWSER_DRIVER` with visual capture enabled (`capture` mode,
+/// falling back cleanly when a driver returns legacy criterion-only JSON).
+pub fn evaluate_with_visual(
+    work: &Path,
+    app: &Value,
+) -> std::result::Result<BrowserEvaluation, BrowserUnavailable> {
     let driver = std::env::var("ORDER_UP_BROWSER_DRIVER").map_err(|_| BrowserUnavailable {
         kind: UnavailableKind::Driver,
     })?;
     let input = serde_json::to_vec(app).map_err(|_| BrowserUnavailable {
         kind: UnavailableKind::Driver,
     })?;
+    let capture_enabled = std::env::var("ORDER_UP_BROWSER_VISUAL").as_deref() != Ok("0");
 
-    let mut child = Command::new(&driver)
-        .arg(work)
+    let mut cmd = Command::new(&driver);
+    cmd.arg(work);
+    if capture_enabled {
+        cmd.arg("capture");
+    }
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -287,7 +311,10 @@ pub fn evaluate(
     })?;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stdout_pipe, &mut buf);
+        let _ = std::io::Read::read_to_end(
+            &mut std::io::Read::take(&mut stdout_pipe, MAX_BROWSER_DRIVER_STDOUT_BYTES + 1),
+            &mut buf,
+        );
         buf
     });
 
@@ -320,6 +347,11 @@ pub fn evaluate(
         }
     };
     let stdout = reader.join().unwrap_or_default();
+    if stdout.len() as u64 > MAX_BROWSER_DRIVER_STDOUT_BYTES {
+        return Err(BrowserUnavailable {
+            kind: UnavailableKind::Driver,
+        });
+    }
     if !status.success() {
         return Err(BrowserUnavailable {
             kind: if status.code() == Some(2) {
@@ -333,7 +365,7 @@ pub fn evaluate(
     let parsed: Value = serde_json::from_slice(&stdout).map_err(|_| BrowserUnavailable {
         kind: UnavailableKind::Driver,
     })?;
-    let obs_obj = parsed.as_object().ok_or(BrowserUnavailable {
+    let root_obj = parsed.as_object().ok_or(BrowserUnavailable {
         kind: UnavailableKind::Driver,
     })?;
     let criteria = app
@@ -342,12 +374,26 @@ pub fn evaluate(
         .ok_or(BrowserUnavailable {
             kind: UnavailableKind::Driver,
         })?;
+
+    // Support both structured `{ "observations": {...}, "visual_artifacts": [...] }`
+    // and legacy `{ "<criterion>": step_code }` driver responses.
+    let (obs_obj, raw_visual) = if let Some(inner_obs) = root_obj
+        .get("observations")
+        .and_then(Value::as_object)
+        .filter(|_| !criteria.contains_key("observations"))
+    {
+        (inner_obs, root_obj.get("visual_artifacts"))
+    } else {
+        (root_obj, None)
+    };
+
     if obs_obj.len() != criteria.len() || !obs_obj.keys().all(|k| criteria.contains_key(k)) {
         return Err(BrowserUnavailable {
             kind: UnavailableKind::Driver,
         });
     }
     let mut out = BTreeMap::new();
+    let mut max_steps_by_criterion = BTreeMap::new();
     for (name, val) in obs_obj {
         let step = json_strict_int(val).ok_or(BrowserUnavailable {
             kind: UnavailableKind::Driver,
@@ -366,8 +412,34 @@ pub fn evaluate(
         println!("BROWSER {name}: {label}");
         let _ = std::io::stdout().flush();
         out.insert(name.clone(), step);
+        max_steps_by_criterion.insert(name.clone(), max_steps);
     }
-    Ok(out)
+
+    let visual_artifacts = raw_visual
+        .and_then(|v| {
+            serde_json::from_value::<Vec<order_up_core::visual_qa::BrowserVisualArtifactPayload>>(
+                v.clone(),
+            )
+            .ok()
+        })
+        .filter(|items| {
+            order_up_core::visual_qa::validate_visual_payloads(items, &max_steps_by_criterion)
+                .is_ok()
+                && items.iter().all(|item| {
+                    let expected = if out.get(&item.criterion).copied() == Some(0) {
+                        order_up_core::visual_qa::VisualArtifactOutcome::Pass
+                    } else {
+                        order_up_core::visual_qa::VisualArtifactOutcome::Fail
+                    };
+                    item.outcome == expected
+                })
+        })
+        .unwrap_or_default();
+
+    Ok(BrowserEvaluation {
+        observations: out,
+        visual_artifacts,
+    })
 }
 
 /// Validates a retained verified checkout for interactive browser review (`browser_target.py::workspace`).

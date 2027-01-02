@@ -938,6 +938,28 @@ pub async fn run_quality_scorer_sweep(
     .await
 }
 
+/// Execute one quality scorer sweep enforcing `agent_policy`'s provider `max_data_tier`
+/// against each target's configured `data_tier`.
+pub async fn run_quality_scorer_sweep_with_policy(
+    db: &OrderUpWriteDb,
+    paseo: &dyn Paseo,
+    registry: &ProjectRegistry,
+    scratch_root: &Path,
+    cancel: CancellationToken,
+    agent_policy: &crate::config::AgentPolicy,
+) -> Result<QualityScorerSweepReport> {
+    run_quality_scorer_sweep_inner_with_policy(
+        db,
+        paseo,
+        registry,
+        scratch_root,
+        cancel,
+        SweepTiming::default(),
+        Some(agent_policy),
+    )
+    .await
+}
+
 async fn run_quality_scorer_sweep_inner(
     db: &OrderUpWriteDb,
     paseo: &dyn Paseo,
@@ -945,6 +967,27 @@ async fn run_quality_scorer_sweep_inner(
     scratch_root: &Path,
     cancel: CancellationToken,
     timing: SweepTiming,
+) -> Result<QualityScorerSweepReport> {
+    run_quality_scorer_sweep_inner_with_policy(
+        db,
+        paseo,
+        registry,
+        scratch_root,
+        cancel,
+        timing,
+        None,
+    )
+    .await
+}
+
+async fn run_quality_scorer_sweep_inner_with_policy(
+    db: &OrderUpWriteDb,
+    paseo: &dyn Paseo,
+    registry: &ProjectRegistry,
+    scratch_root: &Path,
+    cancel: CancellationToken,
+    timing: SweepTiming,
+    agent_policy: Option<&crate::config::AgentPolicy>,
 ) -> Result<QualityScorerSweepReport> {
     let sweep_owner = format!("sweep-{}", Uuid::new_v4());
     let scorer_dir = scratch_root.join("quality-scorers");
@@ -1191,6 +1234,30 @@ async fn run_quality_scorer_sweep_inner(
                     }
                     continue;
                 };
+
+                if let Some(policy) = agent_policy {
+                    let scoped = policy.for_data_tier(profile.data_tier);
+                    let resolved_judge = scoped
+                        .resolve_provider_name(judge_provider)
+                        .unwrap_or_else(|| judge_provider.to_owned());
+                    if scoped.providers.contains_key(&resolved_judge)
+                        && !scoped.allows_data_tier(&resolved_judge)
+                    {
+                        let req = base_req(
+                            QualityScoreStatus::Unavailable,
+                            None,
+                            None,
+                            None,
+                            Some("judge_provider_data_tier_denied".to_owned()),
+                            candidate.evidence_refs.clone(),
+                            JudgeUsage::default(),
+                        );
+                        if db.record_quality_score(req).await?.inserted {
+                            report.unavailable += 1;
+                        }
+                        continue;
+                    }
+                }
 
                 // Fail closed when a daily USD spend cap is active (`!allow_uncapped_spend`)
                 // and the execution boundary cannot enforce a hard per-turn USD limit (`dispatched = 0`).
@@ -1851,6 +1918,8 @@ mod tests {
                 pr_advance: Default::default(),
                 scorers,
                 workflow_proposals: Default::default(),
+                post_staging_revert: Default::default(),
+                data_tier: Default::default(),
             },
         );
         reg
@@ -5933,5 +6002,64 @@ labels = [
                 json!({ "type": ["string", "null"], "maxLength": 160 })
             );
         }
+    }
+
+    #[tokio::test]
+    async fn quality_scorer_sweep_refuses_public_only_judge_on_private_target() {
+        use crate::config::{AgentPolicy, ProviderSpec};
+        use order_up_core::config::DataTier;
+
+        let (dir, db, shutdown, handle) = open_test_db().await;
+        insert_terminal_run(&db, "run-priv-1", "merged", false).await;
+
+        let scorers_cfg = TargetScorersConfig {
+            enabled: true,
+            sampling_rate: 100,
+            judge_provider: Some("grok".into()),
+            judge_model: Some("grok-4.6".into()),
+            judge_mode: "read-only".into(),
+            max_runs_per_day: 10,
+            allow_uncapped_spend: true,
+            ..Default::default()
+        };
+        let mut reg = registry_with_scorers(scorers_cfg);
+        reg.targets.values_mut().next().unwrap().data_tier = DataTier::Private;
+
+        let mut policy = AgentPolicy::default();
+        policy.providers.insert(
+            "kitchen-grok".into(),
+            ProviderSpec {
+                adapter: Some("grok".into()),
+                models: vec!["grok-4.6".into()],
+                review_model: Some("grok-4.6".into()),
+                family: Some("x-ai".into()),
+                max_data_tier: Some(DataTier::Public),
+                ..Default::default()
+            },
+        );
+
+        let paseo = MockJudgePaseo::new(JudgeBehavior::Valid {
+            label: "good",
+            cost_usd: 0.01,
+        });
+        let report = run_quality_scorer_sweep_with_policy(
+            &db,
+            &paseo,
+            &reg,
+            dir.path(),
+            CancellationToken::new(),
+            &policy,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(paseo.calls.load(Ordering::SeqCst), 0);
+        assert!(
+            report.unavailable >= 1,
+            "expected unavailable score: {report:?}"
+        );
+
+        shutdown.cancel();
+        let _ = handle.await;
     }
 }

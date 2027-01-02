@@ -285,6 +285,8 @@ fn target_profile(enabled: bool, allowed_ci_test_paths: Vec<String>) -> TargetPr
             max_approval_lifetime_secs: 3600,
             allowed_ci_test_paths,
         },
+        post_staging_revert: Default::default(),
+        data_tier: Default::default(),
     }
 }
 

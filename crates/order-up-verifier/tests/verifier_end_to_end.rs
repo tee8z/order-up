@@ -88,21 +88,38 @@ fn run_check_json(
     data_dir: &Path,
     req: &Value,
 ) -> (i32, String, String) {
-    let mut child = Command::new(bin())
-        .args([
-            "check",
-            "--data-dir",
-            data_dir.to_str().unwrap(),
-            "--inputs",
-            inputs.to_str().unwrap(),
-            "--workspace",
-            workspace.to_str().unwrap(),
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn order-up-verifier");
+    run_check_json_with_path(inputs, workspace, data_dir, req, None)
+}
+
+fn run_check_json_with_path(
+    inputs: &Path,
+    workspace: &Path,
+    data_dir: &Path,
+    req: &Value,
+    extra_bin_dir: Option<&Path>,
+) -> (i32, String, String) {
+    let mut cmd = Command::new(bin());
+    cmd.args([
+        "check",
+        "--data-dir",
+        data_dir.to_str().unwrap(),
+        "--inputs",
+        inputs.to_str().unwrap(),
+        "--workspace",
+        workspace.to_str().unwrap(),
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    if let Some(dir) = extra_bin_dir {
+        let existing = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![dir.to_path_buf()];
+        paths.extend(std::env::split_paths(&existing));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
+    let mut child = cmd.spawn().expect("spawn order-up-verifier");
     child
         .stdin
         .take()
@@ -115,6 +132,142 @@ fn run_check_json(
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+/// Returns `None` when real `ast-grep` is available on `PATH`; otherwise writes a
+/// minimal deterministic POSIX `sh` `ast-grep` shim into `root/stub-bin` so pure
+/// Nix derivation sandboxes without `ast-grep` in `nativeCheckInputs` still
+/// exercise the full verifier, base-tree export, and `kitchen/types/ast-grep.toml`
+/// shell execution end to end.
+fn ensure_ast_grep_bin_dir(root: &Path) -> Option<PathBuf> {
+    if Command::new("ast-grep")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return None;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let bin_dir = root.join("stub-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let script_path = bin_dir.join("ast-grep");
+    let script = r##"#!/bin/sh
+set -eu
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  test)
+    cfg=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -c|--config) cfg="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    cfg_dir="$(dirname "$cfg")"
+    for rule in "$cfg_dir"/rules/*.yml; do
+      [ -f "$rule" ] || continue
+      needle=""
+      if grep -q 'unwrap()' "$rule"; then
+        needle='.unwrap()'
+      elif grep -q 'saturating_add' "$rule"; then
+        needle='.saturating_add('
+      fi
+      [ -n "$needle" ] || continue
+      for tfile in "$cfg_dir"/tests/*.yml; do
+        [ -f "$tfile" ] || continue
+        sec=""
+        inv_active=0
+        inv_matched=0
+        while IFS= read -r line; do
+          case "$line" in
+            valid:*)
+              if [ "$inv_active" -eq 1 ] && [ "$inv_matched" -eq 0 ]; then
+                echo "invalid case failed to match $needle" >&2
+                exit 1
+              fi
+              inv_active=0; inv_matched=0; sec="valid"; continue ;;
+            invalid:*)
+              if [ "$inv_active" -eq 1 ] && [ "$inv_matched" -eq 0 ]; then
+                echo "invalid case failed to match $needle" >&2
+                exit 1
+              fi
+              inv_active=0; inv_matched=0; sec="invalid"; continue ;;
+            [A-Za-z_]*:*)
+              if [ "$inv_active" -eq 1 ] && [ "$inv_matched" -eq 0 ]; then
+                echo "invalid case failed to match $needle" >&2
+                exit 1
+              fi
+              inv_active=0; inv_matched=0; sec=""; continue ;;
+          esac
+          trimmed="$(printf '%s' "$line" | sed 's/^[[:space:]]*//')"
+          case "$trimmed" in
+            ""|"["|"]"|"# "*) continue ;;
+          esac
+          if [ "$sec" = "valid" ] && printf '%s' "$line" | grep -Fq "$needle"; then
+            echo "valid case unexpectedly matched $needle" >&2
+            exit 1
+          fi
+          if [ "$sec" = "invalid" ]; then
+            case "$trimmed" in
+              "-"|"- "*)
+                if [ "$inv_active" -eq 1 ] && [ "$inv_matched" -eq 0 ]; then
+                  echo "invalid case failed to match $needle" >&2
+                  exit 1
+                fi
+                inv_active=1
+                inv_matched=0
+                ;;
+            esac
+            if printf '%s' "$line" | grep -Fq "$needle"; then
+              inv_matched=1
+            fi
+          fi
+        done < "$tfile"
+        if [ "$inv_active" -eq 1 ] && [ "$inv_matched" -eq 0 ]; then
+          echo "invalid case failed to match $needle" >&2
+          exit 1
+        fi
+      done
+    done
+    exit 0
+    ;;
+  scan)
+    rule=""
+    target="."
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --rule|-r) rule="$2"; shift 2 ;;
+        --error) shift ;;
+        *) target="$1"; shift ;;
+      esac
+    done
+    needle=""
+    if grep -q 'unwrap()' "$rule"; then
+      needle='.unwrap()'
+    elif grep -q 'saturating_add' "$rule"; then
+      needle='.saturating_add('
+    fi
+    [ -n "$needle" ] || exit 0
+    search_root="$target"
+    if grep -q 'src/\*\*' "$rule"; then
+      search_root="$target/src"
+    fi
+    [ -d "$search_root" ] || exit 0
+    if grep -rnF "$needle" "$search_root" >/dev/null 2>&1; then
+      echo "ast-grep stub match for $needle under $search_root" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+"##;
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Some(bin_dir)
 }
 
 #[test]
@@ -133,6 +286,7 @@ fn probes_return_exact_protocol_replies() {
         ("regression-proof", json!({"regression_proof": 1})),
         ("acceptance-tests", json!({"acceptance_tests": 1})),
         ("bootstrap-verify", json!({"bootstrap_verify": 1})),
+        ("lint-proof", json!({"lint_proof": 1})),
         ("cargo-tasks", json!({"cargo_tasks": 1})),
         (
             "stage-manifests",
@@ -3176,4 +3330,742 @@ argv = [
     });
     let (code2, _stdout2, stderr2) = run_check_json(&inputs, &checks, &data, &req2);
     assert_eq!(code2, 0, "empty diff stage failed:\n{stderr2}");
+}
+
+#[tokio::test]
+async fn lint_proof_validates_ast_grep_rules_tests_base_scan_and_additive_clippy_toml() {
+    let dir = TempDir::new().unwrap();
+    let ast_grep_path = ensure_ast_grep_bin_dir(dir.path());
+    let data = seed_data_dir(dir.path());
+    let inputs = dir.path().join("inputs");
+    let checks = dir.path().join("checks");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::create_dir_all(&checks).unwrap();
+
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join(".order-up.toml"),
+        "version = 2\n\n[stages.unit]\nname = \"Unit\"\ntrigger = [\"verification\"]\nargv = [\"true\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn safe_add(a: i32, b: i32) -> i32 { a.saturating_add(b) }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("clippy.toml"),
+        "msrv = \"1.89\"\ndisallowed-methods = [\n  { path = \"std::process::exit\", reason = \"return Result instead\" },\n]\n",
+    )
+    .unwrap();
+    let base = commit(&repo, "base repo");
+
+    let profile = target("demo", &data.join("projects.toml")).unwrap();
+    let profile_hash = digest(&profile);
+    let runner = TokioCommandRunner;
+    let policy = plan_from_repo(&runner, &repo, &base, Some(&data.join("types")))
+        .await
+        .unwrap();
+
+    let run_lint_proof = |head: &str, bundle_tag: &str| {
+        let rid = Uuid::new_v4().hyphenated().to_string();
+        let bundle = inputs.join(format!("{rid}-1-candidate.bundle"));
+        git(
+            &repo,
+            &["bundle", "create", bundle.to_str().unwrap(), "HEAD"],
+        );
+        let req = json!({
+            "run_id": rid,
+            "attempt": 1,
+            "phase": "lint-proof",
+            "task_kind": "lint-graduation",
+            "bundle": bundle.to_str().unwrap(),
+            "target_id": "demo",
+            "profile_hash": profile_hash,
+            "stage_hash": policy.hash,
+            "manifest": ".order-up.toml",
+            "base": base,
+            "head": head,
+            "expected_stages": ["lint-proof"],
+            "result_format": 1,
+        });
+        let res = run_check_json_with_path(&inputs, &checks, &data, &req, ast_grep_path.as_deref());
+        let _ = bundle_tag;
+        res
+    };
+
+    // 1. Valid ast-grep rule + paired valid/invalid tests + additive clippy.toml -> PASS.
+    std::fs::create_dir_all(repo.join(".ast-grep/rules")).unwrap();
+    std::fs::create_dir_all(repo.join(".ast-grep/tests")).unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/rules/no-direct-unwrap.yml"),
+        "id: no-direct-unwrap\nlanguage: Rust\nseverity: error\nmessage: Avoid direct unwrap\nfiles:\n  - \"src/**\"\nrule:\n  pattern: $EXPR.unwrap()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/tests/no-direct-unwrap.yml"),
+        "id: no-direct-unwrap\nvalid:\n  - \"fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\"\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("clippy.toml"),
+        "msrv = \"1.89\"\ndisallowed-methods = [\n  { path = \"std::process::exit\", reason = \"return Result instead\" },\n  { path = \"std::env::set_var\", reason = \"avoid mutating process env\" },\n]\n",
+    )
+    .unwrap();
+    let head_ok = commit(&repo, "graduate no-direct-unwrap and env::set_var ban");
+    let (code1, stdout1, stderr1) = run_lint_proof(&head_ok, "ok");
+    assert_eq!(code1, 0, "expected lint-proof pass, stderr:\n{stderr1}");
+    let ctrl1: Value = serde_json::from_str(stdout1.trim()).unwrap();
+    assert_eq!(ctrl1["passed"], json!(true));
+    assert_eq!(ctrl1["lint_proof"]["rule_ids"], json!(["no-direct-unwrap"]));
+    assert_eq!(
+        ctrl1["lint_proof"]["rule_files"],
+        json!([".ast-grep/rules/no-direct-unwrap.yml"])
+    );
+    assert_eq!(
+        ctrl1["lint_proof"]["test_files"],
+        json!([".ast-grep/tests/no-direct-unwrap.yml"])
+    );
+    assert_eq!(
+        ctrl1["lint_proof"]["clippy_disallowed_added"],
+        json!(["disallowed-methods:std::env::set_var"])
+    );
+    assert_eq!(ctrl1["lint_proof"]["ast_grep_tests_passed"], json!(true));
+    assert_eq!(ctrl1["lint_proof"]["base_scan_clean"], json!(true));
+
+    // 2. Missing `valid:` test case -> StageFailed (exit 20).
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::create_dir_all(repo.join(".ast-grep/rules")).unwrap();
+    std::fs::create_dir_all(repo.join(".ast-grep/tests")).unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/rules/no-direct-unwrap.yml"),
+        "id: no-direct-unwrap\nlanguage: Rust\nseverity: error\nmessage: Avoid direct unwrap\nfiles:\n  - \"src/**\"\nrule:\n  pattern: $EXPR.unwrap()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/tests/no-direct-unwrap.yml"),
+        "id: no-direct-unwrap\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+    )
+    .unwrap();
+    let head_no_valid = commit(&repo, "missing valid fixture");
+    let (code2, stdout2, stderr2) = run_lint_proof(&head_no_valid, "no-valid");
+    assert_eq!(code2, STAGE_FAILED, "stderr2:\n{stderr2}");
+    let ctrl2: Value = serde_json::from_str(stdout2.trim()).unwrap();
+    assert_eq!(ctrl2["failed_stage"], json!("lint-proof"));
+
+    // 3. Failing ast-grep test fixture -> StageFailed (exit 20).
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::create_dir_all(repo.join(".ast-grep/rules")).unwrap();
+    std::fs::create_dir_all(repo.join(".ast-grep/tests")).unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/rules/no-direct-unwrap.yml"),
+        "id: no-direct-unwrap\nlanguage: Rust\nseverity: error\nmessage: Avoid direct unwrap\nfiles:\n  - \"src/**\"\nrule:\n  pattern: $EXPR.unwrap()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/tests/no-direct-unwrap.yml"),
+        "id: no-direct-unwrap\nvalid:\n  - \"fn broken(x: Option<i32>) -> i32 { x.unwrap() }\"\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+    )
+    .unwrap();
+    let head_bad_test = commit(&repo, "failing ast-grep test");
+    let (code3, stdout3, stderr3) = run_lint_proof(&head_bad_test, "bad-test");
+    assert_eq!(code3, STAGE_FAILED, "stderr3:\n{stderr3}");
+    let ctrl3: Value = serde_json::from_str(stdout3.trim()).unwrap();
+    assert_eq!(ctrl3["failed_stage"], json!("lint-proof"));
+
+    // 4. Rule that violates existing code on frozen base -> StageFailed (exit 20).
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::create_dir_all(repo.join(".ast-grep/rules")).unwrap();
+    std::fs::create_dir_all(repo.join(".ast-grep/tests")).unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/rules/no-saturating-add.yml"),
+        "id: no-saturating-add\nlanguage: Rust\nseverity: warning\nmessage: Disallow saturating_add\nrule:\n  pattern: $A.saturating_add($B)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/tests/no-saturating-add.yml"),
+        "id: no-saturating-add\nvalid:\n  - \"fn ok(a: i32, b: i32) -> i32 { a + b }\"\ninvalid:\n  - \"fn bad(a: i32, b: i32) -> i32 { a.saturating_add(b) }\"\n",
+    )
+    .unwrap();
+    let head_base_hit = commit(&repo, "rule hits base");
+    let (code4, stdout4, stderr4) = run_lint_proof(&head_base_hit, "base-hit");
+    assert_eq!(code4, STAGE_FAILED, "stderr4:\n{stderr4}");
+    let ctrl4: Value = serde_json::from_str(stdout4.trim()).unwrap();
+    assert_eq!(ctrl4["failed_stage"], json!("lint-proof"));
+    assert!(
+        stderr4.contains("existing violations against frozen base"),
+        "stderr4:\n{stderr4}"
+    );
+
+    // 5. Non-additive clippy.toml edit (removing existing ban or changing msrv) -> StageFailed.
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::write(
+        repo.join("clippy.toml"),
+        "msrv = \"1.80\"\ndisallowed-methods = [\n  { path = \"std::env::set_var\", reason = \"ban\" },\n]\n",
+    )
+    .unwrap();
+    let head_bad_clippy = commit(&repo, "non-additive clippy edit");
+    let (code5, stdout5, stderr5) = run_lint_proof(&head_bad_clippy, "bad-clippy");
+    assert_eq!(code5, STAGE_FAILED, "stderr5:\n{stderr5}");
+    let ctrl5: Value = serde_json::from_str(stdout5.trim()).unwrap();
+    assert_eq!(ctrl5["failed_stage"], json!("lint-proof"));
+
+    // 6. Disallowed file edit (`sgconfig.yml` or `src/lib.rs`) -> refused before phase (exit 1).
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::write(repo.join("sgconfig.yml"), "ruleDirs:\n  - rules\n").unwrap();
+    let head_sgconfig = commit(&repo, "forbidden sgconfig.yml");
+    let (code6, _stdout6, stderr6) = run_lint_proof(&head_sgconfig, "sgconfig");
+    assert_ne!(code6, 0, "sgconfig.yml must be rejected");
+    assert!(
+        stderr6.contains("Verification policy changes require manual review"),
+        "stderr6:\n{stderr6}"
+    );
+
+    // 7. Multi-document YAML bypass (`--- # comment` or `...` smuggling a second untested rule) -> StageFailed.
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::create_dir_all(repo.join(".ast-grep/rules")).unwrap();
+    std::fs::create_dir_all(repo.join(".ast-grep/tests")).unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/rules/no-direct-unwrap.yml"),
+        "id: no-direct-unwrap\nlanguage: Rust\nseverity: error\nmessage: Avoid direct unwrap\nrule:\n  pattern: $EXPR.unwrap()\n--- # smuggled second doc\nid: smuggled-untested\nlanguage: Rust\nseverity: error\nmessage: smuggled\nrule:\n  pattern: $X.expect($Y)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/tests/no-direct-unwrap.yml"),
+        "id: no-direct-unwrap\nvalid:\n  - \"fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\"\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+    )
+    .unwrap();
+    let head_multidoc = commit(&repo, "multi-doc rule bypass");
+    let (code7, stdout7, stderr7) = run_lint_proof(&head_multidoc, "multidoc");
+    assert_eq!(
+        code7, STAGE_FAILED,
+        "multi-doc bypass must fail, stderr7:\n{stderr7}"
+    );
+    let ctrl7: Value = serde_json::from_str(stdout7.trim()).unwrap();
+    assert_eq!(ctrl7["failed_stage"], json!("lint-proof"));
+
+    // 8. Valid multiline block scalars (with indented `---` in message AND indented `|` in tests) -> PASS.
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::create_dir_all(repo.join(".ast-grep/rules")).unwrap();
+    std::fs::create_dir_all(repo.join(".ast-grep/tests")).unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/rules/no-direct-unwrap.yml"),
+        "id: no-direct-unwrap\nlanguage: Rust\nseverity: error\nmessage: |\n  Avoid direct unwrap.\n  ---\n  Use unwrap_or instead.\nrule:\n  pattern: $EXPR.unwrap()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/tests/no-direct-unwrap.yml"),
+        "id: no-direct-unwrap\nvalid:\n  - |\n    fn ok(x: Option<i32>) -> i32 {\n      x.unwrap_or(0)\n    }\ninvalid:\n  - |\n    fn bad(x: Option<i32>) -> i32 {\n      x.unwrap()\n    }\n",
+    )
+    .unwrap();
+    let head_block_scalars = commit(&repo, "valid block scalars in rule and test");
+    let (code8, _stdout8, stderr8) = run_lint_proof(&head_block_scalars, "block-scalars");
+    assert_eq!(
+        code8, 0,
+        "valid block scalars must pass, stderr8:\n{stderr8}"
+    );
+
+    // 9. Rule with `files: ["src/**"]` matching violation on frozen base -> StageFailed (not falsely clean!).
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::create_dir_all(repo.join(".ast-grep/rules")).unwrap();
+    std::fs::create_dir_all(repo.join(".ast-grep/tests")).unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/rules/no-saturating-add.yml"),
+        "id: no-saturating-add\nlanguage: Rust\nseverity: error\nmessage: Disallow saturating_add in src\nfiles:\n  - \"src/**\"\nrule:\n  pattern: $A.saturating_add($B)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/tests/no-saturating-add.yml"),
+        "id: no-saturating-add\nvalid:\n  - \"fn ok(a: i32, b: i32) -> i32 { a + b }\"\ninvalid:\n  - \"fn bad(a: i32, b: i32) -> i32 { a.saturating_add(b) }\"\n",
+    )
+    .unwrap();
+    let head_files_glob = commit(&repo, "rule with files glob hits base src/");
+    let (code9, stdout9, stderr9) = run_lint_proof(&head_files_glob, "files-glob");
+    assert_eq!(
+        code9, STAGE_FAILED,
+        "files glob rule hitting base must fail, stderr9:\n{stderr9}"
+    );
+    let ctrl9: Value = serde_json::from_str(stdout9.trim()).unwrap();
+    assert_eq!(ctrl9["failed_stage"], json!("lint-proof"));
+
+    // 10. Duplicating an existing base `clippy.toml` disallowed-methods entry verbatim -> StageFailed.
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::write(
+        repo.join("clippy.toml"),
+        "msrv = \"1.89\"\ndisallowed-methods = [\n  { path = \"std::process::exit\", reason = \"return Result instead\" },\n  { path = \"std::process::exit\", reason = \"return Result instead\" },\n]\n",
+    )
+    .unwrap();
+    let head_dup_clippy = commit(&repo, "duplicate base clippy entry");
+    let (code10, stdout10, stderr10) = run_lint_proof(&head_dup_clippy, "dup-clippy");
+    assert_eq!(
+        code10, STAGE_FAILED,
+        "duplicate clippy entry must fail, stderr10:\n{stderr10}"
+    );
+    let ctrl10: Value = serde_json::from_str(stdout10.trim()).unwrap();
+    assert_eq!(ctrl10["failed_stage"], json!("lint-proof"));
+    assert!(
+        stderr10.contains("duplicate `disallowed-methods` entry"),
+        "stderr10:\n{stderr10}"
+    );
+}
+
+#[tokio::test]
+async fn base_frozen_ast_grep_type_enforces_base_rules_against_candidate() {
+    let dir = TempDir::new().unwrap();
+    let data = seed_data_dir(dir.path());
+    // Copy repository `kitchen/types/ast-grep.toml` into test `data/types`.
+    let repo_ast_type =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../kitchen/types/ast-grep.toml");
+    if !repo_ast_type.is_file() {
+        // Standalone Nix crate derivations build only the Rust workspace without `kitchen/`.
+        return;
+    }
+    std::fs::create_dir_all(data.join("types")).unwrap();
+    std::fs::copy(&repo_ast_type, data.join("types/ast-grep.toml")).unwrap();
+
+    let inputs = dir.path().join("inputs");
+    let checks = dir.path().join("checks");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::create_dir_all(&checks).unwrap();
+
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join(".ast-grep/rules")).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join(".order-up.toml"),
+        "version = 2\ntype = \"ast-grep\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/rules/no-direct-unwrap.yml"),
+        "id: no-direct-unwrap\nlanguage: Rust\nseverity: error\nmessage: Avoid direct unwrap\nfiles:\n  - \"src/**\"\nrule:\n  pattern: $EXPR.unwrap()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\n",
+    )
+    .unwrap();
+    let base = commit(&repo, "base with ast-grep rule");
+
+    let profile = target("demo", &data.join("projects.toml")).unwrap();
+    let profile_hash = digest(&profile);
+    let runner = TokioCommandRunner;
+    let policy = plan_from_repo(&runner, &repo, &base, Some(&data.join("types")))
+        .await
+        .unwrap();
+
+    // 1. Clean candidate passes base-frozen ast-grep stage.
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn ok(x: Option<i32>) -> i32 { x.unwrap_or(42) }\n",
+    )
+    .unwrap();
+    let head_clean = commit(&repo, "clean candidate");
+    let rid1 = Uuid::new_v4().hyphenated().to_string();
+    let bundle1 = inputs.join(format!("{rid1}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle1.to_str().unwrap(), "HEAD"],
+    );
+    let req1 = json!({
+        "run_id": rid1,
+        "attempt": 1,
+        "phase": "verification",
+        "bundle": bundle1.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_clean,
+        "expected_stages": ["ast-grep"],
+        "result_format": 1,
+    });
+    let ast_grep_path = ensure_ast_grep_bin_dir(dir.path());
+    let (code1, _stdout1, stderr1) =
+        run_check_json_with_path(&inputs, &checks, &data, &req1, ast_grep_path.as_deref());
+    assert_eq!(code1, 0, "clean candidate should pass, stderr1:\n{stderr1}");
+
+    // 2. Candidate introducing `.unwrap()` fails base-frozen ast-grep stage.
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn bad(x: Option<i32>) -> i32 { x.unwrap() }\n",
+    )
+    .unwrap();
+    let head_bad = commit(&repo, "introduces unwrap violation");
+    let rid2 = Uuid::new_v4().hyphenated().to_string();
+    let bundle2 = inputs.join(format!("{rid2}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle2.to_str().unwrap(), "HEAD"],
+    );
+    let req2 = json!({
+        "run_id": rid2,
+        "attempt": 1,
+        "phase": "verification",
+        "bundle": bundle2.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy.hash,
+        "manifest": ".order-up.toml",
+        "base": base,
+        "head": head_bad,
+        "expected_stages": ["ast-grep"],
+        "result_format": 1,
+    });
+    let (code2, stdout2, stderr2) =
+        run_check_json_with_path(&inputs, &checks, &data, &req2, ast_grep_path.as_deref());
+    assert_eq!(
+        code2, STAGE_FAILED,
+        "violation must fail stage, stderr2:\n{stderr2}"
+    );
+    let ctrl2: Value = serde_json::from_str(stdout2.trim()).unwrap();
+    assert_eq!(ctrl2["failed_stage"], json!("ast-grep"));
+}
+
+#[tokio::test]
+async fn lint_proof_rejects_dot_clippy_conflict_and_yaml_bypass_markers() {
+    let dir = TempDir::new().unwrap();
+    let data = seed_data_dir(dir.path());
+    let inputs = dir.path().join("inputs");
+    let checks = dir.path().join("checks");
+    std::fs::create_dir_all(&inputs).unwrap();
+    std::fs::create_dir_all(&checks).unwrap();
+
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-q"]);
+    std::fs::write(
+        repo.join(".order-up.toml"),
+        "version = 2\n\n[stages.unit]\nname = \"Unit\"\ntrigger = [\"verification\"]\nargv = [\"true\"]\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join(".clippy.toml"), "msrv = \"1.89\"\n").unwrap();
+    std::fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\n",
+    )
+    .unwrap();
+    let base = commit(&repo, "base with .clippy.toml");
+
+    let profile = target("demo", &data.join("projects.toml")).unwrap();
+    let profile_hash = digest(&profile);
+    let runner = TokioCommandRunner;
+    let policy = plan_from_repo(&runner, &repo, &base, Some(&data.join("types")))
+        .await
+        .unwrap();
+
+    let ast_grep_path = ensure_ast_grep_bin_dir(dir.path());
+    let run_lp = |head: &str| {
+        let rid = Uuid::new_v4().hyphenated().to_string();
+        let bundle = inputs.join(format!("{rid}-1-candidate.bundle"));
+        git(
+            &repo,
+            &["bundle", "create", bundle.to_str().unwrap(), "HEAD"],
+        );
+        let req = json!({
+            "run_id": rid,
+            "attempt": 1,
+            "phase": "lint-proof",
+            "task_kind": "lint-graduation",
+            "bundle": bundle.to_str().unwrap(),
+            "target_id": "demo",
+            "profile_hash": profile_hash,
+            "stage_hash": policy.hash,
+            "manifest": ".order-up.toml",
+            "base": base,
+            "head": head,
+            "expected_stages": ["lint-proof"],
+            "result_format": 1,
+        });
+        run_check_json_with_path(&inputs, &checks, &data, &req, ast_grep_path.as_deref())
+    };
+
+    // 1. Creating `clippy.toml` when base tracks `.clippy.toml` -> StageFailed.
+    std::fs::write(
+        repo.join("clippy.toml"),
+        "disallowed-methods = [\"std::env::set_var\"]\n",
+    )
+    .unwrap();
+    let head_conflict = commit(&repo, "create conflicting clippy.toml");
+    let (code1, _stdout1, stderr1) = run_lp(&head_conflict);
+    assert_eq!(code1, STAGE_FAILED, "stderr1:\n{stderr1}");
+    assert!(
+        stderr1.contains("already tracks `.clippy.toml`"),
+        "stderr1:\n{stderr1}"
+    );
+
+    // 2. Document-end `...` marker smuggling a second untested rule -> StageFailed.
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::create_dir_all(repo.join(".ast-grep/rules")).unwrap();
+    std::fs::create_dir_all(repo.join(".ast-grep/tests")).unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/rules/no-unwrap.yml"),
+        "id: no-unwrap\nlanguage: Rust\nseverity: error\nmessage: no unwrap\nrule:\n  pattern: $X.unwrap()\n...\nid: smuggled\nlanguage: Rust\nseverity: error\nmessage: smuggled\nrule:\n  pattern: $X.expect($Y)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/tests/no-unwrap.yml"),
+        "id: no-unwrap\nvalid:\n  - \"fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\"\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+    )
+    .unwrap();
+    let head_dots = commit(&repo, "smuggle rule after ...");
+    let (code2, _stdout2, stderr2) = run_lp(&head_dots);
+    assert_eq!(code2, STAGE_FAILED, "stderr2:\n{stderr2}");
+    assert!(
+        stderr2.contains("Multi-document YAML"),
+        "stderr2:\n{stderr2}"
+    );
+
+    // 3. Rule with `severity: off` (plain, multiline, block scalar, and escaped) -> StageFailed.
+    for (label, sev_block) in [
+        ("plain-off", "severity: off"),
+        ("multiline-off", "severity:\n  off"),
+        ("block-off", "severity: |-\n  off"),
+        ("escaped-off", "severity: \"\\x6fff\""),
+    ] {
+        git(&repo, &["checkout", "-q", "--detach", &base]);
+        std::fs::create_dir_all(repo.join(".ast-grep/rules")).unwrap();
+        std::fs::create_dir_all(repo.join(".ast-grep/tests")).unwrap();
+        std::fs::write(
+            repo.join(".ast-grep/rules/no-unwrap.yml"),
+            format!(
+                "id: no-unwrap\nlanguage: Rust\n{sev_block}\nmessage: no unwrap\nrule:\n  pattern: $X.unwrap()\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".ast-grep/tests/no-unwrap.yml"),
+            "id: no-unwrap\nvalid:\n  - \"fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\"\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+        )
+        .unwrap();
+        let head_off = commit(&repo, &format!("rule with {label}"));
+        let (code3, _stdout3, stderr3) = run_lp(&head_off);
+        assert_eq!(
+            code3, STAGE_FAILED,
+            "{label} must fail, stderr3:\n{stderr3}"
+        );
+        assert!(stderr3.contains("severity:"), "{label} stderr3:\n{stderr3}");
+    }
+
+    // 4. Bare CR (`\r`) and Unicode line breaks (`\u{0085}`, `\u{2028}`, `\u{2029}`) -> StageFailed.
+    for (label, sep) in [
+        ("bare-cr", "\r"),
+        ("unicode-nel", "\u{0085}"),
+        ("unicode-ls", "\u{2028}"),
+        ("unicode-ps", "\u{2029}"),
+    ] {
+        git(&repo, &["checkout", "-q", "--detach", &base]);
+        std::fs::create_dir_all(repo.join(".ast-grep/rules")).unwrap();
+        std::fs::create_dir_all(repo.join(".ast-grep/tests")).unwrap();
+        std::fs::write(
+            repo.join(".ast-grep/rules/no-unwrap.yml"),
+            format!(
+                "id: no-unwrap\nlanguage: Rust\nseverity: error\nmessage: ok{sep}---{sep}id: smuggled{sep}language: Rust{sep}severity: error{sep}message: bad{sep}rule:{sep}  pattern: $X.expect($Y)\nrule:\n  pattern: $X.unwrap()\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".ast-grep/tests/no-unwrap.yml"),
+            "id: no-unwrap\nvalid:\n  - \"fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\"\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+        )
+        .unwrap();
+        let head_sep = commit(&repo, &format!("{label} smuggling"));
+        let (code4, _stdout4, stderr4) = run_lp(&head_sep);
+        assert_eq!(
+            code4, STAGE_FAILED,
+            "{label} smuggling must fail, stderr4:\n{stderr4}"
+        );
+        assert!(
+            stderr4.contains("disallowed control or non-LF line-break"),
+            "{label} stderr4:\n{stderr4}"
+        );
+    }
+
+    // 5. Flow-list quote/desync smuggling of `severity: off` -> StageFailed.
+    for (label, rule_yaml) in [
+        (
+            "plain-quote-flow-desync",
+            "id: no-unwrap\nlanguage: Rust\nignores: [ a\"b ]\nseverity: off\nmessage: ok]\nrule:\n  pattern: $X.unwrap()\n",
+        ),
+        (
+            "multiline-quote-flow-desync",
+            "id: no-unwrap\nlanguage: Rust\nignores: [\n  \"unused\n  \" ]\nseverity: off\nmessage: ok]\nrule:\n  pattern: $X.unwrap()\n",
+        ),
+        (
+            "missing-severity",
+            "id: no-unwrap\nlanguage: Rust\nmessage: no unwrap\nrule:\n  pattern: $X.unwrap()\n",
+        ),
+    ] {
+        git(&repo, &["checkout", "-q", "--detach", &base]);
+        std::fs::create_dir_all(repo.join(".ast-grep/rules")).unwrap();
+        std::fs::create_dir_all(repo.join(".ast-grep/tests")).unwrap();
+        std::fs::write(repo.join(".ast-grep/rules/no-unwrap.yml"), rule_yaml).unwrap();
+        std::fs::write(
+            repo.join(".ast-grep/tests/no-unwrap.yml"),
+            "id: no-unwrap\nvalid:\n  - \"fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\"\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+        )
+        .unwrap();
+        let head_smuggle = commit(&repo, &format!("{label} smuggling"));
+        let (code5, _stdout5, stderr5) = run_lp(&head_smuggle);
+        assert_eq!(
+            code5, STAGE_FAILED,
+            "{label} must fail, stderr5:\n{stderr5}"
+        );
+    }
+
+    // 6. An `invalid:` test fixture that does NOT match the rule -> StageFailed.
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::create_dir_all(repo.join(".ast-grep/rules")).unwrap();
+    std::fs::create_dir_all(repo.join(".ast-grep/tests")).unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/rules/no-unwrap.yml"),
+        "id: no-unwrap\nlanguage: Rust\nseverity: error\nmessage: no unwrap\nrule:\n  pattern: $X.unwrap()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/tests/no-unwrap.yml"),
+        "id: no-unwrap\nvalid:\n  - \"fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\"\ninvalid:\n  - \"fn actually_safe(x: Option<i32>) -> i32 { x.unwrap_or(1) }\"\n",
+    )
+    .unwrap();
+    let head_unmatched_invalid = commit(&repo, "invalid fixture does not trigger rule");
+    let (code6, _stdout6, stderr6) = run_lp(&head_unmatched_invalid);
+    assert_eq!(
+        code6, STAGE_FAILED,
+        "unmatched invalid fixture must fail, stderr6:\n{stderr6}"
+    );
+
+    // 7. Rule ID spoofing (`id: no-unwrap#untested`, `id: 'no-unwrap''-untested'`) and
+    //    multiline quoted scalar / multiline flow mapping spoofing of `valid:`/`invalid:` or `severity:` -> StageFailed.
+    for (label, rule_yaml, test_yaml) in [
+        (
+            "unspaced-hash-id-spoof",
+            "id: no-unwrap#untested\nlanguage: Rust\nseverity: error\nmessage: no unwrap\nrule:\n  pattern: $X.unwrap()\n",
+            "id: no-unwrap\nvalid:\n  - \"fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\"\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+        ),
+        (
+            "single-quote-escape-id-spoof",
+            "id: 'no-unwrap''-untested'\nlanguage: Rust\nseverity: error\nmessage: no unwrap\nrule:\n  pattern: $X.unwrap()\n",
+            "id: no-unwrap\nvalid:\n  - \"fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\"\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+        ),
+        (
+            "multiline-quoted-test-spoof",
+            "id: no-unwrap\nlanguage: Rust\nseverity: error\nmessage: no unwrap\nrule:\n  pattern: $X.unwrap()\n",
+            "id: no-unwrap\nnote: \"\nvalid:\n  - fake\ninvalid:\n  - fake\n  \"\n",
+        ),
+        (
+            "multiline-quoted-rule-severity-spoof",
+            "id: no-unwrap\nlanguage: Rust\nmessage: \"Avoid unwrap\nseverity: error\nnote: x\n  \"\nrule:\n  pattern: $X.unwrap()\n",
+            "id: no-unwrap\nvalid:\n  - \"fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\"\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+        ),
+        (
+            "multiline-flow-mapping-spoof",
+            "id: no-unwrap\nlanguage: Rust\nseverity: error\nmessage: no unwrap\nrule: {\n  pattern: $X.unwrap()\n}\n",
+            "id: no-unwrap\nvalid:\n  - \"fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\"\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+        ),
+        (
+            "indented-flow-list-test-spoof",
+            "id: no-unwrap\nlanguage: Rust\nseverity: error\nmessage: no unwrap\nrule:\n  pattern: $X.unwrap()\n",
+            "id: no-unwrap\nnote1:\n  x: [\nvalid: [\"fake\"]\n  ]\nnote2:\n  y: [\ninvalid: [\"fake\"]\n  ]\n",
+        ),
+        (
+            "quoted-key-block-scalar-spoof",
+            "id: no-unwrap\nlanguage: Rust\nseverity: error\nmessage: no unwrap\nrule:\n  pattern: $X.unwrap()\n",
+            "id: no-unwrap\nnote:\n  \"a: | # \":\n    b: \"\nvalid:\n  - fake\ninvalid:\n  - fake\n    \" # \"\n",
+        ),
+        (
+            "interior-quote-parity-flow-spoof",
+            "id: no-unwrap\nlanguage: Rust\nseverity: error\nmessage: no unwrap\nrule:\n  pattern: $X.unwrap()\n",
+            "id: no-unwrap\nnote1: [ a\", \"]\" # \"\nvalid:\n  - fake\ninvalid:\n  - fake\n  ]\n",
+        ),
+        (
+            "block-scalar-masquerading-as-sequence",
+            "id: no-unwrap\nlanguage: Rust\nseverity: error\nmessage: no unwrap\nrule:\n  pattern: $X.unwrap()\n",
+            "id: no-unwrap\nvalid: |\n  - fake\ninvalid: |\n  - fake\n",
+        ),
+        (
+            "indented-dash-after-plain-scalar",
+            "id: no-unwrap\nlanguage: Rust\nseverity: error\nmessage: no unwrap\nnote: foo\n  - |\n    bar\nrule:\n  pattern: $X.unwrap()\n",
+            "id: no-unwrap\nvalid:\n  - \"fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\"\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+        ),
+        (
+            "unicode-nbsp-in-sequence-header",
+            "id: no-unwrap\nlanguage: Rust\nseverity: error\nmessage: no unwrap\nrule:\n  pattern: $X.unwrap()\n",
+            "id: no-unwrap\nvalid: \u{00A0}\n  - \"fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\"\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+        ),
+    ] {
+        git(&repo, &["checkout", "-q", "--detach", &base]);
+        std::fs::create_dir_all(repo.join(".ast-grep/rules")).unwrap();
+        std::fs::create_dir_all(repo.join(".ast-grep/tests")).unwrap();
+        std::fs::write(repo.join(".ast-grep/rules/no-unwrap.yml"), rule_yaml).unwrap();
+        std::fs::write(repo.join(".ast-grep/tests/no-unwrap.yml"), test_yaml).unwrap();
+        let head_spoof = commit(&repo, label);
+        let (code7, _stdout7, stderr7) = run_lp(&head_spoof);
+        assert_eq!(
+            code7, STAGE_FAILED,
+            "{label} must fail, stderr7:\n{stderr7}"
+        );
+    }
+
+    // 8. Adding a new rule file whose `id:` collides with an unchanged base rule -> StageFailed.
+    git(&repo, &["checkout", "-q", "--detach", &base]);
+    std::fs::create_dir_all(repo.join(".ast-grep/rules")).unwrap();
+    std::fs::create_dir_all(repo.join(".ast-grep/tests")).unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/rules/existing.yml"),
+        "id: no-unwrap\nlanguage: Rust\nseverity: error\nmessage: existing rule\nrule:\n  pattern: $X.unwrap()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/tests/existing.yml"),
+        "id: no-unwrap\nvalid:\n  - \"fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\"\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+    )
+    .unwrap();
+    let base_with_rule = commit(&repo, "base with existing rule");
+    let policy_with_rule =
+        plan_from_repo(&runner, &repo, &base_with_rule, Some(&data.join("types")))
+            .await
+            .unwrap();
+    std::fs::write(
+        repo.join(".ast-grep/rules/duplicate.yml"),
+        "id: no-unwrap\nlanguage: Rust\nseverity: error\nmessage: colliding rule\nrule:\n  pattern: $X.expect($Y)\n",
+    )
+    .unwrap();
+    let head_collide = commit(&repo, "add rule with colliding id");
+    let rid_col = Uuid::new_v4().hyphenated().to_string();
+    let bundle_col = inputs.join(format!("{rid_col}-1-candidate.bundle"));
+    git(
+        &repo,
+        &["bundle", "create", bundle_col.to_str().unwrap(), "HEAD"],
+    );
+    let req_col = json!({
+        "run_id": rid_col,
+        "attempt": 1,
+        "phase": "lint-proof",
+        "task_kind": "lint-graduation",
+        "bundle": bundle_col.to_str().unwrap(),
+        "target_id": "demo",
+        "profile_hash": profile_hash,
+        "stage_hash": policy_with_rule.hash,
+        "manifest": ".order-up.toml",
+        "base": base_with_rule,
+        "head": head_collide,
+        "expected_stages": ["lint-proof"],
+        "result_format": 1,
+    });
+    let (code8, _stdout8, stderr8) =
+        run_check_json_with_path(&inputs, &checks, &data, &req_col, ast_grep_path.as_deref());
+    assert_eq!(
+        code8, STAGE_FAILED,
+        "colliding rule id with unchanged base rule must fail, stderr8:\n{stderr8}"
+    );
+    assert!(
+        stderr8.contains("Duplicate ast-grep rule id `no-unwrap`"),
+        "stderr8:\n{stderr8}"
+    );
 }

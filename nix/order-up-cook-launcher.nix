@@ -17,6 +17,12 @@ let
     model_verbosity = "low"
     model_reasoning_summary = "concise"
 
+    [analytics]
+    enabled = false
+
+    [feedback]
+    enabled = false
+
     [features]
     sleep_tool = false
 
@@ -90,6 +96,29 @@ let
     general.plan.enabled = true;
   });
 
+  managedGrok = pkgs.writeText "order-up-grok-managed-config.toml" ''
+    disable_web_search = true
+
+    [cli]
+    use_leader = false
+
+    [features]
+    telemetry = false
+    remote_fetch = false
+
+    [telemetry]
+    trace_upload = false
+
+    [diagnostics]
+    error_reporting = false
+
+    [experiments]
+    enabled = false
+
+    [permission]
+    deny = ["WebFetch", "WebSearch"]
+  '';
+
   managedOpencode = name: spec: pkgs.writeText "order-up-opencode-${name}.json" (builtins.toJSON {
     "$schema" = "https://opencode.ai/config.json";
     providers.${spec.opencodeProvider} =
@@ -129,6 +158,7 @@ let
     else if spec.adapter == "antigravity" then managedAntigravity
     else if spec.adapter == "opencode" then managedOpencode name spec
     else if spec.adapter == "gemini" then managedGemini
+    else if spec.adapter == "grok" then managedGrok
     else throw "Unknown order up provider adapter: ${spec.adapter}";
 
   closureFor = extra: pkgs.closureInfo {

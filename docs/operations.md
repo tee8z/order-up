@@ -315,6 +315,28 @@ Use a separate, manually reviewed PR for changes to `.order-up.toml` or `.github
 If a receipt exists but GitHub still blocks the PR, check the commit SHA and the controller’s status permissions.
 The status name must match exactly in both registries and the branch rule.
 
+### Standalone verification during automatic updates
+
+The local controller and auto-deployer must use the same service home.
+Both binaries must support the shared lock before relying on it.
+Use an idle window for the first upgrade or a downgrade to an older binary.
+
+Builds can overlap standalone checks.
+Before switching versions, the deployer tries to take exclusive ownership of `~/.local/state/order-up-autodeploy/pr-verification.lock`.
+Never remove this file to clear a wait.
+Each accepted verification holds shared ownership through completion, including cleanup after another head supersedes it.
+If cleanup continues after the task returns, the supervisor keeps the lock until it reaps the launcher and confirms any transient unit has drained.
+
+If a check is still running, the deployer defers immediately until its next normal attempt.
+`order-up-autodeploy status --json` reports the reason under `waiting`, the current wait duration in `waiting_secs`, and the cumulative count of avoided restarts in `verification_deferrals`.
+Once a switch starts, new verification requests are refused through the health check and any automatic rollback.
+Check the current head and receipts before retrying a refused request.
+
+The verification RPC returns a local `result_path` beside the log.
+A completed task records its job ID, head, outcome and optional receipt ID there, even if cancellation preceded the first verifier log entry.
+Missing diagnostics leave the result unknown.
+Only the controller's trusted receipt can authorize reuse.
+
 ### Land a reviewed CI policy or Nix update
 
 Use the local land queue for a separately reviewed PR that edits an existing
@@ -894,3 +916,18 @@ The controller checks the closed head before and after reading the lifecycle rec
 It settles the existing hold without changing the original publication or writing to GitHub.
 Require `action: "reconcile_pr_close"`, matching heads and the confirmed `already_closed` result.
 An open, merged or mismatched PR keeps the hold.
+
+## Restrict providers by repository data tier
+
+Set `data_tier` on each target in `projects.toml` and `max_data_tier` on each provider in `agents.toml` (via `services.order-up.providers.<name>.dataTier` on NixOS) to match provider subscription terms against repository confidentiality.
+
+Valid ordered tiers are `public`, `private`, and `confidential`:
+
+- `public`: open-source repositories where broad consumer model terms are acceptable.
+- `private`: default tier when `data_tier` is omitted from `projects.toml`.
+- `confidential`: customer, partner, or regulated repositories restricted to TEE or verified enterprise accounts.
+
+The controller allows a provider on a target only when `max_data_tier` is at or above the target's `data_tier`.
+This filter applies across coding, review, specialist fan-out, tie-breaker, advisor, recon, discovery, quality scorers, agent approvers, and benchmark suites.
+Cross-target roles (`expediter` and `builder_watcher`) require the highest `data_tier` among enrolled targets.
+If a provider omits `max_data_tier`, it remains unrestricted for backward compatibility.

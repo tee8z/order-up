@@ -1020,6 +1020,8 @@ mod tests {
                 pr_advance: Default::default(),
                 scorers: Default::default(),
                 workflow_proposals: Default::default(),
+                post_staging_revert: Default::default(),
+                data_tier: Default::default(),
             },
         );
         reg.targets.insert(
@@ -1046,6 +1048,8 @@ mod tests {
                 pr_advance: Default::default(),
                 scorers: Default::default(),
                 workflow_proposals: Default::default(),
+                post_staging_revert: Default::default(),
+                data_tier: Default::default(),
             },
         );
         reg

@@ -8666,6 +8666,9 @@ async fn try_queue_land_conflict_recovery(
     if matches!(
         task_kind.as_deref(),
         Some(BOOTSTRAP_VERIFICATION_TASK)
+            | Some(order_up_core::lessons::LINT_GRADUATION_TASK)
+            | Some(order_up_core::lessons::TEST_WEEDING_TASK)
+            | Some(order_up_core::lessons::POST_STAGING_REVERT_TASK)
             | Some(order_up_core::lessons::PR_REVISE_TASK)
             | Some(order_up_core::workflow_proposals::WORKFLOW_PROPOSAL_TASK)
     ) {
@@ -11378,6 +11381,8 @@ deployment = "None"
                     pr_advance: Default::default(),
                     scorers: Default::default(),
                     workflow_proposals: Default::default(),
+                    post_staging_revert: Default::default(),
+                    data_tier: Default::default(),
                 }
             };
 

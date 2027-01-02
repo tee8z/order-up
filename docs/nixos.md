@@ -21,9 +21,12 @@ Nix copies these files to the store. Keep credentials elsewhere.
     };
     verifier.projectsFile = ./kitchen/projects.toml;
     verifier.monitoringFile = ./kitchen/monitoring.toml;
+    verifier.manifestsDir = ./kitchen/manifests;
   };
 }
 ```
+
+Set `verifier.manifestsDir` when targets use out-of-tree `manifest = "manifests/<name>.toml"` files. Keep the same `manifests/` directory beside `server.projectsFile` so the controller resolves matching paths.
 
 For a split installation, import `nixosModules.default` and enable only the [components you need](../nix/options.nix).
 For controller mode, enable `server.readWrite` as well as `server.controller`.

@@ -40,7 +40,8 @@ export function took(from:string|null, to:string|null):string|null {
   return Math.floor(seconds / 3600) + "h " + Math.round((seconds % 3600) / 60) + "m";
 }
 
-export function stageLabel(stage:string):string {
+export function stageLabel(stage:string, status?:string|null):string {
+  if (stage === "review" && status === "done") return "Review complete";
   return STAGE_LABELS[stage] ?? stage;
 }
 
@@ -56,7 +57,7 @@ export function marks(track:Track):Mark[] {
     state: index < here ? "done" : index === here ? "here" : "ahead"}));
 }
 
-export type Row = {track:Track; needsYou:boolean; deployedTo:string|null; prs:readonly string[];
+export type Row = {track:Track; status?:string|null; needsYou:boolean; deployedTo:string|null; prs:readonly string[];
   attempt:number|null; tracked:boolean};
 
 // Where the work is, in one phrase. A row that needs the owner keeps its position and
@@ -69,7 +70,7 @@ export function signal(row:Row):{label:string; attention:boolean} {
   if (row.track.stage === "pr" && row.prs.length) {
     return {label:"PR " + pullNumber(row.prs[0]), attention:row.needsYou};
   }
-  return {label:stageLabel(row.track.stage), attention:row.needsYou};
+  return {label:stageLabel(row.track.stage, row.status), attention:row.needsYou};
 }
 
 export function pullNumber(url:string):string {
@@ -250,7 +251,7 @@ export function attempts(item:{attempt?:number|null; attempts?:number|null}):str
 
 // Matching an agent to the work it is doing. The board already says which run carries
 // a workstream, so the agent's own run label is the whole join.
-export type Placed = {issueRef:string|null; title:string; stage:string; needsYou:boolean;
+export type Placed = {issueRef:string|null; title:string; stage:string; status?:string|null; needsYou:boolean;
   runId:string|null; attempt:number|null; laneRuns?:readonly string[]};
 
 export function placeOf<Item extends Placed>(key:string|null|undefined, rows:readonly Item[]):Item|null {
@@ -270,7 +271,7 @@ export function everyRow<Row>(board:{projects:readonly {workstreams:readonly Row
 // whether that work is waiting on a person. Nothing to say is a valid answer.
 export function badge(place:Placed|null):{label:string; tone:"muted"|"warning"}|null {
   if (!place) return null;
-  return {label:stageLabel(place.stage), tone:place.needsYou ? "warning" : "muted"};
+  return {label:stageLabel(place.stage, place.status), tone:place.needsYou ? "warning" : "muted"};
 }
 
 // Work in motion: what needs a person, what an agent is on now, and what moved lately.

@@ -30,6 +30,7 @@ import {
 import { RunProgress, toneColor } from "./run-progress-view";
 import { buildTraceProofKey } from "./runtime-trace";
 import { RuntimeTraceSection } from "./runtime-trace-view";
+import { VisualQaSection } from "./visual-qa-view";
 
 function AttemptRow({
   runId,
@@ -244,6 +245,13 @@ function RunCard({ item, theme, host, agentId }: PluginTimelineItemProps<RunCard
                 summary: snapshot.runtime_trace,
               })}
               summary={snapshot.runtime_trace}
+              colors={colors}
+            />
+          ) : null}
+          {snapshot.visual_evidence && snapshot.visual_evidence.artifact_count > 0 ? (
+            <VisualQaSection
+              runId={snapshot.run_id}
+              summary={snapshot.visual_evidence}
               colors={colors}
             />
           ) : null}

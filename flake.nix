@@ -18,7 +18,7 @@
       pkgs = nixpkgs.legacyPackages.${system};
       unfreeAgents = import nixpkgs-agents {
         inherit system;
-        config.allowUnfreePredicate = package: builtins.elem (lib.getName package) [ "claude-code" "antigravity-cli" ];
+        config.allowUnfreePredicate = package: builtins.elem (lib.getName package) [ "claude-code" "antigravity-cli" "grok-build" ];
       };
       providers = {
         codex = nixpkgs-agents.legacyPackages.${system}.codex;
@@ -27,6 +27,7 @@
       extraProviders = {
         antigravity = unfreeAgents.antigravity-cli;
         opencode = nixpkgs-agents.legacyPackages.${system}.opencode;
+        grok = unfreeAgents.grok-build;
       };
       # The lab builder's daemon: upstream's package with its postinstall
       # patches, which its Nix build skips (getpaseo/paseo#7673).
@@ -687,6 +688,22 @@
                 };
               }
             ];
+            sampleManifestsDir = pkgs.writeTextDir "demo.toml" ''
+              version = 2
+              type = "custom"
+            '';
+            manifestsDirSys = evalStack [
+              self.nixosModules.default
+              {
+                services.order-up = {
+                  enable = true;
+                  user = "operator";
+                  verifier.manifestsDir = sampleManifestsDir;
+                };
+              }
+            ];
+            defaultVerifierPkg = lib.findFirst (p: (p.name or "") == "paseo-kitchen-verifier") null disabledSys.config.environment.systemPackages;
+            manifestsVerifierPkg = lib.findFirst (p: (p.name or "") == "paseo-kitchen-verifier") null manifestsDirSys.config.environment.systemPackages;
             mcpPkg = lib.findFirst (p: (p.name or "") == "order-up-lific-mcp") null remoteSys.config.environment.systemPackages;
             failedAssertions = builtins.filter (a: !a.assertion) badRemoteSys.config.assertions;
             failedTieredAssertions = builtins.filter (a: !a.assertion) tieredPolicySys.config.assertions;
@@ -720,6 +737,17 @@
           assert lib.hasInfix "--host-alias" remoteSys.config.systemd.user.services.order-up-server.serviceConfig.ExecStart;
           assert lib.hasInfix "--public-url" remoteSys.config.systemd.user.services.order-up-server.serviceConfig.ExecStart;
           assert mcpPkg != null;
+          assert defaultVerifierPkg != null;
+          assert manifestsVerifierPkg != null;
+          assert disabledSys.config.services.order-up.verifier.manifestsDir == null;
+          assert manifestsDirSys.config.services.order-up.verifier.manifestsDir == sampleManifestsDir;
+          assert manifestsVerifierPkg.drvPath != defaultVerifierPkg.drvPath;
+          assert lib.hasInfix
+            (builtins.unsafeDiscardStringContext "${sampleManifestsDir}")
+            (builtins.unsafeDiscardStringContext manifestsVerifierPkg.drvAttrs.buildCommand);
+          assert !(lib.hasInfix
+            (builtins.unsafeDiscardStringContext "${sampleManifestsDir}")
+            (builtins.unsafeDiscardStringContext defaultVerifierPkg.drvAttrs.buildCommand));
           assert builtins.length failedAssertions >= 1;
           assert builtins.length failedTieredAssertions == 0;
           assert builtins.length failedBadReconModel >= 1;

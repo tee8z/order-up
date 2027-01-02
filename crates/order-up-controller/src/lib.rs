@@ -40,6 +40,7 @@ mod pairing;
 pub mod paseo_origin;
 pub mod paseo_watch;
 pub mod pipeline;
+pub mod post_staging_revert;
 mod pr_advance;
 pub mod pr_evidence;
 pub mod pr_revise;

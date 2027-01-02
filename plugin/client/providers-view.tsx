@@ -79,6 +79,7 @@ function slugFamily(modelId: string): string | null {
     return "openai";
   }
   if (lower.startsWith("gemini")) return "google";
+  if (lower.startsWith("grok")) return "x-ai";
   if (lower.includes("/")) {
     const clean = lower.replace(/^openrouter\//, "");
     const vendor = clean.split("/")[0]?.trim();
@@ -830,7 +831,7 @@ export function ProvidersView({
             1 · PROVIDER
           </Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
-            {["maple", "codex", "antigravity", "openrouter", "gemini", "claude"].map((slug) => (
+            {["maple", "codex", "antigravity", "openrouter", "gemini", "grok", "claude"].map((slug) => (
               <ActionChip
                 key={slug}
                 label={normalizedProviderDisplayName(slug, null)}

@@ -10,6 +10,7 @@ pub mod gate;
 pub mod history;
 pub mod job_tools;
 pub mod nix_telemetry;
+pub mod rollout;
 pub mod runtime;
 pub mod slots;
 pub mod watchdog;

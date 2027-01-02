@@ -539,6 +539,20 @@ test("summarizeSidebarTicket prioritizes stopped > decision > moving > waiting >
   assert.equal(sIdle.stageLabel, "PR #165");
 });
 
+test("completed reviews stay idle unless a thread is active or needs attention", () => {
+  const row = {
+    track: { stage: "review", index: 3, stages: ["shaping", "coding", "verifying", "review", "pr", "merged", "live"] },
+    status: "done", needsYou: false, deployedTo: null, prs: [], attempt: 1, tracked: true,
+  };
+  const completed = summarizeSidebarTicket([], row);
+  assert.equal(completed.stageLabel, "Review complete");
+  assert.equal(completed.signal, "idle");
+  assert.equal(summarizeSidebarTicket([], { ...row, status: "active" }).signal, "moving");
+  assert.equal(summarizeSidebarTicket([], { ...row, needsYou: true }).signal, "decision");
+  const agent = { id: "a", status: "running", requiresAttention: false, labels: {} };
+  assert.equal(summarizeSidebarTicket([agent], row).signal, "moving");
+});
+
 test("findAgentBuilderActivity matches running slot, queued ticket, and exclusive mode", () => {
   const builder = sampleBuilder();
 

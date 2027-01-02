@@ -391,6 +391,10 @@ async fn run_dag_waves_inner(params: DagWavesParams<'_>) -> Result<DagWavesOutco
     let mut completed_stages: Vec<DagStageRecord> = Vec::new();
     let mut merged_phase_durations: BTreeMap<String, u64> = BTreeMap::new();
     let mut merged_timings: BTreeMap<String, u64> = BTreeMap::new();
+    let mut merged_browser: Option<BTreeMap<String, i64>> = None;
+    let mut merged_browser_checkout: Option<String> = None;
+    let mut merged_browser_visual: Vec<order_up_core::visual_qa::BrowserVisualArtifactPayload> =
+        Vec::new();
     let mut last_artifact_sha256: Option<String> = None;
 
     let run_id_seg = params
@@ -575,6 +579,15 @@ async fn run_dag_waves_inner(params: DagWavesParams<'_>) -> Result<DagWavesOutco
                             for (k, v) in &e.timings_ms {
                                 *merged_timings.entry(k.clone()).or_insert(0) += *v;
                             }
+                            if e.browser.is_some() {
+                                merged_browser = e.browser.clone();
+                            }
+                            if e.browser_checkout.is_some() {
+                                merged_browser_checkout = e.browser_checkout.clone();
+                            }
+                            if !e.browser_visual.is_empty() {
+                                merged_browser_visual.extend(e.browser_visual.clone());
+                            }
                         }
                         completed_stages.push(DagStageRecord {
                             stage_key,
@@ -700,6 +713,15 @@ async fn run_dag_waves_inner(params: DagWavesParams<'_>) -> Result<DagWavesOutco
                         for (k, v) in &e.timings_ms {
                             *merged_timings.entry(k.clone()).or_insert(0) += *v;
                         }
+                        if e.browser.is_some() {
+                            merged_browser = e.browser.clone();
+                        }
+                        if e.browser_checkout.is_some() {
+                            merged_browser_checkout = e.browser_checkout.clone();
+                        }
+                        if !e.browser_visual.is_empty() {
+                            merged_browser_visual.extend(e.browser_visual.clone());
+                        }
                     }
                     completed_stages.push(DagStageRecord {
                         stage_key,
@@ -747,6 +769,30 @@ async fn run_dag_waves_inner(params: DagWavesParams<'_>) -> Result<DagWavesOutco
         }
     }
 
+    // Enforce per-run visual artifact count and byte ceilings after merging waves,
+    // prioritizing failure/final frames ahead of intermediate keyframes.
+    if !merged_browser_visual.is_empty() {
+        merged_browser_visual.sort_by_key(|item| match item.kind {
+            order_up_core::visual_qa::VisualArtifactKind::Failure => 0u8,
+            order_up_core::visual_qa::VisualArtifactKind::Final => 1u8,
+            order_up_core::visual_qa::VisualArtifactKind::Keyframe => 2u8,
+        });
+        let mut kept = Vec::new();
+        let mut total_bytes: usize = 0;
+        for item in merged_browser_visual {
+            if kept.len() >= order_up_core::visual_qa::MAX_VISUAL_ARTIFACTS_PER_RUN {
+                break;
+            }
+            let sz = item.byte_len as usize;
+            if total_bytes.saturating_add(sz) > order_up_core::visual_qa::MAX_VISUAL_TOTAL_BYTES {
+                continue;
+            }
+            total_bytes += sz;
+            kept.push(item);
+        }
+        merged_browser_visual = kept;
+    }
+
     let merged_evidence = VerificationEvidence {
         head: params.base_request.head.clone(),
         phase: params.base_request.phase,
@@ -757,13 +803,16 @@ async fn run_dag_waves_inner(params: DagWavesParams<'_>) -> Result<DagWavesOutco
         peak_bytes: None,
         staging_observed_at: None,
         browser_error: None,
-        browser: None,
-        browser_checkout: None,
+        browser: merged_browser,
+        browser_checkout: merged_browser_checkout,
+        browser_visual: merged_browser_visual,
+        browser_visual_refs: Vec::new(),
         skipped_stages: Vec::new(),
         phase_durations_ms: merged_phase_durations,
         skipped_phases: Vec::new(),
         regression_proof: None,
         bootstrap_verify: None,
+        lint_proof: None,
         acceptance_tests: BTreeMap::new(),
         artifact_sha256: last_artifact_sha256,
         timings_ms: merged_timings,
@@ -934,11 +983,14 @@ mod tests {
                 browser_error: None,
                 browser: None,
                 browser_checkout: None,
+                browser_visual: Vec::new(),
+                browser_visual_refs: Vec::new(),
                 skipped_stages: Vec::new(),
                 phase_durations_ms: BTreeMap::new(),
                 skipped_phases: Vec::new(),
                 regression_proof: None,
                 bootstrap_verify: None,
+                lint_proof: None,
                 acceptance_tests: BTreeMap::new(),
                 artifact_sha256: produced,
                 timings_ms: BTreeMap::from([("git_fetch_ms".to_owned(), 42)]),

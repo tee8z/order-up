@@ -136,7 +136,7 @@ fn git_marker(path: &Path) -> bool {
 
 fn checkout_regex() -> Result<Regex> {
     Ok(Regex::new(
-        r"^[1-3](-[1-9][0-9]{0,9})?(-(verification|quick|scheduled|extended|pre-release|post-staging-deploy|regression-proof|bootstrap-verify)(-[a-zA-Z0-9_-]+)?)?(-shard[1-9][0-9]*)?$",
+        r"^[1-3](-[1-9][0-9]{0,9})?(-(verification|quick|scheduled|extended|pre-release|post-staging-deploy|regression-proof|bootstrap-verify|lint-proof)(-[a-zA-Z0-9_-]+)?)?(-shard[1-9][0-9]*)?$",
     )?)
 }
 

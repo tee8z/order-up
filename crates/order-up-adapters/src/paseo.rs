@@ -4249,9 +4249,10 @@ impl PaseoCliClient {
             "--model".into(),
             model.into(),
         ];
-        // Hosted Buzz bridges advertise no modes. Paseo rejects even an empty
-        // --mode before dispatch. Preserve every explicitly requested mode.
-        if !self.config.remote_mode || !mode.is_empty() {
+        // Hosted Buzz bridges and modeless local ACP adapters (such as Grok Build)
+        // advertise no modes. Paseo rejects even an empty --mode before dispatch.
+        // Preserve every explicitly requested mode.
+        if !mode.is_empty() {
             args.extend(["--mode".into(), mode.into()]);
         }
         args

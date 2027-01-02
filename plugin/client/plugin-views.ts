@@ -10,7 +10,11 @@ import type {
 } from "../shared/builder-board";
 import { normalizeHostAlias } from "../shared/host";
 import type { AndonSignal } from "./andon-view";
-import {attentionLabel, updateLabel} from "./focus";
+import {attentionLabel, attentionSources, sidebarCounts, updateLabel} from "./focus";
+import {viewerState, type Preferences} from "./focus-settings";
+import type {CatchupState} from "../shared/catchup";
+import type {OrderUpBoard} from "../shared/workstreams";
+import type {GitQueueEntry} from "./catchup-view";
 import { signalSpec } from "./andon-view";
 import { activeTurn, signal as rowSignal, working, type Agent, type Row } from "./board-view";
 
@@ -96,6 +100,50 @@ export function orderUpRowLabel(
     : ["order up", ...details].join(" · ");
 }
 
+type SidebarSnapshot<T> = {
+  data?: T;
+  isPending: boolean;
+  isError: boolean;
+  dataUpdatedAt: number;
+};
+
+// Only publish a complete Now snapshot. Without a board, finished workers
+// become standalone threads. Without viewer state, acknowledged cards return.
+export function sidebarNowLabel(alias: string | null, input: {
+  board: SidebarSnapshot<OrderUpBoard>;
+  queue: SidebarSnapshot<{git_queue?: readonly GitQueueEntry[]}>;
+  state: SidebarSnapshot<CatchupState>;
+  settings: {status: string; values?: Preferences};
+  builder: {data?: BuilderSummary; isError: boolean; isLoading: boolean};
+  nowMs: number;
+  entities: Pick<Parameters<typeof sidebarCounts>[0], "projects" | "workspaces" | "agents">;
+  hostId: string;
+}) {
+  const {board, queue, state, settings, builder, nowMs} = input;
+  const title = orderUpRowLabel(0, null, alias);
+  const stale = attentionSources(board, queue, nowMs);
+  if (!board.isPending && stale.board) return title + " · board unavailable";
+  if (!queue.isPending && stale.queue) return title + " · queue unavailable";
+  if (!state.isPending && (state.isError || !state.data || nowMs - state.dataUpdatedAt > 60_000)) {
+    return title + " · updates unavailable";
+  }
+  if (settings.status !== "loading" && (settings.status !== "ready" || !settings.values)) {
+    return title + " · updates unavailable";
+  }
+  if (builder.isError || builder.data?.reachable === false) return title + " · builder unavailable";
+  // A live stream can still be waiting for its first builder frame.
+  if (board.isPending || queue.isPending || state.isPending || !state.data ||
+      settings.status === "loading" || !settings.values || builder.isLoading || !builder.data) {
+    return title + " · syncing";
+  }
+
+  const counts = sidebarCounts({
+    ...input.entities, board:board.data ?? null, builder:builder.data,
+    gitQueue:queue.data?.git_queue, nowMs,
+  }, viewerState(settings.values, input.hostId, state.data));
+  return orderUpRowLabel(counts.attention, null, alias, {working:counts.running, ready:counts.updates});
+}
+
 /** Format an ISO controller timestamp as concise local HH:MM for footers. */
 export function formatObservedTime(raw: string | null | undefined): string | null {
   if (!raw) return null;
@@ -125,7 +173,7 @@ const SIGNAL_RANK: Record<AndonSignal, number> = {
 /** Summarize a ticket's live threads + board row into a single sidebar Andon lamp + sort rank. */
 export function summarizeSidebarTicket(
   threads: readonly Agent[],
-  row: (Row & { status?: string | null }) | null,
+  row: Row | null,
 ): SidebarTicketSummary {
   let best: AndonSignal = "idle";
   let activeCount = 0;
@@ -156,7 +204,8 @@ export function summarizeSidebarTicket(
     stageLabel = shown.label;
     if (row.needsYou) {
       promote("decision");
-    } else if (row.track.stage === "coding" || row.track.stage === "verifying" || row.track.stage === "review") {
+    } else if (row.track.stage === "coding" || row.track.stage === "verifying" ||
+        (row.track.stage === "review" && row.status !== "done")) {
       promote("moving");
     } else if (row.track.stage === "shaping") {
       promote("waiting");

@@ -293,6 +293,42 @@ export type RuntimeTraceSummary = z.infer<typeof runtimeTraceSummarySchema>;
 export type RuntimeTraceDiffEvidence = z.infer<typeof runtimeTraceDiffEvidenceSchema>;
 export type RunRuntimeTrace = z.infer<typeof runRuntimeTraceSchema>;
 
+export const browserVisualArtifactRefSchema = z.object({
+  artifact_id: z.string().regex(/^vis-[a-f0-9]{24}$/),
+  criterion: z.string().min(1).max(32),
+  step: safeNonNegInt,
+  kind: z.enum(["final", "failure", "keyframe"]),
+  outcome: z.enum(["pass", "fail"]),
+  mime: z.enum(["image/jpeg", "image/png"]),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  byte_len: safeNonNegInt,
+  width: safeNonNegInt.nullable().optional(),
+  height: safeNonNegInt.nullable().optional(),
+});
+
+export const browserVisualArtifactPreviewSchema = browserVisualArtifactRefSchema.extend({
+  data_url: z.string().regex(/^data:image\/(jpeg|png);base64,[A-Za-z0-9+/=]+$/),
+});
+
+export const browserVisualSummarySchema = z.object({
+  criterion_count: safeNonNegInt,
+  passed_count: safeNonNegInt,
+  failed_count: safeNonNegInt,
+  artifact_count: safeNonNegInt,
+  artifacts: z.array(browserVisualArtifactRefSchema).max(12),
+});
+
+export const runVisualArtifactsSchema = z.object({
+  run_id: z.string().min(1).max(128),
+  summary: browserVisualSummarySchema.nullable().optional(),
+  artifacts: z.array(browserVisualArtifactPreviewSchema).max(12),
+});
+
+export type BrowserVisualArtifactRef = z.infer<typeof browserVisualArtifactRefSchema>;
+export type BrowserVisualArtifactPreview = z.infer<typeof browserVisualArtifactPreviewSchema>;
+export type BrowserVisualSummary = z.infer<typeof browserVisualSummarySchema>;
+export type RunVisualArtifacts = z.infer<typeof runVisualArtifactsSchema>;
+
 export const runThreadSnapshotSchema = z.object({
   binding: runPaseoBindingSchema,
   run_id: z.string(),
@@ -323,6 +359,7 @@ export const runThreadSnapshotSchema = z.object({
   }).optional(),
   runtime_trace: runtimeTraceSummarySchema.nullable().optional(),
   runtime_trace_round_id: safeNonNegInt.nullable().optional(),
+  visual_evidence: browserVisualSummarySchema.nullable().optional(),
   attempts: z.array(runWorkerSessionSchema),
   events: z.array(runThreadEventSchema),
   latest_seq: z.number().int(),
@@ -498,6 +535,14 @@ export const orderUpThreadRunRuntimeTrace = defineRpc({
     runId: z.string().min(1).max(128),
   }),
   output: runRuntimeTraceSchema,
+});
+
+export const orderUpThreadRunVisualArtifacts = defineRpc({
+  name: "order-up.thread.run.visual-artifacts",
+  input: z.object({
+    runId: z.string().min(1).max(128),
+  }),
+  output: runVisualArtifactsSchema,
 });
 
 export type CardTone = "active" | "warning" | "success" | "danger" | "muted";

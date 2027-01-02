@@ -49,6 +49,7 @@ pub mod throughput;
 pub mod timeline;
 pub mod trace;
 pub mod unlaunched_coder_cleanup;
+pub mod visual_artifacts;
 pub mod workflow_proposals;
 pub mod write_db;
 pub mod write_store;

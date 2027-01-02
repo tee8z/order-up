@@ -26,6 +26,8 @@ pkgs.testers.runNixOSTest {
       ("# site registry\n" + builtins.readFile ../kitchen/projects.toml);
     services.order-up.verifier.monitoringFile = pkgs.writeText "site-monitoring.toml"
       ("# site monitors\n" + builtins.readFile ../kitchen/monitoring.toml);
+    services.order-up.verifier.manifestsDir = pkgs.writeTextDir "site-demo.toml"
+      "# site fallback manifest\nversion = 2\n";
     services.order-up-cook.codex = pkgs.writeShellScriptBin "codex" "exit 1";
     services.order-up-cook.claude = pkgs.writeShellScriptBin "claude" "exit 1";
     system.stateVersion = "26.05";
@@ -54,6 +56,7 @@ pkgs.testers.runNixOSTest {
     data = verifier.rsplit("/", 2)[0] + "/share/order-up"
     machine.succeed(f"grep -Fx '# site registry' {data}/projects.toml")
     machine.succeed(f"grep -Fx '# site monitors' {data}/monitoring.toml")
+    machine.succeed(f"grep -Fx '# site fallback manifest' {data}/manifests/site-demo.toml")
 
     uid = machine.succeed("id -u operator").strip()
     machine.wait_for_unit(f"user@{uid}.service")

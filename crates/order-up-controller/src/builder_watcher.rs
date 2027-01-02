@@ -2177,6 +2177,11 @@ pub fn select_watcher_actor(
         let resolved = policy
             .resolve_provider_name(raw_provider)
             .ok_or_else(|| anyhow!("Watcher provider `{raw_provider}` is not enrolled"))?;
+        if !policy.is_enrolled(&resolved) {
+            return Err(anyhow!(
+                "Watcher provider `{resolved}` is not enrolled or not cleared for active data tier"
+            ));
+        }
         if prefs.disabled.contains(&resolved) {
             return Err(anyhow!("Watcher provider `{resolved}` is disabled"));
         }
@@ -3723,6 +3728,7 @@ mod tests {
             advisor_policy: None,
             recon_policy: None,
             review_fanout: None,
+            active_data_tier: None,
         }
     }
 
@@ -4002,5 +4008,62 @@ mod tests {
             assert_eq!(diag_with_link.failed, 2);
             assert_eq!(diag_with_link.timeout_124, 1);
         }
+    }
+
+    #[test]
+    fn select_watcher_actor_refuses_explicit_provider_override_blocked_by_data_tier() {
+        use crate::config::ProviderSpec;
+        use order_up_core::config::DataTier;
+
+        let mut policy = tiered_policy(false);
+        policy.enrolled.push("kitchen-grok".into());
+        policy.default_order.push("kitchen-grok".into());
+        policy.providers.insert(
+            "kitchen-grok".into(),
+            ProviderSpec {
+                adapter: Some("grok".into()),
+                models: vec!["grok-4.6".into()],
+                review_model: Some("grok-4.6".into()),
+                family: Some("x-ai".into()),
+                max_data_tier: Some(DataTier::Public),
+                ..Default::default()
+            },
+        );
+        let live: Vec<ProviderInfo> = serde_json::from_value(serde_json::json!([
+            {"provider": "kitchen-grok", "available": true},
+            {"provider": "kitchen-codex", "available": true}
+        ]))
+        .unwrap();
+        let watcher_cfg = BuilderWatcherConfig {
+            provider: Some("kitchen-grok".into()),
+            ..Default::default()
+        };
+
+        let public_policy = policy.for_data_tier(DataTier::Public);
+        let public_prefs = public_policy.effective_preferences(None);
+        let (provider, _, _) = select_watcher_actor(
+            &watcher_cfg,
+            &public_policy,
+            &public_prefs,
+            &live,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(provider, "kitchen-grok");
+
+        let private_policy = policy.for_data_tier(DataTier::Private);
+        let private_prefs = private_policy.effective_preferences(None);
+        let err = select_watcher_actor(
+            &watcher_cfg,
+            &private_policy,
+            &private_prefs,
+            &live,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("not cleared for active data tier"),
+            "unexpected error: {err}"
+        );
     }
 }

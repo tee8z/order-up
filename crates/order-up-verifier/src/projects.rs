@@ -36,6 +36,7 @@ const OPTIONAL_ENROLLMENT_FIELDS: &[&str] = &[
     "nightly",
     "pr_advance",
     "scorers",
+    "data_tier",
 ];
 
 fn project_id_re() -> &'static Regex {
@@ -233,6 +234,12 @@ pub fn load_registry(path: &Path) -> Result<BTreeMap<String, Value>> {
             nightly
                 .validate()
                 .map_err(|e| anyhow!("Target {key} field nightly: {e}"))?;
+        }
+        if let Some(raw_tier) = profile.get("data_tier") {
+            let _: order_up_core::config::DataTier = raw_tier
+                .clone()
+                .try_into()
+                .map_err(|e| anyhow!("Target {key} field data_tier: {e}"))?;
         }
         if let Some(raw_pr_advance) = profile.get("pr_advance") {
             let pr_advance: order_up_core::pr_advance::TargetPrAdvanceConfig = raw_pr_advance
@@ -1001,6 +1008,76 @@ deployment = "Manual."
 [targets.bad.pr_advance]
 auto_revise_on_owner_changes = true
 max_auto_revisions_per_pr = 0
+"#,
+        )
+        .unwrap();
+        assert!(load_registry(&path).is_err());
+        assert!(order_up_core::config::ProjectRegistry::from_file(&path).is_err());
+    }
+
+    #[test]
+    fn data_tier_defaults_to_private_and_validates_in_both_parsers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.toml");
+        let raw = r#"
+version = 2
+
+[targets.oss]
+name = "OSS"
+project = "OSS"
+repository = "acme/oss"
+branch = "main"
+deployment = "Manual."
+data_tier = "public"
+
+[targets.default-private]
+name = "Default Private"
+project = "PRV"
+repository = "acme/private"
+branch = "main"
+deployment = "Manual."
+
+[targets.strict]
+name = "Strict"
+project = "STR"
+repository = "acme/strict"
+branch = "main"
+deployment = "Manual."
+data_tier = "confidential"
+"#;
+        std::fs::write(&path, raw).unwrap();
+        let core_reg = order_up_core::config::ProjectRegistry::from_file(&path).unwrap();
+        let ver_reg = load_registry(&path).unwrap();
+        assert_eq!(
+            core_reg.targets["oss"].data_tier,
+            order_up_core::config::DataTier::Public
+        );
+        assert_eq!(
+            core_reg.targets["default-private"].data_tier,
+            order_up_core::config::DataTier::Private
+        );
+        assert_eq!(
+            core_reg.targets["strict"].data_tier,
+            order_up_core::config::DataTier::Confidential
+        );
+        assert_eq!(core_reg.targets["oss"].digest(), digest(&ver_reg["oss"]));
+        assert_eq!(
+            core_reg.targets["strict"].digest(),
+            digest(&ver_reg["strict"])
+        );
+
+        std::fs::write(
+            &path,
+            r#"
+version = 2
+
+[targets.bad]
+name = "Bad"
+project = "BAD"
+repository = "acme/bad"
+branch = "main"
+deployment = "Manual."
+data_tier = "secret"
 "#,
         )
         .unwrap();

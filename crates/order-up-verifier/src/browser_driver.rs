@@ -197,6 +197,7 @@ pub(crate) enum StepError {
 #[derive(Debug, Clone)]
 pub enum DriverMode {
     Batch(BatchMode),
+    BatchCapture(BatchMode),
     Review(ReviewMode),
 }
 
@@ -215,6 +216,12 @@ impl DriverMode {
     {
         match args.next().as_deref() {
             None => Ok(Self::Batch(BatchMode)),
+            Some("capture") => {
+                if let Some(extra) = args.next() {
+                    bail!("unexpected browser-driver argument: {extra}");
+                }
+                Ok(Self::BatchCapture(BatchMode))
+            }
             Some("review") => {
                 let app_json = args
                     .next()
@@ -230,7 +237,7 @@ impl DriverMode {
 
     pub fn load_spec(&self) -> Result<AppSpec> {
         let raw = match self {
-            Self::Batch(_) => {
+            Self::Batch(_) | Self::BatchCapture(_) => {
                 let mut buf = String::new();
                 std::io::stdin()
                     .take((MAX_CDP_FRAME_BYTES as u64) + 1)
@@ -2848,6 +2855,116 @@ fn preflight_batch_unsupported(criteria: &BTreeMap<String, Vec<BrowserStep>>) ->
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct BatchCaptureOutput {
+    observations: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    visual_artifacts: Vec<order_up_core::visual_qa::BrowserVisualArtifactPayload>,
+}
+
+const VISUAL_CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn capture_page_screenshot(
+    page: &CdpPage<'_>,
+    criterion: &str,
+    step: u32,
+    kind: order_up_core::visual_qa::VisualArtifactKind,
+    outcome: order_up_core::visual_qa::VisualArtifactOutcome,
+) -> Option<order_up_core::visual_qa::BrowserVisualArtifactPayload> {
+    if page.handle.session_fault(&page.session_id).is_some() {
+        return None;
+    }
+    for quality in [60u8, 35u8] {
+        let deadline = tokio::time::Instant::now() + VISUAL_CAPTURE_TIMEOUT;
+        let Ok(shot) = page
+            .call_until(
+                "Page.captureScreenshot",
+                json!({ "format": "jpeg", "quality": quality }),
+                deadline,
+            )
+            .await
+        else {
+            return None;
+        };
+        let data = shot.get("data").and_then(Value::as_str)?;
+        if let Ok(bytes) = order_up_core::visual_qa::decode_base64_bounded(
+            data,
+            order_up_core::visual_qa::MAX_VISUAL_ARTIFACT_BYTES,
+        ) {
+            if let Ok(payload) = order_up_core::visual_qa::build_visual_payload(
+                criterion.to_owned(),
+                step,
+                kind,
+                outcome,
+                order_up_core::visual_qa::VisualArtifactMime::Jpeg,
+                &bytes,
+            ) {
+                return Some(payload);
+            }
+        }
+    }
+    None
+}
+
+async fn run_batch_capture_on_handle<W: Write>(
+    handle: &CdpHandle,
+    origin_url: &Url,
+    criteria: &BTreeMap<String, Vec<BrowserStep>>,
+    stderr: &mut W,
+) -> Result<BatchCaptureOutput> {
+    preflight_batch_unsupported(criteria)?;
+    let mut observations = BTreeMap::new();
+    let mut visual_artifacts: Vec<order_up_core::visual_qa::BrowserVisualArtifactPayload> =
+        Vec::new();
+    let mut total_bytes: usize = 0;
+
+    for (name, steps) in criteria {
+        let remaining_slots = order_up_core::visual_qa::MAX_VISUAL_ARTIFACTS_PER_RUN
+            .saturating_sub(visual_artifacts.len());
+        let (outcome, mut captured) = run_criterion_on_handle_with_capture(
+            handle,
+            origin_url,
+            name,
+            steps,
+            None,
+            stderr,
+            remaining_slots > 0,
+        )
+        .await?;
+        let step_code = outcome.step_code();
+        observations.insert(name.clone(), step_code);
+
+        // Keep final/failure frames ahead of intermediate keyframes when enforcing budgets.
+        captured.sort_by_key(|item| match item.kind {
+            order_up_core::visual_qa::VisualArtifactKind::Failure => 0u8,
+            order_up_core::visual_qa::VisualArtifactKind::Final => 1u8,
+            order_up_core::visual_qa::VisualArtifactKind::Keyframe => 2u8,
+        });
+        let mut per_crit = 0usize;
+        for item in captured {
+            if visual_artifacts.len() >= order_up_core::visual_qa::MAX_VISUAL_ARTIFACTS_PER_RUN
+                || per_crit >= order_up_core::visual_qa::MAX_VISUAL_KEYFRAMES_PER_CRITERION
+            {
+                break;
+            }
+            let item_bytes = item.byte_len as usize;
+            if total_bytes.saturating_add(item_bytes)
+                > order_up_core::visual_qa::MAX_VISUAL_TOTAL_BYTES
+            {
+                continue;
+            }
+            total_bytes += item_bytes;
+            per_crit += 1;
+            visual_artifacts.push(item);
+        }
+    }
+
+    Ok(BatchCaptureOutput {
+        observations,
+        visual_artifacts,
+    })
+}
+
 async fn run_batch_on_handle<W: Write>(
     handle: &CdpHandle,
     origin_url: &Url,
@@ -2911,16 +3028,37 @@ async fn run_criterion_on_handle<W: Write>(
     inspect: Option<&str>,
     stderr: &mut W,
 ) -> Result<CriterionOutcome> {
+    let (outcome, _) =
+        run_criterion_on_handle_with_capture(handle, origin_url, "", steps, inspect, stderr, false)
+            .await?;
+    Ok(outcome)
+}
+
+async fn run_criterion_on_handle_with_capture<W: Write>(
+    handle: &CdpHandle,
+    origin_url: &Url,
+    criterion_name: &str,
+    steps: &[BrowserStep],
+    inspect: Option<&str>,
+    stderr: &mut W,
+    capture_visual: bool,
+) -> Result<(
+    CriterionOutcome,
+    Vec<order_up_core::visual_qa::BrowserVisualArtifactPayload>,
+)> {
     // 1. Rust-side selector preflight BEFORE opening any browser context or causing effects.
     let native_checks = match preflight_criterion_selectors(steps, inspect) {
         Ok(checks) => checks,
-        Err(failure) => return format_preflight_failure(failure, stderr),
+        Err(failure) => return Ok((format_preflight_failure(failure, stderr)?, Vec::new())),
     };
 
     // Infrastructure failures during context setup propagate as `Err` (exit 1 -> UnavailableKind::Driver).
     let mut page = CdpPage::open_isolated(handle, origin_url)
         .await
         .map_err(|_| DriverError::new(DriverErrorCategory::ContextLifecycleFailed))?;
+
+    let mut captured: Vec<order_up_core::visual_qa::BrowserVisualArtifactPayload> = Vec::new();
+    let capture_open_keyframe = capture_visual && !criterion_name.is_empty() && steps.len() > 2;
 
     let exec_result: std::result::Result<CriterionOutcome, anyhow::Error> = async {
         // 2. Native Chromium CSS/XPath/RegExp syntax preflight on `about:blank` BEFORE step 1
@@ -2943,6 +3081,19 @@ async fn run_criterion_on_handle<W: Write>(
                     if page.handle.session_fault(&page.session_id).is_some() {
                         return Err(DriverError::new(DriverErrorCategory::TransportFailed).into());
                     }
+                    if capture_open_keyframe && idx == 0 {
+                        if let Some(shot) = capture_page_screenshot(
+                            &page,
+                            criterion_name,
+                            1,
+                            order_up_core::visual_qa::VisualArtifactKind::Keyframe,
+                            order_up_core::visual_qa::VisualArtifactOutcome::Pass,
+                        )
+                        .await
+                        {
+                            captured.push(shot);
+                        }
+                    }
                 }
                 Err(StepError::Criterion(category)) => {
                     let _ = writeln!(
@@ -2951,6 +3102,22 @@ async fn run_criterion_on_handle<W: Write>(
                         idx + 1,
                         category.as_str()
                     );
+                    if capture_visual && !criterion_name.is_empty() {
+                        for item in &mut captured {
+                            item.outcome = order_up_core::visual_qa::VisualArtifactOutcome::Fail;
+                        }
+                        if let Some(shot) = capture_page_screenshot(
+                            &page,
+                            criterion_name,
+                            (idx + 1) as u32,
+                            order_up_core::visual_qa::VisualArtifactKind::Failure,
+                            order_up_core::visual_qa::VisualArtifactOutcome::Fail,
+                        )
+                        .await
+                        {
+                            captured.push(shot);
+                        }
+                    }
                     return Ok(CriterionOutcome::FailedAt(idx + 1));
                 }
                 Err(StepError::Infra(err)) => return Err(err),
@@ -2975,6 +3142,19 @@ async fn run_criterion_on_handle<W: Write>(
                 Err(StepError::Infra(err)) => Err(err),
             }
         } else {
+            if capture_visual && !criterion_name.is_empty() {
+                if let Some(shot) = capture_page_screenshot(
+                    &page,
+                    criterion_name,
+                    steps.len() as u32,
+                    order_up_core::visual_qa::VisualArtifactKind::Final,
+                    order_up_core::visual_qa::VisualArtifactOutcome::Pass,
+                )
+                .await
+                {
+                    captured.push(shot);
+                }
+            }
             Ok(CriterionOutcome::Passed)
         }
     }
@@ -2986,7 +3166,7 @@ async fn run_criterion_on_handle<W: Write>(
     match (exec_result, dispose_result) {
         (Err(exec_err), _) => Err(exec_err),
         (Ok(_), Err(dispose_err)) => Err(dispose_err),
-        (Ok(outcome), Ok(())) => Ok(outcome),
+        (Ok(outcome), Ok(())) => Ok((outcome, captured)),
     }
 }
 
@@ -3131,6 +3311,20 @@ where
             let results =
                 run_batch_on_handle(&browser.handle, &origin_url, &spec.criteria, &mut stderr)
                     .await?;
+            let mut stdout = std::io::stdout().lock();
+            serde_json::to_writer(&mut stdout, &results)?;
+            stdout.flush()?;
+            Ok(())
+        }
+        DriverMode::BatchCapture(_) => {
+            let mut stderr = std::io::stderr();
+            let results = run_batch_capture_on_handle(
+                &browser.handle,
+                &origin_url,
+                &spec.criteria,
+                &mut stderr,
+            )
+            .await?;
             let mut stdout = std::io::stdout().lock();
             serde_json::to_writer(&mut stdout, &results)?;
             stdout.flush()?;

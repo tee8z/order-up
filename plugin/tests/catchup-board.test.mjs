@@ -62,6 +62,7 @@ const {
   resolveCheckTimestamp,
 } = await import("../client/catchup-store.ts");
 const { builderSummary } = await import("../shared/builder-board.ts");
+const { focusBoard } = await import("../client/focus.ts");
 
 const NOW = Date.parse("2026-12-25T20:00:00Z");
 const DAY_START = Date.parse("2026-12-25T05:00:00Z");
@@ -872,6 +873,66 @@ test("attemptedBackfill respects cooldown before retrying empty agents", async (
   } finally {
     clearAttemptedBackfillForTest();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+function reviewCatchup(status, movedAt, title, prUrl, checked = {}) {
+  const row = {
+    issueRef: "DEMO-7", issueId: 7, title, status, stage: "review", runId: "review-7",
+    track: { stage: "review", index: 3, stages: ["shaping", "coding", "verifying", "review", "pr", "merged", "live"] },
+    needsYou: false, tracked: true, laneRuns: [], attempt: 1, deployedTo: null,
+    movedAt: movedAt == null ? null : new Date(movedAt).toISOString(),
+    prs: prUrl ? [prUrl] : [],
+  };
+  const input = {
+    projects: [], agents: [], workspaces: [], builder: null, nowMs: NOW,
+    board: {
+      projects: [{ key: "demo", label: "Demo", repositories: [], needsYouCount: 0, workstreams: [row] }],
+      pending: false, unfiled: [], needsYou: [], needsYouCount: 0, observed: new Date(NOW).toISOString(),
+    },
+  };
+  return buildCatchupBoard({
+    ...input, andon: buildAndonBoard(input), localDayStartMs: DAY_START,
+    catchupState: { checked, receipts: {}, updatedAt: NOW },
+  });
+}
+
+test("completed reviews appear only in History for both verdicts without claiming a merge", () => {
+  // The workstream projection does not carry a structured verdict.
+  for (const [verdict, url, label, checked] of [
+    ["pass", "https://github.com/example/demo/pull/7", "PR #7 · Review complete", {}],
+    ["changes requested", "https://example.com/reviews/7", "Review complete", { "workstream:DEMO-7": NOW - 1 }],
+  ]) {
+    const model = reviewCatchup("done", DAY_START, verdict, url, checked);
+    const focus = focusBoard(model, new Map(), "history");
+    assert.equal(focus.counts.now, 0);
+    assert.equal(focus.counts.waiting, 0);
+    assert.equal(focus.counts.history, 1);
+    assert.equal(model.catchupCount, 0);
+    assert.equal(model.waitingCount, 0);
+    assert.equal(model.unseenCount, 0);
+    assert.equal(model.oldestWaiting, null);
+    assert.equal(summarizeCatchupProjects(model, true)[0].waitingCount, 0);
+    const [card] = focus.model.byBucket.done_today;
+    assert.equal(card.statusLine, label);
+    assert.equal(card.statusTone, "muted");
+    assert.equal(card.actor.name, "Review complete");
+    assert.doesNotMatch(card.actor.badge ?? "", /open|merged|live/i);
+    assert.equal(card.prUrl, url);
+    assert.equal(card.receipt, null);
+    assert.equal(card.canCheck, false);
+    assert.equal(card.checkedAtMs, null);
+    assert.equal(card.waitingSinceMs, null);
+  }
+});
+
+test("older reviews expire from history while active reviews remain actionable", () => {
+  for (const movedAt of [DAY_START - 1, null]) {
+    assert.deepEqual(reviewCatchup("done", movedAt, "Finished").cards, []);
+    const active = reviewCatchup("active", movedAt, "Ongoing");
+    assert.equal(active.waitingCount, 1);
+    assert.equal(active.byBucket.ready_to_check[0].canCheck, true);
+    assert.equal(focusBoard(active, new Map(), "now").counts.now, 1);
   }
 });
 

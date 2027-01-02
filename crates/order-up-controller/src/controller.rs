@@ -46,9 +46,11 @@ use order_up_core::evals::{EvalKind, EvalRunRecord, EvalRunStatus, RecordEvalRun
 use order_up_core::forge::PrRef;
 use order_up_core::land_queue::{stack_parent_for_enqueue, would_create_stack_cycle};
 use order_up_core::lessons::{
-    friction_upkeep_fingerprint, rule_promotions, run_task_kind, skill_consolidate_lesson_ids,
-    ConsolidationBrief, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, PR_REVIEW_TASK,
-    PR_REVISE_TASK, REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
+    friction_upkeep_fingerprint, lint_graduation_clusters, lint_graduation_rule_ref,
+    rule_promotions, run_task_kind, skill_consolidate_lesson_ids, test_weeding_issue_uuid,
+    test_weeding_retry_run_id, ConsolidationBrief, BOOTSTRAP_VERIFICATION_TASK,
+    FRICTION_UPKEEP_TASK, LINT_GRADUATION_TASK, PR_REVIEW_TASK, PR_REVISE_TASK,
+    REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK, TEST_WEEDING_TASK,
 };
 use order_up_core::provider_onboarding::{
     PersistedOnboardingSession, ProviderConnectionSnapshot, ProviderHostMode, ProviderInstanceId,
@@ -60,6 +62,7 @@ use order_up_db::{
     InsertRunRequest, OrderLookup, OrderUpWriteDb, OrderWriteError, RecordWorkLessonRequest,
     RecoveryOutcome, ACTIVE_STAGES, WAITING_STAGES,
 };
+use order_up_gate::rollout::RolloutGuard;
 
 use crate::builder_watcher::{
     apply_planned_remediation_to_snapshot, apply_resolved_escalations, build_watcher_prompt,
@@ -107,6 +110,7 @@ mod publication_status;
 pub mod repair_events;
 mod reply_delivery;
 mod update_branch;
+mod verification_report;
 pub(crate) use git_enrollment::{
     auto_enroll_open_pr, verify_land_policy, verify_land_policy_for_merge,
 };
@@ -528,6 +532,56 @@ pub struct DreamsTargetSweepOutcome {
     pub unconsolidated_lessons: u64,
 }
 
+/// Summary of one declarative AST lint graduation triage pass for a target.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LintGraduationTriageSummary {
+    pub target_id: String,
+    pub clusters_found: usize,
+    pub queued_runs: Vec<String>,
+    pub deduped_existing: usize,
+    pub cooling_down_failed: usize,
+    pub exhausted_failed: usize,
+    pub skipped_cap: usize,
+    pub skipped_git_queue: bool,
+}
+
+/// Summary of one scheduled read-only test-suite weeding audit pass for a target.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TestWeedingTriageSummary {
+    pub target_id: String,
+    pub findings_found: usize,
+    pub baseline_test_count: usize,
+    pub queued_runs: Vec<String>,
+    pub deduped_existing: usize,
+    pub cooling_down_failed: usize,
+    pub exhausted_failed: usize,
+    pub skipped_cap: usize,
+    pub skipped_git_queue: bool,
+    pub skipped_no_mirror: bool,
+}
+
+/// Cooldown after a terminal lint-graduation failure before retrying the same rule.
+const LINT_GRADUATION_FAILURE_COOLDOWN_SECS: i64 = 24 * 60 * 60;
+/// Maximum automatic retries per evidence snapshot after terminal failure (3 total attempts).
+const MAX_LINT_GRADUATION_RETRIES_PER_EVIDENCE: usize = 2;
+
+fn parse_run_timestamp_unix(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = OffsetDateTime::parse(trimmed, &time::format_description::well_known::Rfc3339) {
+        return Some(dt.unix_timestamp());
+    }
+    if trimmed.len() == 19 && trimmed.as_bytes().get(10) == Some(&b' ') {
+        let normalized = format!("{}T{}Z", &trimmed[..10], &trimmed[11..]);
+        return OffsetDateTime::parse(&normalized, &time::format_description::well_known::Rfc3339)
+            .ok()
+            .map(|dt| dt.unix_timestamp());
+    }
+    None
+}
+
 struct SkillConsolidateQueueRequest<'a> {
     trigger: order_up_db::DreamTrigger,
     area: Option<&'a str>,
@@ -662,6 +716,7 @@ pub struct Controller {
     fleet: crate::fleet_learning::Cache,
     review_authority: Option<Arc<dyn buzz_intake::hosted::review::ReviewAuthority>>,
     deps: Arc<ControllerDeps>,
+    rollout_home: Arc<PathBuf>,
     tick_state: Arc<std::sync::Mutex<TickState>>,
     shutting_down: Arc<AtomicBool>,
     live_providers_cache: Arc<watch::Sender<Option<Arc<CachedProviders>>>>,
@@ -888,6 +943,13 @@ impl Controller {
         }))
     }
 
+    /// Bind a standalone server to its auto-deployer. Embedded controllers
+    /// without a user service keep isolation under their own state directory.
+    pub fn with_rollout_home(mut self, home: &Path) -> Self {
+        self.rollout_home = Arc::new(home.to_owned());
+        self
+    }
+
     pub fn new(deps: ControllerDeps) -> Self {
         let land_dry_run_github = deps.config.land_dry_run.then(|| {
             Arc::new(crate::land_dry_run::DryRunGitHub::new(
@@ -937,6 +999,7 @@ impl Controller {
             external_feedback_evaluator: None,
             fleet: Default::default(),
             review_authority: None,
+            rollout_home: Arc::new(deps.config.state.clone()),
             deps: Arc::new(deps),
             tick_state: Arc::new(std::sync::Mutex::new(TickState {
                 supervisor: StepSupervisor::unlimited(),
@@ -2724,12 +2787,20 @@ impl Controller {
             self.queue_nightly_regression_fixes(&registry, &outcomes)
                 .await;
         }
+        let deferred = outcomes
+            .iter()
+            .any(|o| matches!(o, crate::nightly::NightlyTargetRunOutcome::Deferred { .. }));
         let now_secs = self.deps.db.now().unix_timestamp();
-        let next_due = state.next_due_unix(
-            registry.targets.keys().map(String::as_str),
-            now_secs,
-            interval,
-        );
+        let next_due = if deferred {
+            const NIGHTLY_PREEMPT_RETRY_SECS: i64 = 60;
+            Some(now_secs.saturating_add(NIGHTLY_PREEMPT_RETRY_SECS.min(interval)))
+        } else {
+            state.next_due_unix(
+                registry.targets.keys().map(String::as_str),
+                now_secs,
+                interval,
+            )
+        };
         self.lock_tick_state().next_nightly_check_unix =
             next_due.or_else(|| Some(now_secs.saturating_add(interval)));
         Ok(outcomes)
@@ -2989,6 +3060,34 @@ impl Controller {
                     "order-up-controller: nightly coder friction triage failed for target"
                 );
             }
+            if let Err(err) = self
+                .triage_lint_graduation_for_target(
+                    &target_id,
+                    &registry.targets[&target_id],
+                    &dreams_cfg,
+                )
+                .await
+            {
+                tracing::warn!(
+                    target = %target_id,
+                    error = %err,
+                    "order-up-controller: scheduled lint graduation triage failed for target"
+                );
+            }
+            if let Err(err) = self
+                .triage_test_weeding_for_target(
+                    &target_id,
+                    &registry.targets[&target_id],
+                    &dreams_cfg,
+                )
+                .await
+            {
+                tracing::warn!(
+                    target = %target_id,
+                    error = %err,
+                    "order-up-controller: scheduled test-suite weeding audit failed for target"
+                );
+            }
             match self
                 .queue_skill_consolidate_for_target(SkillConsolidateQueueRequest {
                     trigger: order_up_db::DreamTrigger::Scheduled,
@@ -3136,6 +3235,542 @@ impl Controller {
             .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
         self.triage_coder_friction_for_target(target_id, profile, &profile.dreams)
             .await
+    }
+
+    /// Execute declarative AST lint graduation triage for a single enrolled target
+    /// (used by Dreams sweeps, deterministic tests, and on-demand inspection).
+    pub async fn run_lint_graduation_for_target_now(
+        &self,
+        target_id: &str,
+    ) -> Result<LintGraduationTriageSummary> {
+        Self::ensure_direct_queue_allowed()?;
+        let registry = self.deps.config.load_registry();
+        let profile = registry
+            .targets
+            .get(target_id)
+            .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
+        self.triage_lint_graduation_for_target(target_id, profile, &profile.dreams)
+            .await
+    }
+
+    /// Execute scheduled read-only test-suite weeding audit for a single enrolled
+    /// target (used by Dreams sweeps, deterministic tests, and on-demand inspection).
+    pub async fn run_test_weeding_for_target_now(
+        &self,
+        target_id: &str,
+    ) -> Result<TestWeedingTriageSummary> {
+        Self::ensure_direct_queue_allowed()?;
+        let registry = self.deps.config.load_registry();
+        let profile = registry
+            .targets
+            .get(target_id)
+            .ok_or_else(|| anyhow!("Target `{target_id}` is not enrolled in projects.toml"))?;
+        self.triage_test_weeding_for_target(target_id, profile, &profile.dreams)
+            .await
+    }
+
+    /// Run a read-only test-suite weeding audit against the target's frozen base
+    /// commit and persisted per-test runtime telemetry, queuing at most one bounded
+    /// draft `test-weeding` cleanup PR when findings surface.
+    async fn triage_test_weeding_for_target(
+        &self,
+        target_id: &str,
+        profile: &order_up_core::config::TargetProfile,
+        dreams_cfg: &order_up_core::config::TargetDreamsConfig,
+    ) -> Result<TestWeedingTriageSummary> {
+        const MAX_TEST_WEEDING_RETRIES_PER_EVIDENCE: usize = 1;
+        const TEST_WEEDING_FAILURE_COOLDOWN_SECS: i64 = 6 * 3600;
+
+        let mut summary = TestWeedingTriageSummary {
+            target_id: target_id.to_owned(),
+            ..Default::default()
+        };
+        if profile.uses_git_queue() {
+            summary.skipped_git_queue = true;
+            return Ok(summary);
+        }
+
+        let mirror = order_up_adapters::git::mirror_path(
+            &self.deps.config.state,
+            target_id,
+            &profile.repository,
+            &profile.branch,
+        );
+        let repair = mirror.with_extension("repair");
+        if !mirror.is_dir() || repair.exists() {
+            summary.skipped_no_mirror = true;
+            return Ok(summary);
+        }
+        let Ok(mirror_guard) = order_up_adapters::git::MirrorLock::try_acquire(
+            &mirror,
+            order_up_adapters::git::MirrorLockMode::Shared,
+        ) else {
+            summary.skipped_no_mirror = true;
+            return Ok(summary);
+        };
+        // Re-check under the shared lock so a mirror rebuilt or flagged for repair
+        // between the fast check and flock acquisition is never scanned.
+        if !mirror.is_dir() || repair.exists() {
+            summary.skipped_no_mirror = true;
+            return Ok(summary);
+        }
+
+        let branch_ref = format!("refs/heads/{}", profile.branch);
+        let Ok(base_rev) = self.deps.git.rev_parse(&mirror, &branch_ref).await else {
+            summary.skipped_no_mirror = true;
+            return Ok(summary);
+        };
+
+        let fallback = self.deps.config.resolve_target_manifest(profile);
+        let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
+        let policy_plan = crate::stages::plan_from_repo_with_fallback(
+            self.deps.runner.as_ref(),
+            &mirror,
+            &base_rev,
+            self.deps.config.types_dir.as_deref(),
+            fallback_ref,
+        )
+        .await?;
+
+        let opt_in =
+            dreams_cfg.test_weeding || policy_plan.test_weeding.as_ref().is_some_and(|w| w.enabled);
+        if !opt_in {
+            return Ok(summary);
+        }
+
+        let effective_policy = match policy_plan.test_weeding {
+            Some(mut p) => {
+                p.enabled = true;
+                p
+            }
+            None => order_up_policy::stages::TestWeedingPolicy {
+                enabled: true,
+                slow_ms: dreams_cfg.test_weeding_slow_ms,
+                ..order_up_policy::stages::TestWeedingPolicy::default()
+            },
+        };
+
+        let now = self.deps.db.now();
+        let now_unix = now.unix_timestamp();
+        let now_ns = now.unix_timestamp_nanos().clamp(0, i64::MAX as i128) as i64;
+        let db_timings = order_up_db::health::repo_test_case_timings(
+            self.deps.db.read_handle().readers(),
+            &profile.repository,
+            now_ns,
+            dreams_cfg.test_weeding_cooldown_days,
+            250,
+        )
+        .await
+        .unwrap_or_default();
+        let telemetry: Vec<order_up_policy::test_weeding::ObservedTestTelemetry> = db_timings
+            .into_iter()
+            .map(|t| order_up_policy::test_weeding::ObservedTestTelemetry {
+                suite: t.suite,
+                case_name: t.case_name,
+                avg_duration_ms: t.avg_duration_ms,
+                max_duration_ms: t.max_duration_ms,
+                flaky_count: t.flaky_count,
+                run_count: t.run_count,
+            })
+            .collect();
+
+        let mut report = order_up_policy::test_weeding::scan_test_weeding_in_repo(
+            self.deps.runner.as_ref(),
+            &mirror,
+            &base_rev,
+            &telemetry,
+            &effective_policy,
+        )
+        .await?;
+        drop(mirror_guard);
+        // Use the apples-to-apples per-run suite average from `test_case_results`
+        // (matching `run_test_case_duration_ms` on the PR) rather than a top-N case sum.
+        report.baseline_duration_ms = order_up_db::health::repo_baseline_test_suite_duration_ms(
+            self.deps.db.read_handle().readers(),
+            &profile.repository,
+            now_ns,
+            dreams_cfg.test_weeding_cooldown_days,
+        )
+        .await
+        .ok()
+        .flatten();
+        summary.findings_found = report.findings.len();
+        summary.baseline_test_count = report.baseline_test_count;
+        if report.findings.is_empty() {
+            return Ok(summary);
+        }
+
+        // At most one active test-weeding run per target at a time.
+        let active_runs = self.deps.db.runs_in_stages(ACTIVE_STAGES).await?;
+        if active_runs.iter().any(|r| {
+            r.target_id == target_id
+                && run_task_kind(r.task_spec.as_deref()).as_deref() == Some(TEST_WEEDING_TASK)
+        }) {
+            summary.deduped_existing += 1;
+            return Ok(summary);
+        }
+
+        // Synthetic issue is scoped per target so `prior_runs` captures both exact-snapshot
+        // dedupe and target-level post-close/post-merge cooldown across fingerprint changes.
+        let issue_uuid = test_weeding_issue_uuid(target_id);
+        let synthetic_issue_id = synthetic_trackerless_issue_id(issue_uuid);
+        let prior_runs: Vec<_> = self
+            .deps
+            .db
+            .read_handle()
+            .runs_for_issue(synthetic_issue_id)
+            .await?
+            .into_iter()
+            .filter(|r| {
+                r.target_id == target_id
+                    && run_task_kind(r.task_spec.as_deref()).as_deref() == Some(TEST_WEEDING_TASK)
+            })
+            .collect();
+
+        if prior_runs
+            .iter()
+            .any(|r| ACTIVE_STAGES.contains(&r.stage.as_str()))
+        {
+            summary.deduped_existing += 1;
+            return Ok(summary);
+        }
+
+        let cooldown_cutoff_unix = now_unix.saturating_sub(
+            i64::from(dreams_cfg.test_weeding_cooldown_days.max(1)).saturating_mul(86_400),
+        );
+        let evidence_run_ids: Vec<(Uuid, String)> = (0..=MAX_TEST_WEEDING_RETRIES_PER_EVIDENCE)
+            .map(|attempt| {
+                let id =
+                    test_weeding_retry_run_id(target_id, &report.audit_fingerprint, attempt as u32);
+                (id, id.to_string())
+            })
+            .collect();
+        let prior_ids: BTreeSet<&str> = prior_runs.iter().map(|r| r.id.as_str()).collect();
+
+        // Dedup if (a) this exact audit snapshot was already done/merged/closed, or
+        // (b) any weeding PR for this target was closed/done/merged within cooldown_days.
+        let blocked_by_completed_or_cooldown = prior_runs.iter().any(|r| {
+            matches!(r.stage.as_str(), "done" | "merged" | "closed")
+                && (evidence_run_ids.iter().any(|(_, id)| id == &r.id)
+                    || parse_run_timestamp_unix(&r.updated)
+                        .or_else(|| parse_run_timestamp_unix(&r.created))
+                        .is_some_and(|ts| ts >= cooldown_cutoff_unix))
+        });
+        if blocked_by_completed_or_cooldown {
+            summary.deduped_existing += 1;
+            return Ok(summary);
+        }
+
+        let Some((run_uuid, _)) = evidence_run_ids
+            .iter()
+            .find(|(_, id_str)| !prior_ids.contains(id_str.as_str()))
+            .cloned()
+        else {
+            summary.exhausted_failed += 1;
+            return Ok(summary);
+        };
+
+        let latest_failed_unix = prior_runs
+            .iter()
+            .filter(|r| {
+                !ACTIVE_STAGES.contains(&r.stage.as_str())
+                    && !matches!(r.stage.as_str(), "done" | "merged" | "closed")
+            })
+            .filter_map(|r| {
+                parse_run_timestamp_unix(&r.updated)
+                    .or_else(|| parse_run_timestamp_unix(&r.created))
+            })
+            .max();
+        if let Some(failed_ts) = latest_failed_unix {
+            if now_unix.saturating_sub(failed_ts) < TEST_WEEDING_FAILURE_COOLDOWN_SECS {
+                summary.cooling_down_failed += 1;
+                return Ok(summary);
+            }
+        }
+
+        let title = format!(
+            "Weed brittle/low-signal tests ({} audit finding(s))",
+            report.findings.len()
+        );
+        let instructions = report.render_cleanup_instructions(target_id, &effective_policy);
+        let task_spec = serde_json::to_string(&json!({
+            "inputs": {
+                "kind": TEST_WEEDING_TASK,
+                "target_id": target_id,
+                "audit_fingerprint": report.audit_fingerprint,
+                "baseline_test_count": report.baseline_test_count,
+                "baseline_duration_ms": report.baseline_duration_ms,
+                "findings_count": report.findings.len(),
+                "max_removed_tests_per_pr": effective_policy.max_removed_tests_per_pr,
+                "require_mutation_non_regression": effective_policy.require_mutation_non_regression,
+                "require_crap_non_regression": effective_policy.require_crap_non_regression,
+                "category_counts": report.category_counts,
+            }
+        }))?;
+        let ids = TrackerlessIds {
+            prefix: "WEED",
+            run: run_uuid,
+            issue: issue_uuid,
+        };
+        match self
+            .enqueue_trackerless_run(
+                target_id,
+                title,
+                instructions,
+                None,
+                ids,
+                Some("upkeep".to_owned()),
+                Some(task_spec),
+                format!(
+                    "Queued scheduled test-suite weeding audit draft PR for `{target_id}` ({} finding(s), {} baseline tests).",
+                    report.findings.len(),
+                    report.baseline_test_count
+                ),
+            )
+            .await
+        {
+            Ok((outcome, _)) => {
+                summary.queued_runs.push(outcome.run_id);
+            }
+            Err(err)
+                if matches!(
+                    err.downcast_ref::<OrderWriteError>(),
+                    Some(OrderWriteError::Domain(OrderUpError::Conflict(_)))
+                ) =>
+            {
+                summary.deduped_existing += 1;
+            }
+            Err(err) => return Err(err),
+        }
+
+        Ok(summary)
+    }
+
+    /// Surface corroborated `deterministic_check_candidate` lesson clusters for
+    /// one target into bounded draft `lint-graduation` upkeep runs with
+    /// deduplication and age decay.
+    async fn triage_lint_graduation_for_target(
+        &self,
+        target_id: &str,
+        profile: &order_up_core::config::TargetProfile,
+        dreams_cfg: &order_up_core::config::TargetDreamsConfig,
+    ) -> Result<LintGraduationTriageSummary> {
+        let mut summary = LintGraduationTriageSummary {
+            target_id: target_id.to_owned(),
+            ..Default::default()
+        };
+        if !dreams_cfg.lint_graduation {
+            return Ok(summary);
+        }
+        if profile.uses_git_queue() {
+            summary.skipped_git_queue = true;
+            return Ok(summary);
+        }
+
+        let now = self.deps.db.now();
+        let lessons = self
+            .deps
+            .db
+            .read_handle()
+            .promotion_lessons(Some(target_id), now)
+            .await?;
+        let clusters = lint_graduation_clusters(
+            &lessons,
+            now.unix_timestamp(),
+            dreams_cfg.lint_graduation_decay_days,
+        );
+        summary.clusters_found = clusters.len();
+        if clusters.is_empty() {
+            return Ok(summary);
+        }
+
+        let active_runs = self.deps.db.runs_in_stages(ACTIVE_STAGES).await?;
+        let active_rule_refs: BTreeSet<String> = active_runs
+            .into_iter()
+            .filter(|r| r.target_id == target_id)
+            .filter_map(|r| lint_graduation_rule_ref(r.task_spec.as_deref()))
+            .collect();
+
+        let cap = dreams_cfg.lint_graduation_max_per_sweep;
+        let now_unix = now.unix_timestamp();
+        let decay_cutoff_unix = now_unix.saturating_sub(
+            i64::from(dreams_cfg.lint_graduation_decay_days.max(1)).saturating_mul(86_400),
+        );
+        let mut dispatched = 0u32;
+
+        for cluster in &clusters {
+            let rule_ref = cluster.rule_ref;
+            if active_rule_refs.contains(rule_ref) {
+                summary.deduped_existing += 1;
+                continue;
+            }
+            let rule_id = cluster.rule_id();
+            let synthetic_issue_id = synthetic_trackerless_issue_id(rule_id);
+            let prior_runs: Vec<_> = self
+                .deps
+                .db
+                .read_handle()
+                .runs_for_issue(synthetic_issue_id)
+                .await?
+                .into_iter()
+                .filter(|r| {
+                    r.target_id == target_id
+                        && run_task_kind(r.task_spec.as_deref()).as_deref()
+                            == Some(LINT_GRADUATION_TASK)
+                })
+                .collect();
+
+            let evidence_run_ids: Vec<(Uuid, String)> = (0
+                ..=MAX_LINT_GRADUATION_RETRIES_PER_EVIDENCE)
+                .map(|attempt| {
+                    let id = cluster.retry_run_id(attempt as u32);
+                    (id, id.to_string())
+                })
+                .collect();
+            let prior_ids: BTreeSet<&str> = prior_runs.iter().map(|r| r.id.as_str()).collect();
+
+            if prior_runs.iter().any(|r| {
+                ACTIVE_STAGES.contains(&r.stage.as_str())
+                    || matches!(r.stage.as_str(), "done" | "merged")
+            }) {
+                summary.deduped_existing += 1;
+                continue;
+            }
+
+            // Respect an explicit human close on a draft PR for this evidence snapshot or
+            // within the active decay window so closed proposals are not re-opened immediately.
+            let has_active_closed = prior_runs.iter().any(|r| {
+                r.stage == "closed"
+                    && (evidence_run_ids.iter().any(|(_, id)| id == &r.id)
+                        || parse_run_timestamp_unix(&r.updated)
+                            .or_else(|| parse_run_timestamp_unix(&r.created))
+                            .is_some_and(|ts| ts >= decay_cutoff_unix))
+            });
+            if has_active_closed {
+                summary.deduped_existing += 1;
+                continue;
+            }
+
+            let Some((run_uuid, _)) = evidence_run_ids
+                .iter()
+                .find(|(_, id_str)| !prior_ids.contains(id_str.as_str()))
+                .cloned()
+            else {
+                tracing::warn!(
+                    target = %target_id,
+                    rule_ref = %rule_ref,
+                    prior_attempts = evidence_run_ids.len(),
+                    "order-up-controller: lint-graduation retries exhausted for current evidence snapshot"
+                );
+                summary.exhausted_failed += 1;
+                continue;
+            };
+
+            let latest_failed_unix = prior_runs
+                .iter()
+                .filter(|r| {
+                    !ACTIVE_STAGES.contains(&r.stage.as_str())
+                        && !matches!(r.stage.as_str(), "done" | "merged" | "closed")
+                })
+                .filter_map(|r| {
+                    parse_run_timestamp_unix(&r.updated)
+                        .or_else(|| parse_run_timestamp_unix(&r.created))
+                })
+                .max();
+            if let Some(failed_ts) = latest_failed_unix {
+                if now_unix.saturating_sub(failed_ts) < LINT_GRADUATION_FAILURE_COOLDOWN_SECS {
+                    tracing::info!(
+                        target = %target_id,
+                        rule_ref = %rule_ref,
+                        "order-up-controller: lint-graduation rule in terminal-failure cooldown"
+                    );
+                    summary.cooling_down_failed += 1;
+                    continue;
+                }
+            }
+
+            if dispatched >= cap {
+                summary.skipped_cap += 1;
+                continue;
+            }
+
+            let lesson_ids: Vec<&str> = cluster.examples.iter().map(|l| l.id.as_str()).collect();
+            let title = format!("Graduate recurring lint check (`{rule_ref}`)");
+            let instructions = cluster.instructions();
+            let task_spec = serde_json::to_string(&json!({
+                "inputs": {
+                    "kind": LINT_GRADUATION_TASK,
+                    "target_id": target_id,
+                    "rule_ref": rule_ref,
+                    "lesson_ids": lesson_ids,
+                    "distinct_runs": cluster.distinct_runs,
+                }
+            }))?;
+            let ids = TrackerlessIds {
+                prefix: "LINT",
+                run: run_uuid,
+                issue: rule_id,
+            };
+            match self
+                .enqueue_trackerless_run(
+                    target_id,
+                    title,
+                    instructions,
+                    None,
+                    ids,
+                    Some("upkeep".to_owned()),
+                    Some(task_spec),
+                    format!(
+                        "Queued declarative lint graduation draft PR for `{target_id}` (`{rule_ref}` across {} runs).",
+                        cluster.distinct_runs
+                    ),
+                )
+                .await
+            {
+                Ok((outcome, _)) => {
+                    summary.queued_runs.push(outcome.run_id);
+                    dispatched += 1;
+                }
+                Err(err)
+                    if matches!(
+                        err.downcast_ref::<OrderWriteError>(),
+                        Some(OrderWriteError::Domain(OrderUpError::Conflict(_)))
+                    ) =>
+                {
+                    summary.deduped_existing += 1;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(summary)
+    }
+
+    /// Evaluate a failing `post-staging-deploy` observation for `target_id` and,
+    /// when opted in (`profile.post_staging_revert.enabled`), open a clean **draft**
+    /// revert PR linked to the failing receipt, runtime trace diff, and screenshots.
+    pub async fn handle_post_staging_failure(
+        &self,
+        target_id: &str,
+        ctx: crate::post_staging_revert::PostStagingFailureContext,
+    ) -> Result<crate::post_staging_revert::PostStagingRevertOutcome> {
+        let reg = self.deps.config.load_registry();
+        let profile = reg
+            .targets
+            .get(target_id)
+            .ok_or_else(|| anyhow!("unknown target `{target_id}`"))?;
+        crate::post_staging_revert::maybe_open_post_staging_draft_revert(
+            &self.deps.config,
+            &self.deps.db,
+            &self.deps.git,
+            self.deps.github.as_ref(),
+            &self.deps.runner,
+            self.deps.enforce_signing,
+            target_id,
+            profile,
+            &ctx,
+        )
+        .await
     }
 
     /// Prune expired uncorroborated coder friction complaints and triage corroborated
@@ -3639,6 +4274,7 @@ impl Controller {
                     "branch": t.branch,
                     "head": t.head,
                     "log_path": t.log_path,
+                    "result_path": verification_report::path(&self.deps.config.state, &t.job_id),
                     "started_at": t.started_at,
                     "status": "running",
                 })
@@ -4798,15 +5434,20 @@ impl Controller {
             return Ok(crate::scorers::QualityScorerSweepReport::default());
         }
         let cfg_for_reg = self.deps.config.clone();
-        let registry = tokio::task::spawn_blocking(move || cfg_for_reg.try_load_registry())
-            .await
-            .map_err(|err| anyhow!("load registry task panicked: {err}"))??;
-        crate::scorers::run_quality_scorer_sweep(
+        let (registry, agent_policy) = tokio::task::spawn_blocking(move || {
+            let registry = cfg_for_reg.try_load_registry()?;
+            let agent_policy = cfg_for_reg.load_agent_policy();
+            Ok::<_, anyhow::Error>((registry, agent_policy))
+        })
+        .await
+        .map_err(|err| anyhow!("load registry task panicked: {err}"))??;
+        crate::scorers::run_quality_scorer_sweep_with_policy(
             &self.deps.db,
             self.deps.paseo.as_ref(),
             &registry,
             &self.deps.config.state,
             cancel,
+            &agent_policy,
         )
         .await
     }
@@ -6373,16 +7014,44 @@ impl Controller {
     /// without blocking on Lific or fresh Paseo model-catalog subprocesses.
     pub async fn providers_snapshot(&self, refresh: bool) -> Value {
         let policy = self.deps.config.load_agent_policy();
-        let stored_agents = self.deps.db.setting_value("agents").await.ok().flatten();
-        let prefs = policy.effective_preferences(stored_agents.as_ref());
+        let stored_agents = self
+            .deps
+            .db
+            .setting_typed(&order_up_core::settings::AGENTS)
+            .await;
+        let prefs = policy
+            .effective_preferences_typed(stored_agents.as_ref().ok().and_then(Option::as_ref));
         let agents = self
             .enriched_agents_json_with_mode(&policy, &prefs, refresh, refresh)
             .await;
         // Reuse the provider list just cached above while refreshing Paseo usage when asked.
         let conn_snap = self.build_connections_snapshot(false, refresh).await;
         let health = self.health().await;
+        // The worker policy omits unenrolled providers and marks policy entries
+        // as isolated. Neither tells an interactive client that a meter is clear.
+        let mut interactive_cooldowns = BTreeMap::new();
+        let now = self.deps.db.now().unix_timestamp() as f64;
+        if let (ProviderHostMode::LocalBuilder, Ok(stored)) = (conn_snap.host_mode, stored_agents) {
+            for provider in ["codex", "claude"] {
+                let key = order_up_core::settings::provider_cooldown_key(provider);
+                let status = if stored
+                    .as_ref()
+                    .is_some_and(|s| s.disabled.iter().any(|p| p == provider))
+                {
+                    "disabled"
+                } else {
+                    match self.deps.db.setting_typed(&key).await {
+                        Ok(Some(cooldown)) if cooldown.is_active_at(now) => "active",
+                        Ok(_) => "clear",
+                        Err(_) => "unknown",
+                    }
+                };
+                interactive_cooldowns.insert(provider, status);
+            }
+        }
         json!({
             "observed_at": conn_snap.observed_at,
+            "interactive_cooldowns": interactive_cooldowns,
             "read_only": false,
             "host_mode": conn_snap.host_mode,
             "usage_stale": conn_snap.usage_stale,
@@ -7171,6 +7840,15 @@ impl Controller {
                         )
                     })?
                     .to_owned();
+                let policy = self.deps.config.load_agent_policy_for_target(&target_id);
+                if let Err(err) = crate::benchmark::runner::validate_suite_data_tier(
+                    &suite.spec.defaults,
+                    &suite.spec.profiles,
+                    &policy,
+                    &target_id,
+                ) {
+                    return Err(order_up_core::OrderUpError::InvalidInput(err.to_string()));
+                }
                 let configured_repo = self
                     .deps
                     .config
@@ -10135,6 +10813,9 @@ impl Controller {
             bail!("PR #{pr_number} is missing head branch or head commit OID");
         }
 
+        // No filesystem calls under the scheduler mutex. Resolve the result
+        // only after deduplication, before superseding an existing check.
+        let admission = RolloutGuard::verification(&self.rollout_home);
         let key = (target_id.clone(), pr_number, info.head_ref_oid.clone());
         let mut st = self.lock_tick_state();
         st.pr_verify_tasks.retain(|_, t| !t.handle.is_finished());
@@ -10149,6 +10830,7 @@ impl Controller {
                 "branch": existing.branch,
                 "head": existing.head,
                 "log_path": existing.log_path,
+                "result_path": verification_report::path(&self.deps.config.state, &existing.job_id),
                 "message": format!(
                     "Verification already running for {}#{} ({}).",
                     existing.repository,
@@ -10157,6 +10839,13 @@ impl Controller {
                 ),
             }));
         }
+        ensure!(
+            !self.is_shutting_down(),
+            "Controller is shutting down. Retry verification after restart."
+        );
+        let guard = admission
+            .context("Cannot establish standalone PR verification admission")?
+            .context("Controller switchover in progress. Retry verification after rollout.")?;
         // Cancel any superseded in-flight verification on an older head of the same PR.
         let superseded_keys: Vec<(String, u64, String)> = st
             .pr_verify_tasks
@@ -10189,7 +10878,12 @@ impl Controller {
         let started_at = format_utc_seconds(self.deps.db.now());
         let cancel = CancellationToken::new();
 
-        let deps = self.land_queue_deps();
+        let guard = Arc::new(guard);
+        let mut deps = self.land_queue_deps();
+        // Bind only this job's runner. Detached teardown can outlive reporting.
+        if let Some(bound) = deps.verifier.with_rollout_guard(Arc::clone(&guard)) {
+            deps.verifier = bound;
+        }
         let target_id_c = target_id.clone();
         let profile_c = profile.clone();
         let branch_c = info.head_ref_name.clone();
@@ -10198,6 +10892,9 @@ impl Controller {
         let cancel_c = cancel.clone();
         let job_id_c = job_id.clone();
         let handle = tokio::spawn(async move {
+            // The live task map drops superseded heads before cleanup completes.
+            // The task owns admission until all terminal side effects finish.
+            let _guard = guard;
             sandbox_status(
                 &deps.config,
                 deps.github.as_ref(),
@@ -10244,6 +10941,11 @@ impl Controller {
                     status,
                 )
                 .await;
+            }
+            if let Err(error) =
+                verification_report::record(&deps.config.state, &job_id_c, &head_c, &result)
+            {
+                tracing::warn!(job_id = %job_id_c, %error, "could not record standalone verification outcome");
             }
             match result {
                 Ok(PrVerifyOutcome::AlreadyVerified {
@@ -10336,6 +11038,7 @@ impl Controller {
             "branch": info.head_ref_name,
             "head": info.head_ref_oid,
             "log_path": log_path_str,
+            "result_path": verification_report::path(&self.deps.config.state, &job_id),
             "message": format!(
                 "Verification started for {}#{} ({short_head}); receipt will be recorded on pass. Log: {log_path_str}",
                 profile.repository, pr_number
@@ -10437,7 +11140,7 @@ impl Controller {
             .flatten()
             .and_then(|v| v.get("enabled").and_then(Value::as_bool))
             .unwrap_or(false);
-        let policy = self.deps.config.load_agent_policy();
+        let policy = self.deps.config.load_agent_policy_for_all_targets();
         let stored_agents = self.deps.db.setting_value("agents").await.ok().flatten();
         let prefs = policy.effective_preferences(stored_agents.as_ref());
         let (_paseo_ok, live_providers) = self.live_paseo_providers(false).await;
@@ -11391,7 +12094,10 @@ impl Controller {
             .run_by_id(&req.run_id)
             .await?
             .ok_or_else(|| anyhow!("Unknown run `{}`", req.run_id))?;
-        let policy = self.deps.config.load_agent_policy();
+        let policy = self
+            .deps
+            .config
+            .load_agent_policy_for_target(&run.target_id);
         let (_, providers) = self.live_paseo_providers(false).await;
         let available: BTreeSet<String> = providers
             .iter()

@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{AdapterError, AdapterResult};
 use crate::github::{CommitChecksReport, GitHub};
 use order_up_core::config::{ActionsCheckGate, RequiredActionsChecks};
+use order_up_gate::rollout::RolloutGuard;
 
 mod sandbox;
 pub use sandbox::{
@@ -37,6 +38,11 @@ pub const MAX_CONTROL_RECORD_BYTES: usize = 4096;
 /// Maximum byte size accepted for a local `regression-proof` control record
 /// carrying bounded `spanshot` runtime trace evidence (`<= 96 KiB` plus control envelope).
 pub const MAX_REGRESSION_TRACE_CONTROL_RECORD_BYTES: usize = 128 * 1024;
+
+/// Maximum byte size accepted for a verifier control record carrying bounded
+/// visual browser QA screenshots.
+pub const MAX_BROWSER_VISUAL_CONTROL_RECORD_BYTES: usize =
+    order_up_core::visual_qa::MAX_BROWSER_VISUAL_CONTROL_RECORD_BYTES;
 
 /// Maximum retained UTF-8 byte length of the sanitized diagnostic tail.
 pub const MAX_DIAGNOSTIC_TAIL_BYTES: usize = 12 * 1024;
@@ -570,6 +576,7 @@ pub enum VerifierPhase {
     Verification,
     RegressionProof,
     BootstrapVerify,
+    LintProof,
     Scheduled,
     PreRelease,
     PostStagingDeploy,
@@ -588,6 +595,7 @@ impl VerifierPhase {
             Self::Verification => "verification",
             Self::RegressionProof => "regression-proof",
             Self::BootstrapVerify => "bootstrap-verify",
+            Self::LintProof => "lint-proof",
             Self::Scheduled => "scheduled",
             Self::PreRelease => "pre-release",
             Self::PostStagingDeploy => "post-staging-deploy",
@@ -606,6 +614,7 @@ impl VerifierPhase {
             "verification" => Some(Self::Verification),
             "regression-proof" => Some(Self::RegressionProof),
             "bootstrap-verify" => Some(Self::BootstrapVerify),
+            "lint-proof" => Some(Self::LintProof),
             "scheduled" => Some(Self::Scheduled),
             "pre-release" => Some(Self::PreRelease),
             "post-staging-deploy" => Some(Self::PostStagingDeploy),
@@ -817,6 +826,23 @@ pub struct BootstrapVerifyEvidence {
     pub pillars: Vec<String>,
 }
 
+/// Validated declarative AST lint graduation evidence returned by `phase = "lint-proof"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LintProofEvidence {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clippy_disallowed_added: Vec<String>,
+    #[serde(default)]
+    pub ast_grep_tests_passed: bool,
+    #[serde(default)]
+    pub base_scan_clean: bool,
+}
+
 /// Validated evidence returned by a structured verifier execution.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerificationEvidence {
@@ -831,6 +857,14 @@ pub struct VerificationEvidence {
     pub browser_error: Option<String>,
     pub browser: Option<BTreeMap<String, i64>>,
     pub browser_checkout: Option<String>,
+    /// Bounded visual screenshots returned by the verifier; stripped into
+    /// `browser_visual_artifacts` before persisting `verifier_results` JSON.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browser_visual: Vec<order_up_core::visual_qa::BrowserVisualArtifactPayload>,
+    /// Sanitized metadata references persisted in `verifier_results` JSON and
+    /// surfaced in PR evidence and Paseo run cards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub browser_visual_refs: Vec<order_up_core::visual_qa::BrowserVisualArtifactRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped_stages: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -841,6 +875,8 @@ pub struct VerificationEvidence {
     pub regression_proof: Option<RegressionProofEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap_verify: Option<BootstrapVerifyEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lint_proof: Option<LintProofEvidence>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub acceptance_tests: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1258,6 +1294,62 @@ impl RawBootstrapVerify {
     }
 }
 
+/// Unvalidated declarative AST lint graduation proof nested inside [`RawControlRecord::lint_proof`].
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawLintProof {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_files: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_files: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clippy_disallowed_added: Option<Vec<String>>,
+    #[serde(default)]
+    pub ast_grep_tests_passed: bool,
+    #[serde(default)]
+    pub base_scan_clean: bool,
+}
+
+impl RawLintProof {
+    fn validate(
+        self,
+        request: &VerifierRequest,
+        exit_code: i32,
+    ) -> AdapterResult<LintProofEvidence> {
+        let err = "Invalid lint_proof in verifier result";
+        if exit_code != 0 || request.phase != VerifierPhase::LintProof {
+            return Err(AdapterError::malformed(err));
+        }
+        let rule_ids = validate_bounded_strings(self.rule_ids, 64, 256, err)?;
+        let rule_files = validate_bounded_strings(self.rule_files, 64, 512, err)?;
+        let test_files = validate_bounded_strings(self.test_files, 64, 512, err)?;
+        let clippy_disallowed_added =
+            validate_bounded_strings(self.clippy_disallowed_added, 64, 512, err)?;
+        if rule_ids.is_empty() && clippy_disallowed_added.is_empty() {
+            return Err(AdapterError::malformed(err));
+        }
+        let has_ast_grep = !rule_ids.is_empty() || !rule_files.is_empty() || !test_files.is_empty();
+        if has_ast_grep
+            && (rule_ids.is_empty()
+                || rule_files.is_empty()
+                || test_files.is_empty()
+                || !self.ast_grep_tests_passed
+                || !self.base_scan_clean)
+        {
+            return Err(AdapterError::malformed(err));
+        }
+        Ok(LintProofEvidence {
+            rule_ids,
+            rule_files,
+            test_files,
+            clippy_disallowed_added,
+            ast_grep_tests_passed: self.ast_grep_tests_passed,
+            base_scan_clean: self.base_scan_clean,
+        })
+    }
+}
+
 struct BrowserInfraFailure {
     kind: BrowserErrorKind,
 }
@@ -1404,6 +1496,12 @@ struct WireControlRecord {
         deserialize_with = "deserialize_non_null_if_present"
     )]
     browser_checkout: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_if_present"
+    )]
+    browser_visual: Option<Vec<order_up_core::visual_qa::BrowserVisualArtifactPayload>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     skipped_stages: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1422,6 +1520,12 @@ struct WireControlRecord {
         deserialize_with = "deserialize_non_null_if_present"
     )]
     bootstrap_verify: Option<RawBootstrapVerify>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_non_null_if_present"
+    )]
+    lint_proof: Option<RawLintProof>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acceptance_tests: Option<BTreeMap<String, AcceptanceTestOutcome>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1637,6 +1741,64 @@ impl WireControlRecord {
         )?
         .into_parts();
 
+        let browser_visual = match self.browser_visual {
+            None => Vec::new(),
+            Some(items) => {
+                let (Some(expected_browser), Some(observed_map)) =
+                    (request.browser.as_ref(), browser.as_ref())
+                else {
+                    return Err(AdapterError::malformed(
+                        "Unexpected browser_visual in verifier result",
+                    ));
+                };
+                if browser_error.is_some() {
+                    return Err(AdapterError::malformed(
+                        "Unexpected browser_visual alongside browser_error",
+                    ));
+                }
+                order_up_core::visual_qa::validate_visual_payloads(
+                    &items,
+                    &expected_browser.criteria_max_steps,
+                )
+                .map_err(|reason| {
+                    AdapterError::malformed(format!(
+                        "Invalid browser_visual in verifier result: {reason}"
+                    ))
+                })?;
+                for item in &items {
+                    let Some(&obs_step) = observed_map.get(&item.criterion) else {
+                        return Err(AdapterError::malformed(
+                            "Invalid browser_visual criterion missing from observations",
+                        ));
+                    };
+                    let expected_outcome = if obs_step == 0 {
+                        order_up_core::visual_qa::VisualArtifactOutcome::Pass
+                    } else {
+                        order_up_core::visual_qa::VisualArtifactOutcome::Fail
+                    };
+                    if item.outcome != expected_outcome {
+                        return Err(AdapterError::malformed(
+                            "Invalid browser_visual outcome mismatch",
+                        ));
+                    }
+                    let valid_kind = match (obs_step == 0, item.kind) {
+                        (true, order_up_core::visual_qa::VisualArtifactKind::Failure) => false,
+                        (false, order_up_core::visual_qa::VisualArtifactKind::Final) => false,
+                        (false, order_up_core::visual_qa::VisualArtifactKind::Failure) => {
+                            item.step as i64 == obs_step
+                        }
+                        _ => true,
+                    };
+                    if !valid_kind {
+                        return Err(AdapterError::malformed(
+                            "Invalid browser_visual kind/step mismatch for criterion outcome",
+                        ));
+                    }
+                }
+                items
+            }
+        };
+
         let skipped_stages = validate_bounded_strings(
             self.skipped_stages,
             32,
@@ -1685,6 +1847,16 @@ impl WireControlRecord {
             None if request.phase == VerifierPhase::BootstrapVerify && exit_code == 0 => {
                 return Err(AdapterError::malformed(
                     "Missing bootstrap_verify in verifier result",
+                ));
+            }
+            None => None,
+        };
+
+        let lint_proof = match self.lint_proof {
+            Some(lp) => Some(lp.validate(request, exit_code)?),
+            None if request.phase == VerifierPhase::LintProof && exit_code == 0 => {
+                return Err(AdapterError::malformed(
+                    "Missing lint_proof in verifier result",
                 ));
             }
             None => None,
@@ -1801,11 +1973,14 @@ impl WireControlRecord {
             browser_error,
             browser,
             browser_checkout,
+            browser_visual,
+            browser_visual_refs: Vec::new(),
             skipped_stages,
             phase_durations_ms,
             skipped_phases,
             regression_proof,
             bootstrap_verify,
+            lint_proof,
             acceptance_tests,
             artifact_sha256,
             timings_ms,
@@ -1863,6 +2038,8 @@ fn parse_requested_acceptance_tests(request: &VerifierRequest) -> AdapterResult<
 fn control_record_limit(request: &VerifierRequest) -> usize {
     if request.phase == VerifierPhase::RegressionProof {
         MAX_REGRESSION_TRACE_CONTROL_RECORD_BYTES
+    } else if request.browser.is_some() {
+        MAX_BROWSER_VISUAL_CONTROL_RECORD_BYTES
     } else {
         MAX_CONTROL_RECORD_BYTES
     }
@@ -1893,6 +2070,12 @@ pub(crate) fn parse_control_record_without_log(
 /// Async trait abstracting privileged `order-up-expo` execution.
 #[async_trait]
 pub trait Verifier: Send + Sync {
+    /// Runners that can leave local cleanup behind must bind it to this PR's
+    /// admission. Other runners finish under the controller task's own guard.
+    fn with_rollout_guard(&self, _guard: Arc<RolloutGuard>) -> Option<Arc<dyn Verifier>> {
+        None
+    }
+
     /// Reconcile owner receipts after a restart or a failed cleanup.
     async fn reconcile(&self) -> AdapterResult<()> {
         Ok(())
@@ -1914,11 +2097,25 @@ pub trait Verifier: Send + Sync {
     ) -> AdapterResult<VerificationOutcome>;
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone)]
+struct TestVerifierGateConfig {
+    home: PathBuf,
+    owner: String,
+    memory_limit_gb: Option<usize>,
+    host: Option<order_up_gate::slots::HostMemory>,
+    policy_path: Option<PathBuf>,
+    poll_interval: Duration,
+}
+
 /// Production verifier runner invoking `/run/wrappers/bin/sudo -k -n -u order-up-expo <verifier>`
 /// (or a custom argv in tests).
 #[derive(Debug, Clone)]
 pub struct KitchenCheckRunner {
     command: VerifierCommand,
+    rollout: Option<Arc<RolloutGuard>>,
+    #[cfg(test)]
+    test_gate: Option<TestVerifierGateConfig>,
 }
 
 impl KitchenCheckRunner {
@@ -1932,6 +2129,9 @@ impl KitchenCheckRunner {
         command.resolve()?;
         Ok(Self {
             command: VerifierCommand::SystemLink(command),
+            rollout: None,
+            #[cfg(test)]
+            test_gate: None,
         })
     }
 
@@ -1941,7 +2141,20 @@ impl KitchenCheckRunner {
         }
         Ok(Self {
             command: VerifierCommand::Explicit(argv),
+            rollout: None,
+            #[cfg(test)]
+            test_gate: None,
         })
+    }
+
+    #[cfg(test)]
+    fn with_argv_and_test_gate(
+        argv: Vec<String>,
+        gate: TestVerifierGateConfig,
+    ) -> AdapterResult<Self> {
+        let mut runner = Self::with_argv(argv)?;
+        runner.test_gate = Some(gate);
+        Ok(runner)
     }
 
     /// The argv the next probe or run would use.
@@ -1973,6 +2186,7 @@ enum VerifierGateOutcome {
     Finished(VerifierGateFinished),
     TimedOut(VerifierGateTimedOut),
     Cancelled,
+    Bumped,
 }
 
 const VERIFIER_SIGTERM_GRACE: Duration = Duration::from_secs(15);
@@ -2184,8 +2398,15 @@ fn stop_transient_verifier_unit_sync(transient: &TransientVerifierUnit) -> bool 
         && is_cgroup_drained(&transient.cgroup_dir)
 }
 
+/// Move both claims together, including when a supervisor outlives its task.
+/// Drop the pool claim first so a switch cannot interrupt its release.
+struct VerifierClaims {
+    _pool: order_up_gate::slots::GateBudgetGuard,
+    rollout: Option<Arc<RolloutGuard>>,
+}
+
 fn run_drain_supervisor_sync(
-    budget: order_up_gate::slots::GateBudgetGuard,
+    budget: VerifierClaims,
     transient: TransientVerifierUnit,
     poll_interval: Duration,
 ) {
@@ -2207,7 +2428,7 @@ fn run_abandonment_supervisor_sync(
     mut child: tokio::process::Child,
     pid: Option<u32>,
     transient: Option<TransientVerifierUnit>,
-    budget: order_up_gate::slots::GateBudgetGuard,
+    budget: VerifierClaims,
     poll_interval: Duration,
 ) {
     let wait_poll = poll_interval.min(Duration::from_millis(25));
@@ -2257,7 +2478,7 @@ fn run_abandonment_supervisor_sync(
 /// runtime shutdown) until the transient unit is confirmed inactive/unloaded
 /// and its cgroup is drained.
 fn spawn_drain_supervisor(
-    budget: order_up_gate::slots::GateBudgetGuard,
+    budget: VerifierClaims,
     transient: TransientVerifierUnit,
     poll_interval: Duration,
 ) {
@@ -2275,7 +2496,7 @@ fn spawn_abandonment_supervisor(
     child: tokio::process::Child,
     pid: Option<u32>,
     transient: Option<TransientVerifierUnit>,
-    budget: order_up_gate::slots::GateBudgetGuard,
+    budget: VerifierClaims,
     poll_interval: Duration,
 ) {
     std::thread::spawn(move || {
@@ -2288,21 +2509,120 @@ fn spawn_abandonment_supervisor(
 /// verifier cgroup is confirmed drained and inactive (retaining ownership in a
 /// background drain supervisor if teardown fails or the future is abandoned).
 struct VerifierGateLease {
-    budget: Option<order_up_gate::slots::GateBudgetGuard>,
+    budget: Option<VerifierClaims>,
     home: PathBuf,
     owner: String,
     started_at: Instant,
     limit_s: u64,
     /// Enforced unit `MemoryMax` ceiling (GiB), distinct from the admission reservation.
     memory_limit_gb: Option<usize>,
+    /// Optional `pool/bump-<owner>.json` marker watched when this lease is bumpable.
+    bump_marker: Option<PathBuf>,
     drain_target: Option<TransientVerifierUnit>,
     drain_poll_interval: Duration,
     terminal_recorded: bool,
 }
 
+enum BumpMarkerProbe {
+    Absent,
+    Present(String),
+    IoError(std::io::Error),
+}
+
+fn probe_and_remove_bump_marker(marker: &Path) -> BumpMarkerProbe {
+    let meta = match std::fs::symlink_metadata(marker) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return BumpMarkerProbe::Absent;
+        }
+        Err(err) => return BumpMarkerProbe::IoError(err),
+    };
+    if !meta.file_type().is_file() {
+        return BumpMarkerProbe::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "lab-gate bump marker `{}` is not a regular file",
+                marker.display()
+            ),
+        ));
+    }
+    let raw = match std::fs::read_to_string(marker) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return BumpMarkerProbe::Absent;
+        }
+        Err(err) => return BumpMarkerProbe::IoError(err),
+    };
+    let parsed = match serde_json::from_str::<order_up_gate::slots::BumpMarker>(&raw) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return BumpMarkerProbe::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "malformed lab-gate bump marker `{}`: {err}",
+                    marker.display()
+                ),
+            ));
+        }
+    };
+    let _ = std::fs::remove_file(marker);
+    let reason = match parsed {
+        order_up_gate::slots::BumpMarker {
+            by: Some(by),
+            project: Some(project),
+            ..
+        } => format!("yielded to {by} ({project})"),
+        order_up_gate::slots::BumpMarker { by: Some(by), .. } => format!("yielded to {by}"),
+        order_up_gate::slots::BumpMarker {
+            project: Some(project),
+            ..
+        } => format!("yielded to higher-priority work ({project})"),
+        _ => "yielded to higher-priority lab-gate work".to_string(),
+    };
+    BumpMarkerProbe::Present(reason)
+}
+
+async fn wait_for_bump_marker(marker: Option<PathBuf>, poll_interval: Duration) {
+    let Some(marker) = marker else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    let interval = poll_interval
+        .min(Duration::from_millis(250))
+        .max(Duration::from_millis(10));
+    loop {
+        match std::fs::symlink_metadata(&marker) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            // Wake on both marker arrival and non-NotFound I/O errors so the caller
+            // inspects and surfaces read/metadata failures distinctly.
+            Ok(_) | Err(_) => return,
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
 impl VerifierGateLease {
+    fn retain_rollout(&mut self, guard: Arc<RolloutGuard>) -> AdapterResult<()> {
+        let claims = self.budget.as_mut().ok_or_else(|| {
+            AdapterError::unavailable("verifier lease no longer owns its pool claim")
+        })?;
+        claims.rollout = Some(guard);
+        Ok(())
+    }
+
     fn attach_drain_target(&mut self, transient: TransientVerifierUnit) {
         self.drain_target = Some(transient);
+    }
+
+    fn bump_marker_path(&self) -> Option<PathBuf> {
+        self.bump_marker.clone()
+    }
+
+    fn probe_bump_marker(&self) -> BumpMarkerProbe {
+        match self.bump_marker.as_deref() {
+            Some(marker) => probe_and_remove_bump_marker(marker),
+            None => BumpMarkerProbe::Absent,
+        }
     }
 
     fn record_terminal(&mut self, outcome: VerifierGateOutcome) {
@@ -2356,6 +2676,9 @@ impl VerifierGateLease {
                     during: Some(order_up_gate::history::GateLifecyclePhase::Running),
                 },
             ),
+            VerifierGateOutcome::Bumped => order_up_gate::history::GateHistoryEvent::Bumped(
+                order_up_gate::history::BumpedEvent {},
+            ),
         };
         order_up_gate::history::record(&self.home, &self.owner, event);
     }
@@ -2374,11 +2697,9 @@ impl VerifierGateLease {
         }
     }
 
-    /// Record `Cancelled` and take ownership of the underlying `GateBudgetGuard`
+    /// Record `Cancelled` and take ownership of both claims
     /// and poll interval for handoff to [`spawn_abandonment_supervisor`].
-    fn take_budget_on_abandonment(
-        &mut self,
-    ) -> Option<(order_up_gate::slots::GateBudgetGuard, Duration)> {
+    fn take_budget_on_abandonment(&mut self) -> Option<(VerifierClaims, Duration)> {
         self.record_terminal(VerifierGateOutcome::Cancelled);
         self.drain_target.take();
         self.budget.take().map(|b| (b, self.drain_poll_interval))
@@ -2451,6 +2772,19 @@ impl SupervisedVerifier {
 
     fn transient(&self) -> Option<&TransientVerifierUnit> {
         self.transient.as_ref()
+    }
+
+    fn bump_marker_path(&self) -> Option<PathBuf> {
+        self.gate_lease
+            .as_ref()
+            .and_then(VerifierGateLease::bump_marker_path)
+    }
+
+    fn probe_bump_marker(&self) -> BumpMarkerProbe {
+        match self.gate_lease.as_ref() {
+            Some(lease) => lease.probe_bump_marker(),
+            None => BumpMarkerProbe::Absent,
+        }
     }
 
     /// Record that the launcher process has already been reaped so any
@@ -2608,6 +2942,50 @@ where
     }
 }
 
+/// Select a low-priority bumpable classification for scheduled background verifier
+/// sweeps so deploys, releases, hotfixes, and blocked normal PR checks preempt them.
+fn scheduled_gate_classification(
+    policy: &order_up_gate::slots::GatePolicy,
+    base: order_up_gate::slots::Classification,
+) -> order_up_gate::slots::Classification {
+    let default_priority = policy.default_priority();
+    if base.bumpable && base.priority < default_priority {
+        return order_up_gate::slots::Classification {
+            bumps: Vec::new(),
+            ..base
+        };
+    }
+    if let Some(campaign) = policy.classes.get("campaign") {
+        if campaign.bumpable && campaign.units.is_empty() && campaign.priority < default_priority {
+            return order_up_gate::slots::Classification {
+                class: "campaign".to_string(),
+                priority: campaign.priority,
+                bumpable: true,
+                bumps: Vec::new(),
+            };
+        }
+    }
+    if let Some((name, entry)) = policy
+        .classes
+        .iter()
+        .filter(|(_, c)| c.bumpable && c.units.is_empty() && c.priority < default_priority)
+        .min_by_key(|(name, c)| (c.priority, name.as_str()))
+    {
+        return order_up_gate::slots::Classification {
+            class: name.clone(),
+            priority: entry.priority,
+            bumpable: true,
+            bumps: Vec::new(),
+        };
+    }
+    order_up_gate::slots::Classification {
+        class: "scheduled".to_string(),
+        priority: base.priority.min(default_priority).saturating_sub(1),
+        bumpable: true,
+        bumps: Vec::new(),
+    }
+}
+
 /// Acquire a `lab-gate` admission slot before spawning a production verifier
 /// so `order-up-expo` never overlaps with an `--exclusive` builder gate or
 /// exceeds live available host RAM.
@@ -2622,13 +3000,39 @@ async fn acquire_verifier_gate_lease_in(
     host_override: Option<order_up_gate::slots::HostMemory>,
     poll_interval: Duration,
 ) -> AdapterResult<VerifierGateLease> {
+    acquire_verifier_gate_lease_with_policy(
+        home,
+        owner,
+        memory_limit_gb,
+        request,
+        timeout,
+        cancel,
+        host_override,
+        None,
+        poll_interval,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn acquire_verifier_gate_lease_with_policy(
+    home: &Path,
+    owner: &str,
+    memory_limit_gb: Option<usize>,
+    request: &VerifierRequest,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    host_override: Option<order_up_gate::slots::HostMemory>,
+    policy_override: Option<&Path>,
+    poll_interval: Duration,
+) -> AdapterResult<VerifierGateLease> {
     use order_up_gate::history::{
         self, AdmittedEvent, CancelledEvent, ErrorEvent, GateHistoryEvent, GateLifecyclePhase,
         QueuedEvent, WaitingEvent,
     };
     use order_up_gate::slots::{
-        classify, gate_admission, gate_budget, gate_request, load_policy, monotonic_ns, AdmitError,
-        RequestedLane, StageContract, DEFAULT_UNMEASURED_MEMORY_GB,
+        bump_marker, classify, gate_admission, gate_budget, gate_request, load_policy,
+        monotonic_ns, AdmitError, RequestedLane, StageContract, DEFAULT_UNMEASURED_MEMORY_GB,
     };
 
     if cancel.is_cancelled() {
@@ -2644,12 +3048,18 @@ async fn acquire_verifier_gate_lease_in(
         });
     }
 
+    let is_scheduled = request.phase == VerifierPhase::Scheduled;
+    let requested_lane = if is_scheduled {
+        RequestedLane::Background
+    } else {
+        RequestedLane::Ordinary
+    };
     let project = verifier_gate_project(request);
     let label = format!("verifier {}", request.phase.as_str());
     let command_summary = format!("order-up-expo ({})", request.phase.as_str());
-    let policy = load_policy(None, false)
+    let policy = load_policy(policy_override, false)
         .unwrap_or_else(|_| order_up_gate::slots::GatePolicy::default_policy());
-    let classification = classify(
+    let base_classification = classify(
         &policy,
         &project,
         std::slice::from_ref(&command_summary),
@@ -2657,13 +3067,18 @@ async fn acquire_verifier_gate_lease_in(
         None,
     )
     .map_err(|err| AdapterError::unavailable(format!("lab-gate policy error: {err}")))?;
+    let classification = if is_scheduled {
+        scheduled_gate_classification(&policy, base_classification)
+    } else {
+        base_classification
+    };
 
     let stage = StageContract {
         mem_per_shard_gb: Some(DEFAULT_UNMEASURED_MEMORY_GB),
         ..StageContract::default()
     };
     let resources = host_override.as_ref().map(|h| (h.cores, h.total_gb));
-    let mut admission = gate_admission(&stage, RequestedLane::Ordinary, resources, &[])
+    let mut admission = gate_admission(&stage, requested_lane, resources, &[])
         .map_err(|err| AdapterError::unavailable(format!("lab-gate admission error: {err}")))?;
     admission.owner = Some(owner.to_string());
     admission.label = Some(label);
@@ -2671,9 +3086,16 @@ async fn acquire_verifier_gate_lease_in(
     admission.timeout_seconds = Some(timeout.as_secs());
     admission.class = Some(classification.class);
     admission.priority = Some(classification.priority);
-    // Verifiers do not watch `pool/bump-<owner>.json`; never advertise bumpable=true.
-    admission.bumpable = Some(false);
-    admission.bumps = Some(classification.bumps);
+    // Only scheduled background sweeps watch `pool/bump-<owner>.json` and opt in to
+    // yielding for blocked higher-priority ordinary PR checks.
+    let bumpable = is_scheduled && classification.bumpable;
+    admission.bumpable = Some(bumpable);
+    admission.yield_to_ordinary = bumpable.then_some(true);
+    admission.bumps = Some(if is_scheduled {
+        Vec::new()
+    } else {
+        classification.bumps
+    });
 
     let order = monotonic_ns();
     let home_owned = home.to_path_buf();
@@ -2745,7 +3167,7 @@ async fn acquire_verifier_gate_lease_in(
                 &home_attempt,
                 &stage_attempt,
                 &project_attempt,
-                RequestedLane::Ordinary,
+                requested_lane,
                 host_attempt,
                 Some(&ticket_path),
                 &[],
@@ -2800,12 +3222,16 @@ async fn acquire_verifier_gate_lease_in(
                     }),
                 );
                 return Ok(VerifierGateLease {
-                    budget: Some(budget),
+                    budget: Some(VerifierClaims {
+                        _pool: budget,
+                        rollout: None,
+                    }),
                     home: home.to_path_buf(),
                     owner: owner.to_string(),
                     started_at: Instant::now(),
                     limit_s: timeout.as_secs(),
                     memory_limit_gb,
+                    bump_marker: bumpable.then(|| bump_marker(home, owner)),
                     drain_target: None,
                     drain_poll_interval: poll_interval,
                     terminal_recorded: false,
@@ -2855,6 +3281,13 @@ async fn acquire_verifier_gate_lease_in(
 
 #[async_trait]
 impl Verifier for KitchenCheckRunner {
+    fn with_rollout_guard(&self, guard: Arc<RolloutGuard>) -> Option<Arc<dyn Verifier>> {
+        Some(Arc::new(Self {
+            rollout: Some(guard),
+            ..self.clone()
+        }))
+    }
+
     async fn probe(&self, probe_name: &str) -> AdapterResult<Option<Value>> {
         let argv = self.argv()?;
         let mut cmd = Command::new(&argv[0]);
@@ -2940,28 +3373,54 @@ impl Verifier for KitchenCheckRunner {
         let stderr_stdio = Stdio::from(log_file.try_clone()?);
 
         let invocation = resolve_verifier_run_invocation(&argv, limits.timeout).await;
-        let mut gate_lease = match verifier_gate_owner_and_limit(&argv, &invocation) {
-            Some((owner, memory_limit_gb)) => {
-                let home = order_up_gate::builder_slot::home_dir().map_err(|err| {
-                    AdapterError::unavailable(format!("resolve lab-gate home failed: {err}"))
-                })?;
-                Some(
-                    acquire_verifier_gate_lease_in(
-                        &home,
-                        &owner,
-                        memory_limit_gb,
-                        request,
-                        limits.timeout,
-                        &cancel,
-                        None,
-                        VERIFIER_GATE_POLL_INTERVAL,
-                    )
-                    .await?,
+        #[cfg(test)]
+        let test_gate = self.test_gate.clone();
+        #[cfg(not(test))]
+        let test_gate: Option<()> = None;
+        let mut gate_lease = match test_gate {
+            #[cfg(test)]
+            Some(cfg) => Some(
+                acquire_verifier_gate_lease_with_policy(
+                    &cfg.home,
+                    &cfg.owner,
+                    cfg.memory_limit_gb,
+                    request,
+                    limits.timeout,
+                    &cancel,
+                    cfg.host,
+                    cfg.policy_path.as_deref(),
+                    cfg.poll_interval,
                 )
-            }
-            None => None,
+                .await?,
+            ),
+            #[cfg(not(test))]
+            Some(()) => unreachable!(),
+            None => match verifier_gate_owner_and_limit(&argv, &invocation) {
+                Some((owner, memory_limit_gb)) => {
+                    let home = order_up_gate::builder_slot::home_dir().map_err(|err| {
+                        AdapterError::unavailable(format!("resolve lab-gate home failed: {err}"))
+                    })?;
+                    Some(
+                        acquire_verifier_gate_lease_in(
+                            &home,
+                            &owner,
+                            memory_limit_gb,
+                            request,
+                            limits.timeout,
+                            &cancel,
+                            None,
+                            VERIFIER_GATE_POLL_INTERVAL,
+                        )
+                        .await?,
+                    )
+                }
+                None => None,
+            },
         };
 
+        if let (Some(lease), Some(guard)) = (&mut gate_lease, &self.rollout) {
+            lease.retain_rollout(Arc::clone(guard))?;
+        }
         if cancel.is_cancelled() {
             if let Some(lease) = gate_lease {
                 lease.complete(VerifierGateOutcome::Cancelled, true);
@@ -2969,6 +3428,31 @@ impl Verifier for KitchenCheckRunner {
             return Err(AdapterError::Cancelled {
                 operation: "verification".into(),
             });
+        }
+        match gate_lease
+            .as_ref()
+            .map(VerifierGateLease::probe_bump_marker)
+            .unwrap_or(BumpMarkerProbe::Absent)
+        {
+            BumpMarkerProbe::Absent => {}
+            BumpMarkerProbe::Present(reason) => {
+                if let Some(lease) = gate_lease {
+                    lease.complete(VerifierGateOutcome::Bumped, true);
+                }
+                return Err(AdapterError::Preempted { reason });
+            }
+            BumpMarkerProbe::IoError(err) => {
+                if let Some(lease) = gate_lease {
+                    lease.complete(
+                        VerifierGateOutcome::Finished(VerifierGateFinished {
+                            exit: None,
+                            memory_peak_bytes: None,
+                        }),
+                        true,
+                    );
+                }
+                return Err(AdapterError::Io(err));
+            }
         }
 
         if let (Some(lease), Some(transient)) = (gate_lease.as_mut(), invocation.transient.as_ref())
@@ -3002,15 +3486,19 @@ impl Verifier for KitchenCheckRunner {
         };
         let mut supervised = SupervisedVerifier::new(child, invocation.transient, gate_lease);
 
+        let bump_marker_path = supervised.bump_marker_path();
+
         if let Some(mut stdin) = supervised.take_stdin() {
             enum StdinOutcome {
                 Done(std::io::Result<()>),
                 Cancelled,
+                Bumped,
                 TimedOut,
             }
             let stdin_outcome = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => StdinOutcome::Cancelled,
+                _ = wait_for_bump_marker(bump_marker_path.clone(), limits.poll_interval) => StdinOutcome::Bumped,
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => StdinOutcome::TimedOut,
                 res = async {
                     stdin.write_all(&request_bytes).await?;
@@ -3049,6 +3537,53 @@ impl Verifier for KitchenCheckRunner {
                         )
                         .await);
                 }
+                StdinOutcome::Bumped => match supervised.probe_bump_marker() {
+                    BumpMarkerProbe::Present(reason) => {
+                        return Err(supervised
+                            .terminate_and_release(
+                                VerifierGateOutcome::Bumped,
+                                &argv[0],
+                                "was preempted by higher-priority lab-gate work during stdin delivery",
+                                AdapterError::Preempted { reason },
+                            )
+                            .await);
+                    }
+                    BumpMarkerProbe::IoError(err) => {
+                        let peak_bytes = supervised
+                            .transient()
+                            .and_then(|t| read_cgroup_memory_peak_bytes(&t.cgroup_dir));
+                        return Err(supervised
+                            .terminate_and_release(
+                                VerifierGateOutcome::Finished(VerifierGateFinished {
+                                    exit: None,
+                                    memory_peak_bytes: peak_bytes,
+                                }),
+                                &argv[0],
+                                "failed while reading lab-gate bump marker during stdin delivery",
+                                AdapterError::Io(err),
+                            )
+                            .await);
+                    }
+                    BumpMarkerProbe::Absent => {
+                        let peak_bytes = supervised
+                            .transient()
+                            .and_then(|t| read_cgroup_memory_peak_bytes(&t.cgroup_dir));
+                        return Err(supervised
+                            .terminate_and_release(
+                                VerifierGateOutcome::Finished(VerifierGateFinished {
+                                    exit: None,
+                                    memory_peak_bytes: peak_bytes,
+                                }),
+                                &argv[0],
+                                "aborted stdin delivery after transient bump marker disappeared",
+                                AdapterError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::Interrupted,
+                                    "lab-gate bump marker disappeared before verification completed stdin delivery",
+                                )),
+                            )
+                            .await);
+                    }
+                },
                 StdinOutcome::TimedOut => {
                     let peak_bytes = supervised
                         .transient()
@@ -3075,6 +3610,7 @@ impl Verifier for KitchenCheckRunner {
                 biased;
                 result = supervised.child_mut().wait() => result.map(Some),
                 _ = cancel.cancelled() => Ok(None),
+                _ = wait_for_bump_marker(bump_marker_path.clone(), limits.poll_interval) => Ok(None),
                 _ = tokio::time::sleep(limits.poll_interval.min(deadline.saturating_duration_since(Instant::now()))) => Ok(None),
             } {
                 Ok(w) => w,
@@ -3193,6 +3729,36 @@ impl Verifier for KitchenCheckRunner {
                         },
                     )
                     .await);
+            }
+
+            match supervised.probe_bump_marker() {
+                BumpMarkerProbe::Absent => {}
+                BumpMarkerProbe::Present(reason) => {
+                    return Err(supervised
+                        .terminate_and_release(
+                            VerifierGateOutcome::Bumped,
+                            &argv[0],
+                            "was preempted by higher-priority lab-gate work",
+                            AdapterError::Preempted { reason },
+                        )
+                        .await);
+                }
+                BumpMarkerProbe::IoError(err) => {
+                    let peak_bytes = supervised
+                        .transient()
+                        .and_then(|t| read_cgroup_memory_peak_bytes(&t.cgroup_dir));
+                    return Err(supervised
+                        .terminate_and_release(
+                            VerifierGateOutcome::Finished(VerifierGateFinished {
+                                exit: None,
+                                memory_peak_bytes: peak_bytes,
+                            }),
+                            &argv[0],
+                            "failed while reading lab-gate bump marker",
+                            AdapterError::Io(err),
+                        )
+                        .await);
+                }
             }
 
             if Instant::now() >= deadline {
@@ -3365,11 +3931,14 @@ impl RemoteCiVerifier {
             browser_error: None,
             browser: None,
             browser_checkout: None,
+            browser_visual: Vec::new(),
+            browser_visual_refs: Vec::new(),
             skipped_stages: Vec::new(),
             phase_durations_ms: BTreeMap::new(),
             skipped_phases: Vec::new(),
             regression_proof: None,
             bootstrap_verify: None,
+            lint_proof: None,
             acceptance_tests: BTreeMap::new(),
             artifact_sha256: None,
             timings_ms: BTreeMap::new(),
@@ -3393,11 +3962,14 @@ impl RemoteCiVerifier {
             browser_error: None,
             browser: None,
             browser_checkout: None,
+            browser_visual: Vec::new(),
+            browser_visual_refs: Vec::new(),
             skipped_stages: Vec::new(),
             phase_durations_ms: BTreeMap::new(),
             skipped_phases: Vec::new(),
             regression_proof: None,
             bootstrap_verify: None,
+            lint_proof: None,
             acceptance_tests: BTreeMap::new(),
             artifact_sha256: None,
             timings_ms: BTreeMap::new(),
@@ -5648,6 +6220,8 @@ esac
         .await
         .unwrap();
         stuck_lease.attach_drain_target(stuck_transient.clone());
+        let admission = Arc::new(RolloutGuard::verification(home.path()).unwrap().unwrap());
+        stuck_lease.retain_rollout(Arc::clone(&admission)).unwrap();
 
         let child1 = Command::new("sleep")
             .arg("30")
@@ -5682,6 +6256,9 @@ esac
             other => panic!("expected CommandFailed on failed teardown, got {other:?}"),
         }
 
+        // Reporting finished. Only the detached supervisor can protect the switch.
+        drop(admission);
+        assert!(RolloutGuard::switchover(home.path()).unwrap().is_none());
         let exclusive_stage = StageContract {
             exclusive: true,
             ..StageContract::default()
@@ -5722,6 +6299,7 @@ esac
                 None,
             )
             .is_ok()
+                && RolloutGuard::switchover(home.path()).unwrap().is_some()
             {
                 drained_claim = true;
                 break;
@@ -6562,6 +7140,7 @@ esac
             (VerifierPhase::Verification, "verification", true),
             (VerifierPhase::RegressionProof, "regression-proof", true),
             (VerifierPhase::BootstrapVerify, "bootstrap-verify", false),
+            (VerifierPhase::LintProof, "lint-proof", false),
             (VerifierPhase::Scheduled, "scheduled", true),
             (VerifierPhase::PreRelease, "pre-release", true),
             (
@@ -6749,6 +7328,135 @@ esac
     }
 
     #[test]
+    fn parse_control_record_validates_browser_visual_artifacts_and_rejects_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("visual.log");
+        let log_body = b"browser visual ok\n";
+        std::fs::write(&log_path, log_body).unwrap();
+        let mut log_file = File::open(&log_path).unwrap();
+
+        let head = "c".repeat(40);
+        let hint = BrowserCheckoutHint {
+            criteria_max_steps: BTreeMap::from([("home".into(), 2)]),
+        };
+        let req = VerifierRequest {
+            head: head.clone(),
+            phase: VerifierPhase::Verification,
+            target_id: Some("demo".into()),
+            expected_stages: vec![BROWSER_STAGE_NAME.into()],
+            part: None,
+            browser: Some(hint),
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            result_format: None,
+            payload: serde_json::Map::new(),
+        };
+        let jpeg = vec![
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x09, 0x00, 0x10, 0x01, 0x01, 0x11,
+            0x00, 0xff, 0xd9,
+        ];
+        let payload = order_up_core::visual_qa::build_visual_payload(
+            "home".to_owned(),
+            2,
+            order_up_core::visual_qa::VisualArtifactKind::Final,
+            order_up_core::visual_qa::VisualArtifactOutcome::Pass,
+            order_up_core::visual_qa::VisualArtifactMime::Jpeg,
+            &jpeg,
+        )
+        .unwrap();
+
+        let pass_rec = json!({
+            "head": head,
+            "phase": "verification",
+            "passed": true,
+            "browser": { "home": 0 },
+            "browser_checkout": "1",
+            "browser_visual": [payload],
+        });
+        let ev = parse_control_record(
+            pass_rec.to_string().as_bytes(),
+            &mut log_file,
+            0,
+            log_body.len() as u64,
+            &req,
+            0,
+        )
+        .unwrap();
+        assert_eq!(ev.browser_visual.len(), 1);
+        assert_eq!(ev.browser_visual[0].criterion, "home");
+        assert_eq!(ev.browser_visual[0].width, Some(16));
+        assert_eq!(ev.browser_visual[0].height, Some(9));
+
+        // Outcome mismatch (pass artifact on failed criterion) must be rejected.
+        let mut mismatch_payload = ev.browser_visual[0].clone();
+        mismatch_payload.outcome = order_up_core::visual_qa::VisualArtifactOutcome::Fail;
+        let bad_outcome = json!({
+            "head": head,
+            "phase": "verification",
+            "passed": true,
+            "browser": { "home": 0 },
+            "browser_checkout": "1",
+            "browser_visual": [mismatch_payload],
+        });
+        assert!(matches!(
+            parse_control_record(
+                bad_outcome.to_string().as_bytes(),
+                &mut log_file,
+                0,
+                log_body.len() as u64,
+                &req,
+                0,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
+
+        // Kind mismatch (`failure` frame on passing criterion) must be rejected.
+        let mut bad_kind_payload = ev.browser_visual[0].clone();
+        bad_kind_payload.kind = order_up_core::visual_qa::VisualArtifactKind::Failure;
+        let bad_kind = json!({
+            "head": head,
+            "phase": "verification",
+            "passed": true,
+            "browser": { "home": 0 },
+            "browser_checkout": "1",
+            "browser_visual": [bad_kind_payload],
+        });
+        assert!(matches!(
+            parse_control_record(
+                bad_kind.to_string().as_bytes(),
+                &mut log_file,
+                0,
+                log_body.len() as u64,
+                &req,
+                0,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
+
+        // Non-browser request carrying browser_visual must be rejected.
+        let mut non_browser_req = req.clone();
+        non_browser_req.browser = None;
+        let unexpected = json!({
+            "head": head,
+            "phase": "verification",
+            "passed": true,
+            "browser_visual": [ev.browser_visual[0]],
+        });
+        assert!(matches!(
+            parse_control_record(
+                unexpected.to_string().as_bytes(),
+                &mut log_file,
+                0,
+                log_body.len() as u64,
+                &non_browser_req,
+                0,
+            ),
+            Err(AdapterError::Malformed { .. })
+        ));
+    }
+
+    #[test]
     fn verifier_request_result_format_wire_compatibility() {
         let req = VerifierRequest {
             head: "d".repeat(40),
@@ -6801,11 +7509,13 @@ esac
             browser_error: None,
             browser: None,
             browser_checkout: None,
+            browser_visual: None,
             skipped_stages: Some(vec!["wasm".into()]),
             phase_durations_ms: Some(BTreeMap::from([("gate/rust".into(), 420)])),
             skipped_phases: Some(vec!["gate/ui".into()]),
             regression_proof: None,
             bootstrap_verify: None,
+            lint_proof: None,
             acceptance_tests: None,
             artifact_sha256: Some(sha.clone()),
             timings_ms: Some(BTreeMap::from([("git_checkout_ms".into(), 19)])),
@@ -6996,6 +7706,446 @@ esac
             .unwrap()
             .expect("verifier admission should succeed");
         drop(lease);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scheduled_verifier_admits_on_background_lane_yields_on_bump_and_readmits() {
+        use order_up_gate::history::{GateHistoryEvent, GateHistoryRecord, HISTORY_DIR};
+        use order_up_gate::slots::{
+            bump_marker, gate_budget, gate_request, load_policy, AdmitError, GateAdmission,
+            HostMemory, RequestedLane, StageContract, POOL_DIR,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("gate-policy.toml");
+        std::fs::write(
+            &policy_path,
+            r#"
+default_class = "normal"
+[classes.deploy]
+priority = 80
+bumps = ["campaign"]
+[classes.normal]
+priority = 50
+[classes.campaign]
+priority = 20
+bumpable = true
+"#,
+        )
+        .unwrap();
+        let policy = load_policy(Some(&policy_path), true).unwrap();
+        let host = HostMemory::fixed(24, 32, 28);
+        let owner = "lab-gate-verifier-scheduled-e2e.service";
+
+        let ready_file = dir.path().join("ready");
+        let hold_script = write_exec_script(
+            dir.path(),
+            "hold-scheduled.sh",
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\ntouch \"{}\"\nsleep 30\n",
+                ready_file.display()
+            ),
+        );
+        let pass_script = write_exec_script(
+            dir.path(),
+            "pass-scheduled.sh",
+            "#!/bin/sh\ncat >/dev/null\necho '{\"passed\":true,\"stages\":[\"nightly\"]}'\n",
+        );
+
+        let mut req = sample_verifier_request("oracle", Some("example/oracle"));
+        req.phase = VerifierPhase::Scheduled;
+        req.expected_stages = vec!["nightly".to_string()];
+
+        let gate_cfg = TestVerifierGateConfig {
+            home: home.path().to_path_buf(),
+            owner: owner.to_string(),
+            memory_limit_gb: Some(28),
+            host: Some(host),
+            policy_path: Some(policy_path.clone()),
+            poll_interval: Duration::from_millis(20),
+        };
+        let hold_runner = KitchenCheckRunner::with_argv_and_test_gate(
+            vec![hold_script.to_string_lossy().into_owned()],
+            gate_cfg.clone(),
+        )
+        .unwrap();
+
+        let log_path = dir.path().join("scheduled.log");
+        let limits = VerifierLimits {
+            timeout: Duration::from_secs(60),
+            max_log_bytes: 1024 * 1024,
+            poll_interval: Duration::from_millis(20),
+            structured_control: false,
+        };
+        let req_hold = req.clone();
+        let log_hold = log_path.clone();
+        let hold_handle = tokio::spawn(async move {
+            hold_runner
+                .run(&req_hold, &log_hold, limits, CancellationToken::new())
+                .await
+        });
+
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists() {
+            assert!(
+                Instant::now() < ready_deadline,
+                "scheduled verifier child should start and signal readiness"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Verify the active claim is on Background lane with bumpable=true and priority < normal.
+        let pool_dir = home.path().join(POOL_DIR);
+        let claim_raw = std::fs::read_dir(&pool_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("claim-") && n.ends_with(".json"))
+            })
+            .expect("scheduled verifier claim should exist");
+        let claim_val: Value =
+            serde_json::from_str(&std::fs::read_to_string(&claim_raw).unwrap()).unwrap();
+        assert_eq!(claim_val["lane"].as_str(), Some("background"));
+        assert_eq!(claim_val["bumpable"].as_bool(), Some(true));
+        assert_eq!(claim_val["yield_to_ordinary"].as_bool(), Some(true));
+        assert_eq!(claim_val["priority"].as_i64(), Some(20));
+
+        // Exclusive deploy request arrives and triggers a bump marker.
+        let deploy_cls = policy.classes.get("deploy").unwrap();
+        let deploy_adm = GateAdmission {
+            owner: Some("example-deploy.service".to_string()),
+            class: Some("deploy".to_string()),
+            priority: Some(deploy_cls.priority),
+            bumpable: Some(false),
+            bumps: Some(deploy_cls.bumps.clone()),
+            ..Default::default()
+        };
+        let deploy_ticket =
+            gate_request(home.path(), "example/deploy", Some(&deploy_adm), None).unwrap();
+        let exclusive_stage = StageContract {
+            exclusive: true,
+            ..StageContract::default()
+        };
+        let bump_attempt = gate_budget(
+            home.path(),
+            &exclusive_stage,
+            "example/deploy",
+            RequestedLane::Exclusive,
+            Some(host),
+            Some(deploy_ticket.path()),
+            &[],
+            Some(&deploy_adm),
+        );
+        assert!(
+            matches!(bump_attempt, Err(AdmitError::BumpRequested(_))),
+            "deploy should bump scheduled background sweep, got err={:?}",
+            bump_attempt.err()
+        );
+
+        // Scheduled verifier tears down cleanly and returns AdapterError::Preempted.
+        let hold_res = tokio::time::timeout(Duration::from_secs(5), hold_handle)
+            .await
+            .expect("scheduled verifier should yield promptly after bump marker")
+            .unwrap();
+        match hold_res {
+            Err(AdapterError::Preempted { reason }) => {
+                assert!(
+                    reason.contains("deploy"),
+                    "expected deploy attribution in reason, got: {reason}"
+                );
+            }
+            other => panic!("expected AdapterError::Preempted, got: {other:?}"),
+        }
+        assert!(
+            !bump_marker(home.path(), owner).exists(),
+            "bump marker should be cleaned up on yield"
+        );
+
+        // Deploy now acquires the exclusive slot immediately.
+        let deploy_guard = gate_budget(
+            home.path(),
+            &exclusive_stage,
+            "example/deploy",
+            RequestedLane::Exclusive,
+            Some(host),
+            Some(deploy_ticket.path()),
+            &[],
+            Some(&deploy_adm),
+        )
+        .expect("deploy must admit immediately once scheduled sweep yields");
+
+        // Re-queued scheduled sweep waits behind deploy, then re-admits and passes once deploy drops.
+        let pass_runner = KitchenCheckRunner::with_argv_and_test_gate(
+            vec![pass_script.to_string_lossy().into_owned()],
+            gate_cfg,
+        )
+        .unwrap();
+        let req_pass = req.clone();
+        let log_pass = dir.path().join("scheduled-resume.log");
+        let pass_limits = VerifierLimits {
+            timeout: Duration::from_secs(60),
+            max_log_bytes: 1024 * 1024,
+            poll_interval: Duration::from_millis(20),
+            structured_control: false,
+        };
+        let resume_handle = tokio::spawn(async move {
+            pass_runner
+                .run(&req_pass, &log_pass, pass_limits, CancellationToken::new())
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !resume_handle.is_finished(),
+            "re-queued scheduled sweep must stay waiting while deploy holds the host"
+        );
+
+        drop(deploy_guard);
+        let resumed = tokio::time::timeout(Duration::from_secs(5), resume_handle)
+            .await
+            .expect("scheduled sweep should re-admit once deploy completes")
+            .unwrap()
+            .expect("resumed scheduled sweep should pass");
+        assert!(matches!(resumed, VerificationOutcome::Passed(_)));
+
+        // Confirm `GateHistoryEvent::Bumped` was recorded in lab-gate history.
+        let hist_dir = home.path().join(HISTORY_DIR);
+        let mut saw_bumped = false;
+        for entry in std::fs::read_dir(&hist_dir).unwrap() {
+            let content = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            for line in content.lines() {
+                if let Some(rec) = GateHistoryRecord::from_json_str_tolerant(line) {
+                    if rec.owner.as_deref() == Some(owner)
+                        && matches!(rec.event, GateHistoryEvent::Bumped(_))
+                    {
+                        saw_bumped = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_bumped, "expected GateHistoryEvent::Bumped record");
+    }
+
+    #[tokio::test]
+    async fn scheduled_verifier_yields_to_ram_constrained_normal_pr_verifier() {
+        use order_up_gate::slots::{bump_marker, HostMemory};
+
+        let home = tempfile::tempdir().unwrap();
+        // 10 GiB available - 3 GiB OS floor = 7 GiB live headroom (< 8 GiB budget),
+        // so a normal PR verifier cannot fit beside a running scheduled sweep without bumping it.
+        let tight_host = HostMemory::fixed(24, 32, 10);
+
+        let mut sched_req = sample_verifier_request("oracle", Some("example/oracle"));
+        sched_req.phase = VerifierPhase::Scheduled;
+        let pr_req = sample_verifier_request("order-up", Some("example/order-up"));
+        let cancel = CancellationToken::new();
+
+        let sched_owner = "lab-gate-verifier-sched-ram.service";
+        let sched_lease = acquire_verifier_gate_lease_in(
+            home.path(),
+            sched_owner,
+            Some(28),
+            &sched_req,
+            Duration::from_secs(600),
+            &cancel,
+            Some(tight_host),
+            Duration::from_millis(20),
+        )
+        .await
+        .expect("scheduled sweep should admit on idle pool");
+
+        let home_pr = home.path().to_path_buf();
+        let cancel_pr = cancel.clone();
+        let pr_handle = tokio::spawn(async move {
+            acquire_verifier_gate_lease_in(
+                &home_pr,
+                "lab-gate-verifier-pr-ram.service",
+                Some(28),
+                &pr_req,
+                Duration::from_secs(600),
+                &cancel_pr,
+                Some(tight_host),
+                Duration::from_millis(20),
+            )
+            .await
+        });
+
+        let marker = bump_marker(home.path(), sched_owner);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "normal PR verifier should request bump on scheduled sweep when RAM-constrained"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Scheduled sweep yields its lease -> PR verifier admits promptly.
+        assert!(matches!(
+            sched_lease.probe_bump_marker(),
+            BumpMarkerProbe::Present(_)
+        ));
+        sched_lease.complete(VerifierGateOutcome::Bumped, true);
+        let pr_lease = tokio::time::timeout(Duration::from_secs(5), pr_handle)
+            .await
+            .expect("PR verifier should admit once scheduled sweep yields")
+            .unwrap()
+            .expect("PR verifier admission should succeed");
+        pr_lease.complete(
+            VerifierGateOutcome::Finished(VerifierGateFinished {
+                exit: Some(0),
+                memory_peak_bytes: None,
+            }),
+            true,
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scheduled_verifier_surfaces_bump_marker_read_error_as_io_not_preemption() {
+        use order_up_gate::history::{GateHistoryEvent, GateHistoryRecord, HISTORY_DIR};
+        use order_up_gate::slots::{
+            bump_marker, gate_budget, HostMemory, RequestedLane, StageContract,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let host = HostMemory::fixed(24, 32, 28);
+
+        // Case 1: non-regular directory at bump marker path during live run.
+        let owner_dir = "lab-gate-verifier-marker-dir.service";
+        let ready_file = dir.path().join("ready-dir");
+        let hold_script = write_exec_script(
+            dir.path(),
+            "hold-marker-err.sh",
+            &format!(
+                "#!/bin/sh\ncat >/dev/null\ntouch \"{}\"\nsleep 30\n",
+                ready_file.display()
+            ),
+        );
+        let mut req = sample_verifier_request("oracle", Some("example/oracle"));
+        req.phase = VerifierPhase::Scheduled;
+        let runner = KitchenCheckRunner::with_argv_and_test_gate(
+            vec![hold_script.to_string_lossy().into_owned()],
+            TestVerifierGateConfig {
+                home: home.path().to_path_buf(),
+                owner: owner_dir.to_string(),
+                memory_limit_gb: Some(28),
+                host: Some(host),
+                policy_path: None,
+                poll_interval: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+        let log_path = dir.path().join("marker-dir.log");
+        let limits = VerifierLimits {
+            timeout: Duration::from_secs(60),
+            max_log_bytes: 1024 * 1024,
+            poll_interval: Duration::from_millis(20),
+            structured_control: false,
+        };
+        let req_clone = req.clone();
+        let log_clone = log_path.clone();
+        let handle = tokio::spawn(async move {
+            runner
+                .run(&req_clone, &log_clone, limits, CancellationToken::new())
+                .await
+        });
+
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists() {
+            assert!(Instant::now() < ready_deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let dir_marker = bump_marker(home.path(), owner_dir);
+        std::fs::create_dir(&dir_marker).unwrap();
+
+        let res = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("marker I/O failure should unwind promptly")
+            .unwrap();
+        assert!(
+            matches!(res, Err(AdapterError::Io(_))),
+            "non-regular bump marker must surface AdapterError::Io, got: {res:?}"
+        );
+        assert!(
+            dir_marker.is_dir(),
+            "non-regular path must not be deleted as a bump marker"
+        );
+        std::fs::remove_dir(&dir_marker).unwrap();
+
+        // Pool claim must have been released after terminating the child on marker I/O error.
+        let excl = gate_budget(
+            home.path(),
+            &StageContract {
+                exclusive: true,
+                ..StageContract::default()
+            },
+            "example/order-up",
+            RequestedLane::Exclusive,
+            Some(host),
+            None,
+            &[],
+            None,
+        )
+        .expect("pool claim must be released after marker I/O teardown");
+        drop(excl);
+
+        // Confirm no false `GateHistoryEvent::Bumped` was recorded for this owner.
+        let hist_dir = home.path().join(HISTORY_DIR);
+        for entry in std::fs::read_dir(&hist_dir).unwrap() {
+            let content = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+            for line in content.lines() {
+                if let Some(rec) = GateHistoryRecord::from_json_str_tolerant(line) {
+                    if rec.owner.as_deref() == Some(owner_dir) {
+                        assert!(
+                            !matches!(rec.event, GateHistoryEvent::Bumped(_)),
+                            "marker read failure must not record GateHistoryEvent::Bumped"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Case 2: malformed JSON content is rejected as IoError(InvalidData), not Preempted.
+        let malformed_marker = dir.path().join("bump-malformed.json");
+        std::fs::write(&malformed_marker, "{not valid json").unwrap();
+        match probe_and_remove_bump_marker(&malformed_marker) {
+            BumpMarkerProbe::IoError(err) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            }
+            BumpMarkerProbe::Present(r) => {
+                panic!("malformed bump marker must not be treated as preemption: {r}");
+            }
+            BumpMarkerProbe::Absent => {
+                panic!("existing malformed bump marker must not be treated as absent");
+            }
+        }
+        assert!(
+            malformed_marker.exists(),
+            "malformed marker must not be silently removed as preemption"
+        );
+
+        // Case 3: unreadable regular file (when running non-root) surfaces PermissionDenied IoError.
+        if unsafe { libc::geteuid() } != 0 {
+            let unreadable = dir.path().join("bump-unreadable.json");
+            std::fs::write(&unreadable, r#"{"by":"deploy","at":1.0}"#).unwrap();
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let probe = probe_and_remove_bump_marker(&unreadable);
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(
+                matches!(probe, BumpMarkerProbe::IoError(ref err) if err.kind() == std::io::ErrorKind::PermissionDenied),
+                "unreadable marker must surface PermissionDenied IoError"
+            );
+            assert!(unreadable.exists());
+        }
     }
 
     #[tokio::test]
@@ -7501,6 +8651,8 @@ exit 0
 
         // Abandon the supervised verifier while the cgroup doesn't exist yet and systemd
         // still reports `ActiveState=activating`.
+        let admission = RolloutGuard::verification(home.path()).unwrap().unwrap();
+        lease.retain_rollout(Arc::new(admission)).unwrap();
         let supervised = SupervisedVerifier::new(child, Some(transient), Some(lease));
         drop(supervised);
 
@@ -7540,6 +8692,7 @@ exit 0
             ),
             "claim must remain held while abandoned transient unit is still activating even before cgroup exists"
         );
+        assert!(RolloutGuard::switchover(home.path()).unwrap().is_none());
 
         std::fs::write(&state_file, "LoadState=loaded\nActiveState=inactive\n").unwrap();
         let mut admitted = false;
@@ -7555,6 +8708,7 @@ exit 0
                 None,
             )
             .is_ok()
+                && RolloutGuard::switchover(home.path()).unwrap().is_some()
             {
                 admitted = true;
                 break;
@@ -7853,6 +9007,71 @@ exit 0
             admitted,
             "claim must release once non-Tokio abandonment supervisor observes inactive"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verifier_rollout_survives_abandoning_the_actual_runner_until_child_exit() {
+        use order_up_gate::slots::HostMemory;
+
+        async fn wait_for_fixture(condition: impl Fn() -> bool) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !condition() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("verifier fixture did not reach its next state");
+        }
+
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_exec_script(
+            dir.path(),
+            "hold-cleanup",
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+trap 'touch stopping; while test -e ready && ! test -e release; do sleep 0.02; done; exit 0' TERM
+cat >/dev/null
+touch ready
+while test -e ready; do sleep 0.02; done
+"#,
+        );
+        let runner = KitchenCheckRunner::with_argv_and_test_gate(
+            vec![script.to_string_lossy().into_owned()],
+            TestVerifierGateConfig {
+                home: home.path().to_path_buf(),
+                owner: "lab-gate-verifier-rollout-abandon.service".into(),
+                memory_limit_gb: None,
+                host: Some(HostMemory::fixed(24, 32, 28)),
+                policy_path: None,
+                poll_interval: Duration::from_millis(20),
+            },
+        )
+        .unwrap();
+        let admission = RolloutGuard::verification(home.path()).unwrap().unwrap();
+        let bound = runner.with_rollout_guard(Arc::new(admission)).unwrap();
+        let log = dir.path().join("verify.log");
+        let task = tokio::spawn(async move {
+            let request = sample_verifier_request("order-up", Some("tee8z/order-up"));
+            bound
+                .run(
+                    &request,
+                    &log,
+                    VerifierLimits::default(),
+                    CancellationToken::new(),
+                )
+                .await
+        });
+        wait_for_fixture(|| dir.path().join("ready").exists()).await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        wait_for_fixture(|| dir.path().join("stopping").exists()).await;
+        // Both the bound runner and its future are gone. The child is still
+        // inside the TERM handler, owned solely by the abandonment supervisor.
+        assert!(RolloutGuard::switchover(home.path()).unwrap().is_none());
+        std::fs::write(dir.path().join("release"), "").unwrap();
+        wait_for_fixture(|| RolloutGuard::switchover(home.path()).unwrap().is_some()).await;
     }
 
     #[cfg(unix)]
@@ -8609,5 +9828,115 @@ exit 0
         crate::command::kill_process_group(Some(sentinel_pid));
         // SAFETY: `sentinel_pid` is a direct child spawned above and not yet reaped.
         let _ = unsafe { libc::waitpid(sentinel_pid as i32, std::ptr::null_mut(), 0) };
+    }
+
+    #[test]
+    fn raw_lint_proof_validation_enforces_phase_and_evidence_completeness() {
+        let head = "a".repeat(40);
+        let req = VerifierRequest {
+            head: head.clone(),
+            phase: VerifierPhase::LintProof,
+            target_id: Some("example".into()),
+            expected_stages: vec!["lint-proof".into()],
+            part: None,
+            browser: None,
+            attempt: Some(1),
+            round: None,
+            generation: None,
+            result_format: None,
+            payload: serde_json::Map::new(),
+        };
+
+        // 1. Valid ast-grep proof passes.
+        let valid_ast = json!({
+            "head": head,
+            "phase": "lint-proof",
+            "passed": true,
+            "lint_proof": {
+                "rule_ids": ["no-unwrap"],
+                "rule_files": [".ast-grep/rules/no-unwrap.yml"],
+                "test_files": [".ast-grep/tests/no-unwrap.yml"],
+                "ast_grep_tests_passed": true,
+                "base_scan_clean": true
+            }
+        });
+        let ev = RawControlRecord::parse_unique_json(&serde_json::to_vec(&valid_ast).unwrap())
+            .unwrap()
+            .into_evidence_without_log(&req, 0)
+            .unwrap();
+        let lp = ev.lint_proof.expect("lint_proof evidence");
+        assert_eq!(lp.rule_ids, vec!["no-unwrap"]);
+        assert!(lp.ast_grep_tests_passed && lp.base_scan_clean);
+
+        // 2. Valid clippy.toml-only proof passes.
+        let valid_clippy = json!({
+            "head": head,
+            "phase": "lint-proof",
+            "passed": true,
+            "lint_proof": {
+                "clippy_disallowed_added": ["disallowed-methods:std::env::set_var"],
+                "ast_grep_tests_passed": false,
+                "base_scan_clean": false
+            }
+        });
+        let ev_clippy =
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&valid_clippy).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req, 0)
+                .unwrap();
+        assert_eq!(
+            ev_clippy.lint_proof.unwrap().clippy_disallowed_added,
+            vec!["disallowed-methods:std::env::set_var"]
+        );
+
+        // 3. Missing lint_proof on passing LintProof phase fails closed.
+        let missing = json!({
+            "head": head,
+            "phase": "lint-proof",
+            "passed": true
+        });
+        assert!(
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&missing).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req, 0)
+                .is_err()
+        );
+
+        // 4. Incomplete ast-grep proof (base_scan_clean = false) fails closed.
+        let dirty_base = json!({
+            "head": head,
+            "phase": "lint-proof",
+            "passed": true,
+            "lint_proof": {
+                "rule_ids": ["no-unwrap"],
+                "rule_files": [".ast-grep/rules/no-unwrap.yml"],
+                "test_files": [".ast-grep/tests/no-unwrap.yml"],
+                "ast_grep_tests_passed": true,
+                "base_scan_clean": false
+            }
+        });
+        assert!(
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&dirty_base).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req, 0)
+                .is_err()
+        );
+
+        // 5. Empty lint_proof (neither rules nor clippy entries) fails closed.
+        let empty = json!({
+            "head": head,
+            "phase": "lint-proof",
+            "passed": true,
+            "lint_proof": {
+                "ast_grep_tests_passed": false,
+                "base_scan_clean": false
+            }
+        });
+        assert!(
+            RawControlRecord::parse_unique_json(&serde_json::to_vec(&empty).unwrap())
+                .unwrap()
+                .into_evidence_without_log(&req, 0)
+                .is_err()
+        );
     }
 }

@@ -32,8 +32,8 @@ use order_up_adapters::paseo::{
 };
 use order_up_adapters::tracker::{CreateIssueRequest, Issue, Project, Tracker};
 use order_up_adapters::verifier::{
-    BootstrapVerifyEvidence, RegressionProofEvidence, VerificationEvidence, VerificationOutcome,
-    Verifier, VerifierLimits, VerifierPhase, VerifierRequest,
+    BootstrapVerifyEvidence, LintProofEvidence, RegressionProofEvidence, VerificationEvidence,
+    VerificationOutcome, Verifier, VerifierLimits, VerifierPhase, VerifierRequest,
 };
 use order_up_controller::delivery_forecasts::{compute_distribution, ObservationPoint};
 use order_up_controller::{Controller, ControllerConfig, ControllerDeps, ControllerLock};
@@ -136,6 +136,10 @@ mod fanout_review;
 mod handoff;
 #[path = "full_pipeline/parallel_notify.rs"]
 mod parallel_notify;
+#[path = "full_pipeline/review_checks.rs"]
+mod review_checks;
+#[path = "full_pipeline/rollout.rs"]
+mod rollout;
 #[path = "full_pipeline/sandbox.rs"]
 mod sandbox;
 
@@ -552,6 +556,7 @@ enum CoderBehavior {
     ModifyProtectedPath,
     UpdateSkillsAndAgents,
     BootstrapVerification,
+    LintGraduation,
 }
 
 type ReviewHook = Arc<
@@ -1252,6 +1257,20 @@ fn mul_test() {{
                         "# Verify Demo\n\n## Launch\nStart.\n## Doctor\nCheck.\n## Drive\nRun.\n## Evidence\nSave.\n## Cleanup\nStop.\n",
                     )?;
                 }
+                CoderBehavior::LintGraduation => {
+                    let rules_dir = req.cwd.join(".ast-grep/rules");
+                    let tests_dir = req.cwd.join(".ast-grep/tests");
+                    std::fs::create_dir_all(&rules_dir)?;
+                    std::fs::create_dir_all(&tests_dir)?;
+                    std::fs::write(
+                        rules_dir.join("no-direct-unwrap.yml"),
+                        "id: no-direct-unwrap\nlanguage: Rust\nseverity: error\nmessage: Avoid direct unwrap\nrule:\n  pattern: $EXPR.unwrap()\n",
+                    )?;
+                    std::fs::write(
+                        tests_dir.join("no-direct-unwrap.yml"),
+                        "id: no-direct-unwrap\nvalid:\n  - \"fn ok(x: Option<i32>) -> i32 { x.unwrap_or(0) }\"\ninvalid:\n  - \"fn bad(x: Option<i32>) -> i32 { x.unwrap() }\"\n",
+                    )?;
+                }
             }
         }
         let agent_id = Uuid::new_v4();
@@ -1511,6 +1530,7 @@ struct MockVerifier {
     slow_started: Mutex<Option<Arc<tokio::sync::Notify>>>,
     on_run_started: Mutex<Option<Arc<tokio::sync::Notify>>>,
     block_until_cancelled: AtomicBool,
+    cancellation_cleanup: Option<TargetGate>,
     target_gates: Mutex<BTreeMap<String, TargetGate>>,
     verification_gate: Mutex<Option<TargetGate>>,
     in_flight: AtomicUsize,
@@ -1540,6 +1560,7 @@ impl MockVerifier {
             slow_started: Mutex::new(None),
             on_run_started: Mutex::new(None),
             block_until_cancelled: AtomicBool::new(false),
+            cancellation_cleanup: None,
             target_gates: Mutex::new(BTreeMap::new()),
             verification_gate: Mutex::new(None),
             in_flight: AtomicUsize::new(0),
@@ -1718,6 +1739,10 @@ impl Verifier for MockVerifier {
 
         if self.block_until_cancelled.load(Ordering::SeqCst) {
             cancel.cancelled().await;
+            if let Some((entered, release)) = &self.cancellation_cleanup {
+                entered.notify_one();
+                release.notified().await;
+            }
             self.cancelled_calls.fetch_add(1, Ordering::SeqCst);
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             return Err(AdapterError::Cancelled {
@@ -1912,6 +1937,19 @@ impl Verifier for MockVerifier {
             } else {
                 None
             };
+            let lint_proof =
+                if !self.suppress_phase_evidence && request.phase == VerifierPhase::LintProof {
+                    Some(LintProofEvidence {
+                        rule_ids: vec!["no-direct-unwrap".to_owned()],
+                        rule_files: vec![".ast-grep/rules/no-direct-unwrap.yml".to_owned()],
+                        test_files: vec![".ast-grep/tests/no-direct-unwrap.yml".to_owned()],
+                        clippy_disallowed_added: Vec::new(),
+                        ast_grep_tests_passed: true,
+                        base_scan_clean: true,
+                    })
+                } else {
+                    None
+                };
             let acceptance_tests =
                 if !self.suppress_phase_evidence && request.phase == VerifierPhase::Verification {
                     request
@@ -1940,11 +1978,14 @@ impl Verifier for MockVerifier {
                 browser_error: None,
                 browser: None,
                 browser_checkout: None,
+                browser_visual: Vec::new(),
+                browser_visual_refs: Vec::new(),
                 skipped_stages: Vec::new(),
                 phase_durations_ms: BTreeMap::new(),
                 skipped_phases: Vec::new(),
                 regression_proof,
                 bootstrap_verify,
+                lint_proof,
                 acceptance_tests,
                 artifact_sha256: None,
                 timings_ms: BTreeMap::new(),
@@ -1968,11 +2009,14 @@ impl Verifier for MockVerifier {
                 browser_error: None,
                 browser: None,
                 browser_checkout: None,
+                browser_visual: Vec::new(),
+                browser_visual_refs: Vec::new(),
                 skipped_stages: Vec::new(),
                 phase_durations_ms: BTreeMap::new(),
                 skipped_phases: Vec::new(),
                 regression_proof: None,
                 bootstrap_verify: None,
+                lint_proof: None,
                 acceptance_tests: BTreeMap::new(),
                 artifact_sha256: None,
                 timings_ms: BTreeMap::new(),
@@ -15192,6 +15236,59 @@ async fn assert_review_eval_completed(h: &TestHarness, id: &str) {
         BTreeSet::from(["baseline", "challenger"]),
         "review_eval {id}"
     );
+}
+
+#[tokio::test]
+async fn providers_snapshot_distinguishes_operator_cooldowns_from_worker_isolation() {
+    let h = setup_harness(CoderBehavior::AddFeatureAndTest, true).await;
+    let snapshot = h.controller.providers_snapshot(true).await;
+    for provider in ["codex", "claude"] {
+        let live = snapshot["agents"]["builder_providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider"] == provider)
+            .unwrap();
+        assert_eq!(live["isolated"], true);
+        let connection = snapshot["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["provider_id"] == provider)
+            .unwrap();
+        assert_eq!(connection["owner"], "operator");
+        assert!(connection["auth"]["auth_method"].is_null());
+        assert_eq!(snapshot["interactive_cooldowns"][provider], "clear");
+    }
+
+    let now = h.db.now().unix_timestamp() as f64;
+    h.db.set_provider_cooldown("codex".into(), "quota".into(), now + 600.0)
+        .await
+        .unwrap();
+    h.db.set_setting(
+        "provider_cooldown:claude".into(),
+        json!({"until":"invalid"}),
+    )
+    .await
+    .unwrap();
+    let snapshot = h.controller.providers_snapshot(false).await;
+    assert_eq!(
+        snapshot["interactive_cooldowns"],
+        json!({"codex":"active","claude":"unknown"})
+    );
+
+    h.db.set_provider_cooldown("codex".into(), "quota".into(), now - 1.0)
+        .await
+        .unwrap();
+    h.db.set_setting("agents".into(), json!({"disabled":["claude"]}))
+        .await
+        .unwrap();
+    let snapshot = h.controller.providers_snapshot(false).await;
+    assert_eq!(
+        snapshot["interactive_cooldowns"],
+        json!({"codex":"clear","claude":"disabled"})
+    );
+    close_writer(h.writer).await;
 }
 
 #[tokio::test]
@@ -47769,5 +47866,878 @@ mod unlaunched_over_limit_coder_cleanup_tests {
         drop(restarted);
         drop(reopened_db);
         close_writer(reopened_writer).await;
+    }
+
+    #[tokio::test]
+    async fn lint_graduation_triage_corroborates_dedups_decays_and_verifies_draft_pr() {
+        use order_up_db::RecordWorkLessonRequest;
+
+        let h = setup_harness(CoderBehavior::LintGraduation, true).await;
+        let t_old = time::macros::datetime!(2026-10-01 12:00 UTC);
+        let t0 = time::macros::datetime!(2026-12-15 12:00 UTC);
+
+        // Opt target `demo` into lint graduation with max_per_sweep = 1 and decay_days = 30.
+        let projects_path = h.controller.config().projects_file.clone().unwrap();
+        let mut projects_toml = std::fs::read_to_string(&projects_path).unwrap();
+        projects_toml.push_str(
+            "\n[targets.demo.dreams]\nenabled = true\nlint_graduation = true\nlint_graduation_max_per_sweep = 1\nlint_graduation_decay_days = 30\n",
+        );
+        std::fs::write(&projects_path, projects_toml).unwrap();
+
+        // Seed 1 decayed lesson (>30d) for rule `stale-rule`.
+        h.db.mutations().clock().pin(Some(t_old));
+        h.db.record_work_lesson(RecordWorkLessonRequest {
+            id: None,
+            target_id: "demo".into(),
+            run_id: Some("r-stale-1".into()),
+            attempt: Some(1),
+            issue_ref: None,
+            pr_url: None,
+            source_kind: "review_finding".into(),
+            explicitness: "observed".into(),
+            scope: "repo".into(),
+            rule_ref: Some("stale-rule".into()),
+            repeat_violation: true,
+            deterministic_check_candidate: true,
+            summary: "Avoid stale pattern".into(),
+            file_path: Some("src/lib.rs".into()),
+            area: Some("rust".into()),
+            created_at: None,
+        })
+        .await
+        .unwrap();
+
+        // Seed at t0:
+        // - `no-direct-unwrap`: 2 distinct recent runs -> corroborated (queued sweep 1)
+        // - `no-env-set`: 2 distinct recent runs -> corroborated (capped sweep 1, queued sweep 2)
+        // - `stale-rule`: 1 fresh + 1 decayed -> NOT corroborated
+        // - `single-run`: 1 fresh run -> NOT corroborated
+        h.db.mutations().clock().pin(Some(t0));
+        for (run_id, rule_ref, summary) in [
+            (
+                "r-unwrap-1",
+                "no-direct-unwrap",
+                "Avoid unwrap on Option in parser",
+            ),
+            (
+                "r-unwrap-2",
+                "no-direct-unwrap",
+                "Avoid unwrap on Result in handler",
+            ),
+            (
+                "r-env-1",
+                "no-env-set",
+                "Avoid mutating process env in tests",
+            ),
+            ("r-env-2", "no-env-set", "Avoid std::env::set_var in worker"),
+            ("r-stale-2", "stale-rule", "Avoid stale pattern"),
+            ("r-single-1", "single-run", "One-off finding"),
+        ] {
+            h.db.record_work_lesson(RecordWorkLessonRequest {
+                id: None,
+                target_id: "demo".into(),
+                run_id: Some(run_id.into()),
+                attempt: Some(1),
+                issue_ref: None,
+                pr_url: None,
+                source_kind: "review_finding".into(),
+                explicitness: "observed".into(),
+                scope: "repo".into(),
+                rule_ref: Some(rule_ref.into()),
+                repeat_violation: true,
+                deterministic_check_candidate: true,
+                summary: summary.into(),
+                file_path: Some("src/lib.rs".into()),
+                area: Some("rust".into()),
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        // Sweep 1: finds 2 corroborated clusters, queues 1, caps 1.
+        let s1 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s1.clusters_found, 2);
+        assert_eq!(s1.queued_runs.len(), 1);
+        assert_eq!(s1.skipped_cap, 1);
+        let run1_id = s1.queued_runs[0].clone();
+
+        // Sweep 2: dedupes the first cluster, queues the second cluster.
+        let s2 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s2.deduped_existing, 1);
+        assert_eq!(s2.queued_runs.len(), 1);
+        assert_eq!(s2.skipped_cap, 0);
+
+        // Sweep 3: both clusters deduped.
+        let s3 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s3.deduped_existing, 2);
+        assert!(s3.queued_runs.is_empty());
+
+        // Drive run1 through coding -> packaging -> verification + lint-proof -> review -> ready.
+        let cancel = CancellationToken::new();
+        for _ in 0..10 {
+            h.controller.run_tick(cancel.clone(), true).await.unwrap();
+            let r =
+                h.db.read_handle()
+                    .run_by_id(&run1_id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            if r.stage == "ready" {
+                break;
+            }
+        }
+        let ready =
+            h.db.read_handle()
+                .run_by_id(&run1_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(ready.stage, "ready", "summary: {}", ready.summary);
+
+        let calls = h.verifier.calls.lock().unwrap().clone();
+        assert!(
+            calls
+                .iter()
+                .any(|(phase, stages)| phase == "lint-proof"
+                    && stages == &vec!["lint-proof".to_owned()]),
+            "expected lint-proof verifier phase call, got: {calls:?}"
+        );
+
+        // Publish draft PR: must remain draft (never auto-promoted) and include lint-proof evidence.
+        h.controller
+            .handle_rpc(json!({
+                "action": "publish",
+                "run_id": run1_id,
+                "head": ready.head.as_deref().unwrap()
+            }))
+            .await
+            .unwrap();
+        h.controller.run_tick(cancel.clone(), true).await.unwrap();
+        assert!(
+            h.github.ready_prs.lock().unwrap().is_empty(),
+            "lint-graduation PR must stay draft for human review"
+        );
+        let bodies = h.github.created_pr_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            bodies[0].contains("Orderup declarative AST lint graduation draft PR for `demo`"),
+            "body:\n{}",
+            bodies[0]
+        );
+        assert!(
+            bodies[0].contains("| `lint-proof` | PASS | 1 ast-grep rule(s) (`no-direct-unwrap`), 1 test file(s) · `ast-grep test` passed · frozen base scan clean |"),
+            "body:\n{}",
+            bodies[0]
+        );
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn lint_graduation_retries_after_terminal_failure_cooldown_and_respects_bounds_and_merged(
+    ) {
+        use order_up_db::{RecordRunEventRequest, RecordWorkLessonRequest};
+
+        let h = setup_harness(CoderBehavior::LintGraduation, true).await;
+        let projects_path = h.controller.config().projects_file.clone().unwrap();
+        let mut projects_toml = std::fs::read_to_string(&projects_path).unwrap();
+        projects_toml.push_str(
+            "\n[targets.demo.dreams]\nenabled = true\nlint_graduation = true\nlint_graduation_max_per_sweep = 4\nlint_graduation_decay_days = 30\n",
+        );
+        std::fs::write(&projects_path, projects_toml).unwrap();
+
+        let t0 = time::macros::datetime!(2026-12-15 12:00 UTC);
+        h.db.mutations().clock().pin(Some(t0));
+
+        for (run_id, rule_ref, summary) in [
+            ("r-fail-1", "flaky-rule", "Avoid flaky pattern in parser"),
+            ("r-fail-2", "flaky-rule", "Avoid flaky pattern in handler"),
+            ("r-done-1", "merged-rule", "Avoid merged pattern in parser"),
+            ("r-done-2", "merged-rule", "Avoid merged pattern in handler"),
+        ] {
+            h.db.record_work_lesson(RecordWorkLessonRequest {
+                id: None,
+                target_id: "demo".into(),
+                run_id: Some(run_id.into()),
+                attempt: Some(1),
+                issue_ref: None,
+                pr_url: None,
+                source_kind: "review_finding".into(),
+                explicitness: "observed".into(),
+                scope: "repo".into(),
+                rule_ref: Some(rule_ref.into()),
+                repeat_violation: true,
+                deterministic_check_candidate: true,
+                summary: summary.into(),
+                file_path: Some("src/lib.rs".into()),
+                area: Some("rust".into()),
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        // Sweep 1 queues both corroborated clusters.
+        let s1 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s1.queued_runs.len(), 2);
+
+        let mut flaky_run_id = None;
+        let mut merged_run_id = None;
+        for id in &s1.queued_runs {
+            let row = h.db.read_handle().run_by_id(id).await.unwrap().unwrap();
+            if row.title.contains("flaky-rule") {
+                flaky_run_id = Some(id.clone());
+            } else if row.title.contains("merged-rule") {
+                merged_run_id = Some(id.clone());
+            }
+        }
+        let flaky_1 = flaky_run_id.expect("flaky-rule run queued");
+        let merged_1 = merged_run_id.expect("merged-rule run queued");
+
+        // Mark `merged-rule` as merged and `flaky-rule` as failed at t0.
+        h.db.record_run_event(RecordRunEventRequest {
+            run_id: merged_1.clone(),
+            stage: "merged".into(),
+            summary: "Merged graduation PR".into(),
+            stamp: None,
+            notice: None,
+            emit_outbox: false,
+        })
+        .await
+        .unwrap();
+        h.db.record_run_event(RecordRunEventRequest {
+            run_id: flaky_1.clone(),
+            stage: "failed".into(),
+            summary: "Transient sandbox failure".into(),
+            stamp: None,
+            notice: None,
+            emit_outbox: false,
+        })
+        .await
+        .unwrap();
+
+        // Immediate sweep within 24h cooldown: merged is deduped, failed is cooling down (not tight-looped).
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::hours(2)));
+        let s2 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert!(s2.queued_runs.is_empty());
+        assert_eq!(s2.deduped_existing, 1);
+        assert_eq!(s2.cooling_down_failed, 1);
+        assert_eq!(s2.exhausted_failed, 0);
+
+        // After 25h cooldown: retry #1 is queued for `flaky-rule`; `merged-rule` stays deduped.
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::hours(25)));
+        let s3 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s3.queued_runs.len(), 1);
+        assert_eq!(s3.deduped_existing, 1);
+        let flaky_2 = s3.queued_runs[0].clone();
+        assert_ne!(flaky_2, flaky_1);
+
+        // Fail retry #1, advance 25h, queue retry #2, fail retry #2.
+        h.db.record_run_event(RecordRunEventRequest {
+            run_id: flaky_2.clone(),
+            stage: "failed".into(),
+            summary: "Second failure".into(),
+            stamp: None,
+            notice: None,
+            emit_outbox: false,
+        })
+        .await
+        .unwrap();
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::hours(50)));
+        let s4 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s4.queued_runs.len(), 1);
+        let flaky_3 = s4.queued_runs[0].clone();
+        assert_ne!(flaky_3, flaky_1);
+        assert_ne!(flaky_3, flaky_2);
+
+        h.db.record_run_event(RecordRunEventRequest {
+            run_id: flaky_3.clone(),
+            stage: "failed".into(),
+            summary: "Third failure".into(),
+            stamp: None,
+            notice: None,
+            emit_outbox: false,
+        })
+        .await
+        .unwrap();
+
+        // After another 25h on the SAME evidence snapshot: retries are exhausted (bounded!).
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::hours(75)));
+        let s5 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert!(s5.queued_runs.is_empty());
+        assert_eq!(s5.deduped_existing, 1);
+        assert_eq!(s5.exhausted_failed, 1);
+
+        // Adding fresh corroborating evidence for both rules unlocks a new attempt for `flaky-rule`
+        // (after cooldown) while `merged-rule` remains permanently deduped.
+        for (run_id, rule_ref) in [("r-fail-3", "flaky-rule"), ("r-done-3", "merged-rule")] {
+            h.db.record_work_lesson(RecordWorkLessonRequest {
+                id: None,
+                target_id: "demo".into(),
+                run_id: Some(run_id.into()),
+                attempt: Some(1),
+                issue_ref: None,
+                pr_url: None,
+                source_kind: "review_finding".into(),
+                explicitness: "observed".into(),
+                scope: "repo".into(),
+                rule_ref: Some(rule_ref.into()),
+                repeat_violation: true,
+                deterministic_check_candidate: true,
+                summary: "Fresh corroborating finding".into(),
+                file_path: Some("src/main.rs".into()),
+                area: Some("rust".into()),
+                created_at: None,
+            })
+            .await
+            .unwrap();
+        }
+        let s6 = h
+            .controller
+            .run_lint_graduation_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s6.queued_runs.len(), 1);
+        assert_eq!(s6.deduped_existing, 1);
+        assert_eq!(s6.exhausted_failed, 0);
+        assert_ne!(s6.queued_runs[0], flaky_1);
+        assert_ne!(s6.queued_runs[0], flaky_2);
+        assert_ne!(s6.queued_runs[0], flaky_3);
+
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn scheduled_test_weeding_audits_frozen_mirror_dedupes_and_respects_cooldown() {
+        let h = setup_harness(CoderBehavior::AddRoutineUpkeepFiles, true).await;
+        let t0 = time::macros::datetime!(2026-12-20 12:00 UTC);
+        h.db.mutations().clock().pin(Some(t0));
+
+        // Build a bare mirror at the controller's expected mirror_path containing
+        // brittle snapshot, mock-heavy, and playground tests + [test_weeding] policy.
+        let reg = h.controller.config().load_registry();
+        let profile = reg.targets.get("demo").unwrap();
+        let mirror = order_up_adapters::git::mirror_path(
+            &h.controller.config().state,
+            "demo",
+            &profile.repository,
+            &profile.branch,
+        );
+        let work_seed = h.controller.config().state.join("seed-weeding-repo");
+        std::fs::create_dir_all(work_seed.join("web/__tests__")).unwrap();
+        std::fs::create_dir_all(work_seed.join("playground")).unwrap();
+        let git_in = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["-c", "commit.gpgsign=false", "-C"])
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_in(&work_seed, &["init", "-q", "-b", &profile.branch]);
+        std::fs::write(
+            work_seed.join(".order-up.toml"),
+            r#"
+version = 2
+[stages.unit]
+name = "Unit"
+trigger = ["verification"]
+argv = ["true"]
+
+[test_weeding]
+enabled = true
+max_findings = 10
+slow_ms = 5000
+playground_paths = ["playground/**"]
+max_removed_tests_per_pr = 5
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            work_seed.join("web/__tests__/card.test.tsx"),
+            "it('renders', () => { expect(el.innerHTML).toMatchSnapshot(); });\n",
+        )
+        .unwrap();
+        std::fs::write(
+            work_seed.join("playground/demo_test.rs"),
+            "#[test] fn t1() {}\n#[test] fn t2() {}\n#[test] fn t3() {}\n#[test] fn t4() {}\n",
+        )
+        .unwrap();
+        git_in(&work_seed, &["add", "."]);
+        git_in(
+            &work_seed,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "seed",
+            ],
+        );
+        std::fs::create_dir_all(mirror.parent().unwrap()).unwrap();
+        git_in(
+            &work_seed,
+            &[
+                "clone",
+                "--bare",
+                "-q",
+                work_seed.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+
+        // Locked mirror or repair-flagged mirror must be skipped cleanly without scanning.
+        {
+            let _exclusive = order_up_adapters::git::MirrorLock::try_acquire(
+                &mirror,
+                order_up_adapters::git::MirrorLockMode::Exclusive,
+            )
+            .unwrap();
+            let locked = h
+                .controller
+                .run_test_weeding_for_target_now("demo")
+                .await
+                .unwrap();
+            assert!(locked.skipped_no_mirror);
+            assert!(locked.queued_runs.is_empty());
+        }
+        let repair_flag = mirror.with_extension("repair");
+        std::fs::write(&repair_flag, b"repair").unwrap();
+        let repairing = h
+            .controller
+            .run_test_weeding_for_target_now("demo")
+            .await
+            .unwrap();
+        assert!(repairing.skipped_no_mirror);
+        assert!(repairing.queued_runs.is_empty());
+        std::fs::remove_file(&repair_flag).unwrap();
+
+        // Sweep 1: enabled via base-frozen `.order-up.toml` [test_weeding]; queues 1 draft run.
+        let s1 = h
+            .controller
+            .run_test_weeding_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s1.findings_found, 2);
+        assert_eq!(s1.baseline_test_count, 5);
+        assert_eq!(s1.queued_runs.len(), 1);
+        let run1_id = s1.queued_runs[0].clone();
+
+        let run1 =
+            h.db.read_handle()
+                .run_by_id(&run1_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(run1.identifier.starts_with("WEED-"));
+        assert_eq!(
+            order_up_core::lessons::run_task_kind(run1.task_spec.as_deref()).as_deref(),
+            Some(order_up_core::lessons::TEST_WEEDING_TASK)
+        );
+        let tw_inputs =
+            order_up_core::lessons::test_weeding_inputs(run1.task_spec.as_deref()).unwrap();
+        assert_eq!(tw_inputs.baseline_test_count, 5);
+        assert_eq!(tw_inputs.findings_count, 2);
+        assert_eq!(tw_inputs.max_removed_tests_per_pr, 5);
+
+        // Sweep 2 while run1 is active: deduped (never queues duplicate active weeding PRs).
+        let s2 = h
+            .controller
+            .run_test_weeding_for_target_now("demo")
+            .await
+            .unwrap();
+        assert!(s2.queued_runs.is_empty());
+        assert_eq!(s2.deduped_existing, 1);
+
+        // Mark run1 as failed -> immediate sweep is in 6h cooldown; after 7h retry #1 queues.
+        h.db.record_run_event(RecordRunEventRequest {
+            run_id: run1_id.clone(),
+            stage: "failed".into(),
+            summary: "Transient failure".into(),
+            stamp: None,
+            notice: None,
+            emit_outbox: false,
+        })
+        .await
+        .unwrap();
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::hours(2)));
+        let s3 = h
+            .controller
+            .run_test_weeding_for_target_now("demo")
+            .await
+            .unwrap();
+        assert!(s3.queued_runs.is_empty());
+        assert_eq!(s3.cooling_down_failed, 1);
+
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::hours(7)));
+        let s4 = h
+            .controller
+            .run_test_weeding_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s4.queued_runs.len(), 1);
+        let run2_id = s4.queued_runs[0].clone();
+        assert_ne!(run2_id, run1_id);
+
+        // Explicit human close on run2 suppresses re-opening for this snapshot.
+        h.db.record_run_event(RecordRunEventRequest {
+            run_id: run2_id,
+            stage: "closed".into(),
+            summary: "Closed by reviewer".into(),
+            stamp: None,
+            notice: None,
+            emit_outbox: false,
+        })
+        .await
+        .unwrap();
+        let s5 = h
+            .controller
+            .run_test_weeding_for_target_now("demo")
+            .await
+            .unwrap();
+        assert!(s5.queued_runs.is_empty());
+        assert_eq!(s5.deduped_existing, 1);
+
+        // Even when a brand new finding changes `audit_fingerprint` (cross-fingerprint),
+        // target-level `test_weeding_cooldown_days` (14d) blocks immediate re-opening,
+        // and once 15d elapse a fresh weeding run queues cleanly.
+        std::fs::write(
+            work_seed.join("web/__tests__/extra.test.tsx"),
+            "it('extra', () => { expect(el.innerHTML).toMatchSnapshot(); });\n",
+        )
+        .unwrap();
+        git_in(&work_seed, &["add", "."]);
+        git_in(
+            &work_seed,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "new finding",
+            ],
+        );
+        git_in(
+            &work_seed,
+            &["push", "-q", mirror.to_str().unwrap(), &profile.branch],
+        );
+
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::days(3)));
+        let s6 = h
+            .controller
+            .run_test_weeding_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s6.findings_found, 3);
+        assert!(
+            s6.queued_runs.is_empty(),
+            "cooldown must still block new fingerprint within 14d"
+        );
+        assert_eq!(s6.deduped_existing, 1);
+
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::days(15)));
+        let s7 = h
+            .controller
+            .run_test_weeding_for_target_now("demo")
+            .await
+            .unwrap();
+        assert_eq!(s7.findings_found, 3);
+        assert_eq!(s7.queued_runs.len(), 1);
+
+        close_writer(h.writer).await;
+    }
+
+    #[tokio::test]
+    async fn post_staging_failure_opens_deduped_draft_revert_pr_and_respects_boundaries() {
+        let h = setup_harness(CoderBehavior::AddRoutineUpkeepFiles, true).await;
+        let t0 = time::macros::datetime!(2026-12-20 12:00 UTC);
+        h.db.mutations().clock().pin(Some(t0));
+
+        // Seed a fresh commit onto the bare remote so `post_staging_revert` can revert it cleanly.
+        let seed_dir = h.state_dir.join("seed-post-staging");
+        let git_in = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_DATE", "2026-12-20T11:30:00+00:00")
+                .env("GIT_COMMITTER_DATE", "2026-12-20T11:30:00+00:00")
+                .args(["-c", "commit.gpgsign=false", "-C"])
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let clone_out = std::process::Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "clone",
+                "-q",
+                h.bare_repo.to_str().unwrap(),
+                seed_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(clone_out.status.success());
+
+        std::fs::write(seed_dir.join("staging_ui.txt"), "broken checkout layout\n").unwrap();
+        git_in(&seed_dir, &["add", "staging_ui.txt"]);
+        git_in(
+            &seed_dir,
+            &[
+                "-c",
+                "user.name=Dev",
+                "-c",
+                "user.email=dev@example.invalid",
+                "commit",
+                "-qm",
+                "feat(ui): adjust checkout spacing",
+            ],
+        );
+        let offending_sha = git_in(&seed_dir, &["rev-parse", "HEAD"]);
+        git_in(&seed_dir, &["push", "-q", "origin", "main"]);
+
+        let failure_ctx = order_up_controller::post_staging_revert::PostStagingFailureContext {
+            offending_sha: offending_sha.clone(),
+            offending_pr_url: Some("https://github.com/example/demo/pull/99".to_owned()),
+            offending_run_id: Some("run-99".to_owned()),
+            failing_stage: "staging-smoke".to_owned(),
+            failing_trigger: "post-staging-deploy".to_owned(),
+            failing_receipt_id: Some(777),
+            failing_summary: "Checkout submit button missing after staging deploy".to_owned(),
+            trace_diff_headline: Some("new error span ui::checkout".to_owned()),
+            visual_artifacts: vec![order_up_core::visual_qa::BrowserVisualArtifactRef {
+                artifact_id: "vis-0123456789abcdef01234567".to_owned(),
+                criterion: "checkout-flow".to_owned(),
+                step: 2,
+                kind: order_up_core::visual_qa::VisualArtifactKind::Failure,
+                outcome: order_up_core::visual_qa::VisualArtifactOutcome::Fail,
+                mime: order_up_core::visual_qa::VisualArtifactMime::Jpeg,
+                sha256: "e".repeat(64),
+                byte_len: 12_345,
+                width: Some(1280),
+                height: Some(720),
+            }],
+        };
+
+        // 1. Disabled by default: skips cleanly without touching GitHub.
+        let disabled = h
+            .controller
+            .handle_post_staging_failure("demo", failure_ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            disabled,
+            order_up_controller::post_staging_revert::PostStagingRevertOutcome::SkippedDisabled
+        );
+
+        // 2. Production target refuses even when opted in.
+        let projects_path = h.controller.config().projects_file.clone().unwrap();
+        let orig_projects = std::fs::read_to_string(&projects_path).unwrap();
+        let prod_base: String = orig_projects
+            .lines()
+            .map(|line| {
+                if line.trim_start().starts_with("deployment =") {
+                    "deployment = \"Production\""
+                } else {
+                    line
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prod_projects = format!(
+            "{prod_base}\n[targets.demo.post_staging_revert]\nenabled = true\nmax_age_hours = 24\ncooldown_hours = 4\n"
+        );
+        std::fs::write(&projects_path, &prod_projects).unwrap();
+        let prod_blocked = h
+            .controller
+            .handle_post_staging_failure("demo", failure_ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            prod_blocked,
+            order_up_controller::post_staging_revert::PostStagingRevertOutcome::SkippedProductionProtected
+        );
+
+        // 3. Opted-in staging target opens a clean DRAFT revert PR linked to receipt/trace/visuals.
+        let staging_projects = format!(
+            "{orig_projects}\n[targets.demo.post_staging_revert]\nenabled = true\nmax_age_hours = 24\ncooldown_hours = 4\n"
+        );
+        std::fs::write(&projects_path, &staging_projects).unwrap();
+        let opened = h
+            .controller
+            .handle_post_staging_failure("demo", failure_ctx.clone())
+            .await
+            .unwrap();
+        let (run_id, pr_url, branch) = match opened {
+            order_up_controller::post_staging_revert::PostStagingRevertOutcome::OpenedDraftPr(
+                opened,
+            ) => (opened.run_id, opened.pr_url, opened.branch),
+            other => panic!("expected OpenedDraftPr, got {other:?}"),
+        };
+        assert!(branch.starts_with("revert/post-staging-"));
+        assert!(pr_url.contains("/pull/"));
+
+        let stored =
+            h.db.read_handle()
+                .run_by_id(&run_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            order_up_core::lessons::run_task_kind(stored.task_spec.as_deref()).as_deref(),
+            Some(order_up_core::lessons::POST_STAGING_REVERT_TASK)
+        );
+        assert_eq!(stored.stage, "pr_open");
+        assert_eq!(stored.pr_url.as_deref(), Some(pr_url.as_str()));
+        assert!(stored
+            .instructions
+            .contains("Draft only — human approval required"));
+        assert!(stored.instructions.contains("`#777`"));
+        assert!(stored.instructions.contains("new error span ui::checkout"));
+        assert!(stored.instructions.contains("vis-0123456789abcdef01234567"));
+
+        // 4. Repeat failure on the same commit is deduped.
+        let deduped = h
+            .controller
+            .handle_post_staging_failure("demo", failure_ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            deduped,
+            order_up_controller::post_staging_revert::PostStagingRevertOutcome::SkippedDeduped(
+                order_up_controller::post_staging_revert::DedupedSkip {
+                    existing_run_id: run_id.clone()
+                }
+            )
+        );
+
+        // 5. A second distinct commit within cooldown_hours is rate-limited.
+        std::fs::write(seed_dir.join("staging_ui2.txt"), "second change\n").unwrap();
+        git_in(&seed_dir, &["add", "staging_ui2.txt"]);
+        git_in(
+            &seed_dir,
+            &[
+                "-c",
+                "user.name=Dev",
+                "-c",
+                "user.email=dev@example.invalid",
+                "commit",
+                "-qm",
+                "feat(ui): second tweak",
+            ],
+        );
+        let second_sha = git_in(&seed_dir, &["rev-parse", "HEAD"]);
+        git_in(&seed_dir, &["push", "-q", "origin", "main"]);
+
+        let mut second_ctx = failure_ctx.clone();
+        second_ctx.offending_sha = second_sha;
+        let cooled = h
+            .controller
+            .handle_post_staging_failure("demo", second_ctx.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            cooled,
+            order_up_controller::post_staging_revert::PostStagingRevertOutcome::SkippedCooldown(
+                order_up_controller::post_staging_revert::CooldownSkip { cooldown_hours: 4 }
+            )
+        );
+
+        // 6. Once cooldown_hours elapse, a second distinct commit opens a second draft
+        //    revert PR cleanly EVEN WHILE the first revert run remains open at `pr_open`.
+        h.db.mutations()
+            .clock()
+            .pin(Some(t0 + time::Duration::hours(5)));
+        let second_opened = h
+            .controller
+            .handle_post_staging_failure("demo", second_ctx)
+            .await
+            .unwrap();
+        match second_opened {
+            order_up_controller::post_staging_revert::PostStagingRevertOutcome::OpenedDraftPr(
+                opened2,
+            ) => {
+                assert_ne!(opened2.run_id, run_id);
+                let stored2 =
+                    h.db.read_handle()
+                        .run_by_id(&opened2.run_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(stored2.stage, "pr_open");
+                assert!(stored2.pr_url.is_some());
+            }
+            other => panic!("expected second OpenedDraftPr after cooldown, got {other:?}"),
+        }
+
+        close_writer(h.writer).await;
     }
 }

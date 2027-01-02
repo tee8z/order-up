@@ -423,6 +423,44 @@ impl ActionsCheckGate {
     }
 }
 
+/// Ordered repository data sensitivity tier used to correlate target repos
+/// with provider subscription terms (`public < private < confidential`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum DataTier {
+    /// Public / open-source repositories where broad consumer model terms are acceptable.
+    Public,
+    /// Private repositories (default fail-closed tier when omitted from `projects.toml`).
+    #[default]
+    Private,
+    /// Customer/partner confidential or regulated repositories requiring TEE or verified Enterprise/ZDR terms.
+    Confidential,
+}
+
+impl DataTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Private => "private",
+            Self::Confidential => "confidential",
+        }
+    }
+
+    /// Returns `true` when a provider cleared up to `self` may handle a target
+    /// classified at `required`.
+    pub const fn allows(self, required: Self) -> bool {
+        (self as u8) >= (required as u8)
+    }
+}
+
+impl std::fmt::Display for DataTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 const fn default_auto_open_pr() -> bool {
     true
 }
@@ -489,6 +527,63 @@ pub struct TargetProfile {
     /// Opt-in owner-authorized workflow proposal policy (strictly disabled by default).
     #[serde(default)]
     pub workflow_proposals: TargetWorkflowProposalsConfig,
+    /// Opt-in post-staging-deploy failure -> draft revert PR policy.
+    /// Disabled by default; never auto-merges or triggers production rollbacks.
+    #[serde(default)]
+    pub post_staging_revert: PostStagingRevertConfig,
+    /// Data sensitivity tier for correlating targets with provider subscription
+    /// terms (`public` < `private` < `confidential`; defaults fail-closed to `private`).
+    #[serde(default)]
+    pub data_tier: DataTier,
+}
+
+const fn default_post_staging_revert_max_age_hours() -> u32 {
+    24
+}
+
+const fn default_post_staging_revert_cooldown_hours() -> u32 {
+    4
+}
+
+/// Opt-in per-target policy allowing Order Up to open a clean **draft** revert PR
+/// when a configured `post-staging-deploy` verification fails on a newly landed change.
+///
+/// Hard boundary: draft PRs only — never auto-merges and never triggers production
+/// rollbacks or release workflows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostStagingRevertConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_post_staging_revert_max_age_hours")]
+    pub max_age_hours: u32,
+    #[serde(default = "default_post_staging_revert_cooldown_hours")]
+    pub cooldown_hours: u32,
+}
+
+impl Default for PostStagingRevertConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_age_hours: default_post_staging_revert_max_age_hours(),
+            cooldown_hours: default_post_staging_revert_cooldown_hours(),
+        }
+    }
+}
+
+impl PostStagingRevertConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=168).contains(&self.max_age_hours) {
+            return Err(OrderUpError::Config(
+                "post_staging_revert.max_age_hours must be between 1 and 168".to_owned(),
+            ));
+        }
+        if !(1..=168).contains(&self.cooldown_hours) {
+            return Err(OrderUpError::Config(
+                "post_staging_revert.cooldown_hours must be between 1 and 168".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl TargetProfile {
@@ -617,6 +712,7 @@ impl TargetProfile {
         self.workflow_proposals
             .validate()
             .map_err(|err| OrderUpError::Config(err.to_string()))?;
+        self.post_staging_revert.validate()?;
         if !is_valid_target_id(key) {
             return Err(OrderUpError::Config(format!(
                 "Invalid project target ID: {key}"

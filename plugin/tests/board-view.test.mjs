@@ -223,6 +223,10 @@ test("a panel asks about one agent, not about which card its work sits under", (
 });
 
 test("a workspace row says the stage, and says it louder when it waits on a person", () => {
+  assert.deepEqual(badge(placed("review-1", {stage:"review", status:"done"})),
+    {label:"Review complete", tone:"muted"});
+  assert.deepEqual(signal(row("review", {status:"done"})), {label:"Review complete", attention:false});
+  assert.deepEqual(signal(row("review")), {label:"Review", attention:false});
   assert.deepEqual(badge(placed("run-1")), {label:"Coding", tone:"muted"});
   assert.deepEqual(badge(placed("run-1", {needsYou:true, stage:"verifying"})),
     {label:"Verifying", tone:"warning"});

@@ -64,6 +64,17 @@ let
       command = [ "/run/current-system/sw/bin/order-up-cook-${name}" "--acp" ];
       options = { auto_accept = true; };
     }
+    else if spec.adapter == "grok" then base // {
+      extends = "acp";
+      command = [
+        "/run/current-system/sw/bin/order-up-cook-${name}"
+        "agent"
+        "--always-approve"
+        "--no-leader"
+        "stdio"
+      ];
+      options = { auto_accept = true; };
+    }
     else throw "Unknown order up provider adapter: ${spec.adapter}";
 
   providersManifest = lib.mapAttrs' (name: spec:
@@ -86,6 +97,8 @@ let
       model_families = spec.modelFamilies;
     } // lib.optionalAttrs spec.catalog {
       catalog = true;
+    } // lib.optionalAttrs ((spec.dataTier or null) != null) {
+      max_data_tier = spec.dataTier;
     } // lib.optionalAttrs (spec.reconModel != null) {
       recon_model = spec.reconModel;
     } // lib.optionalAttrs (spec.advisorModel != null) {

@@ -395,6 +395,8 @@ pub struct GateAdmission {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bumpable: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yield_to_ordinary: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bumps: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
@@ -430,6 +432,7 @@ const KNOWN_ADMISSION_KEYS: &[&str] = &[
     "class",
     "priority",
     "bumpable",
+    "yield_to_ordinary",
     "bumps",
     "owner",
     "timeout_seconds",
@@ -560,6 +563,7 @@ impl GateAdmission {
             class: opt_str_field(map, "class"),
             priority: map.get("priority").and_then(Value::as_i64),
             bumpable: map.get("bumpable").and_then(Value::as_bool),
+            yield_to_ordinary: map.get("yield_to_ordinary").and_then(Value::as_bool),
             bumps: opt_string_vec_field(map, "bumps"),
             owner: opt_str_field(map, "owner"),
             timeout_seconds: opt_u64_field(map, "timeout_seconds"),
@@ -602,6 +606,9 @@ impl GateAdmission {
         }
         if other.bumpable.is_some() {
             self.bumpable = other.bumpable;
+        }
+        if other.yield_to_ordinary.is_some() {
+            self.yield_to_ordinary = other.yield_to_ordinary;
         }
         if other.bumps.is_some() {
             self.bumps = other.bumps.clone();
@@ -1822,6 +1829,101 @@ fn admit_now(
     Ok((1, mem, jobs))
 }
 
+struct TempMarkerGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempMarkerGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempMarkerGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn publish_bump_marker_at<W, R>(
+    tmp_marker: &Path,
+    marker: &Path,
+    body: &BumpMarker,
+    write_fn: W,
+    rename_fn: R,
+) -> Result<()>
+where
+    W: FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
+    R: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    match std::fs::symlink_metadata(marker) {
+        Ok(meta) if meta.file_type().is_file() => return Ok(()),
+        Ok(_) => {
+            bail!(
+                "Cannot publish lab-gate bump marker {}: path is not a regular file",
+                marker.display()
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspecting lab-gate bump marker {}", marker.display()));
+        }
+    }
+
+    let encoded = serde_json::to_string(body).context("encoding lab-gate bump marker")?;
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(tmp_marker)
+        .with_context(|| {
+            format!(
+                "creating lab-gate bump marker temp file {}",
+                tmp_marker.display()
+            )
+        })?;
+    // Arm cleanup guard only after `create_new` succeeds so an AlreadyExists collision
+    // never unlinks a pre-existing file this call did not create.
+    let mut guard = TempMarkerGuard::new(tmp_marker.to_path_buf());
+    write_fn(&mut file, encoded.as_bytes()).with_context(|| {
+        format!(
+            "writing lab-gate bump marker temp file {}",
+            tmp_marker.display()
+        )
+    })?;
+    drop(file);
+    rename_fn(tmp_marker, marker)
+        .with_context(|| format!("publishing lab-gate bump marker {}", marker.display()))?;
+    guard.disarm();
+    Ok(())
+}
+
+fn write_and_flush_temp_file(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
+    file.write_all(bytes)?;
+    file.flush()
+}
+
+fn publish_bump_marker(directory: &Path, marker: &Path, body: &BumpMarker) -> Result<()> {
+    let tmp_marker = directory.join(format!(
+        ".bump-{}-{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    publish_bump_marker_at(
+        &tmp_marker,
+        marker,
+        body,
+        write_and_flush_temp_file,
+        |tmp, dst| std::fs::rename(tmp, dst),
+    )
+}
+
 /// Claim `admission`'s budget in the pool ledger when live host RAM allows.
 pub fn claim_stage_budget(
     home: &Path,
@@ -1830,6 +1932,20 @@ pub fn claim_stage_budget(
     request: Option<&Path>,
     admission: Option<&GateAdmission>,
 ) -> std::result::Result<GateBudgetGuard, AdmitError> {
+    claim_stage_budget_with_publisher(home, host, project, request, admission, publish_bump_marker)
+}
+
+fn claim_stage_budget_with_publisher<P>(
+    home: &Path,
+    host: &HostMemory,
+    project: Option<&str>,
+    request: Option<&Path>,
+    admission: Option<&GateAdmission>,
+    mut publisher: P,
+) -> std::result::Result<GateBudgetGuard, AdmitError>
+where
+    P: FnMut(&Path, &Path, &BumpMarker) -> Result<()>,
+{
     let directory = home.join(POOL_DIR);
     std::fs::create_dir_all(&directory).map_err(|e| AdmitError::Fatal(e.into()))?;
     let mutex = OpenOptions::new()
@@ -1882,14 +1998,26 @@ pub fn claim_stage_budget(
                 .as_deref()
                 .map(|arr| arr.iter().map(String::as_str).collect())
                 .unwrap_or_default();
+            let current_is_background = current.lane == Some(RequestedLane::Background);
+            let current_priority = current.priority.unwrap_or(default_priority);
             let victim_indices: Vec<usize> = active
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, item)| {
                     item.admission.owner.as_deref().filter(|s| !s.is_empty())?;
-                    let bumpable = item.admission.bumpable.unwrap_or(false);
-                    let cls = item.admission.class.as_deref()?;
-                    (bumpable && current_bumps.contains(cls)).then_some(idx)
+                    if !item.admission.bumpable.unwrap_or(false) {
+                        return None;
+                    }
+                    let class_match = item
+                        .admission
+                        .class
+                        .as_deref()
+                        .is_some_and(|cls| current_bumps.contains(cls));
+                    let scheduled_verifier_yield = !current_is_background
+                        && item.admission.lane == Some(RequestedLane::Background)
+                        && item.admission.yield_to_ordinary.unwrap_or(false)
+                        && current_priority > item.admission.priority.unwrap_or(default_priority);
+                    (class_match || scheduled_verifier_yield).then_some(idx)
                 })
                 .collect();
             if victim_indices.is_empty() {
@@ -1911,16 +2039,12 @@ pub fn claim_stage_budget(
             for &idx in &victim_indices {
                 if let Some(owner) = active[idx].admission.owner.as_deref() {
                     let marker = bump_marker(home, owner);
-                    if !marker.exists() {
-                        let body = BumpMarker {
-                            by: current_class.map(str::to_string),
-                            project: project.map(str::to_string),
-                            at: unix_timestamp_f64(),
-                        };
-                        if let Ok(encoded) = serde_json::to_string(&body) {
-                            let _ = std::fs::write(&marker, encoded);
-                        }
-                    }
+                    let body = BumpMarker {
+                        by: current_class.map(str::to_string),
+                        project: project.map(str::to_string),
+                        at: unix_timestamp_f64(),
+                    };
+                    publisher(&directory, &marker, &body).map_err(AdmitError::Fatal)?;
                 }
             }
             let cls_label = current_class.unwrap_or("higher-priority");
@@ -2450,6 +2574,369 @@ priority = 50
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn background_bumpable_claim_yields_to_higher_priority_normal_and_deploy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy_path = tmp.path().join("gate-policy.toml");
+        std::fs::write(&policy_path, SAMPLE_POLICY).unwrap();
+        let policy = load_policy(Some(&policy_path), true).unwrap();
+
+        let mut scheduled_fields = gate_fields(
+            &policy,
+            "campaign",
+            Some("lab-gate-verifier-scheduled.service"),
+        );
+        scheduled_fields.priority = Some(20);
+        scheduled_fields.bumpable = Some(true);
+        scheduled_fields.yield_to_ordinary = Some(true);
+        scheduled_fields.bumps = Some(Vec::new());
+
+        let scheduled = gate_budget(
+            tmp.path(),
+            &measured(8, 6),
+            "example/oracle",
+            RequestedLane::Background,
+            Some(host(31)),
+            None,
+            &[],
+            Some(&scheduled_fields),
+        )
+        .unwrap();
+
+        // Another equal-priority background claim does not bump the running sweep.
+        let mut peer_bg = scheduled_fields.clone();
+        peer_bg.owner = Some("lab-gate-verifier-scheduled-peer.service".to_string());
+        let peer_res = gate_budget(
+            tmp.path(),
+            &measured(8, 6),
+            "example/order-up",
+            RequestedLane::Background,
+            Some(HostMemory::fixed(24, 31, 10)),
+            None,
+            &[],
+            Some(&peer_bg),
+        );
+        assert!(matches!(peer_res, Err(AdmitError::Blocked(_))));
+        let marker = bump_marker(tmp.path(), "lab-gate-verifier-scheduled.service");
+        assert!(!marker.exists());
+
+        // An unrelated background campaign (yield_to_ordinary = None) runs alongside the
+        // scheduled verifier. A RAM-constrained normal PR check (bumps = []) must bump ONLY
+        // the scheduled verifier and leave the unrelated campaign untouched.
+        let mut campaign_fields = gate_fields(
+            &policy,
+            "campaign",
+            Some("lab-gate-mutants-campaign.service"),
+        );
+        campaign_fields.priority = Some(20);
+        campaign_fields.bumpable = Some(true);
+        campaign_fields.yield_to_ordinary = None;
+        campaign_fields.bumps = Some(Vec::new());
+        let campaign = gate_budget(
+            tmp.path(),
+            &measured(8, 6),
+            "example/campaign",
+            RequestedLane::Background,
+            Some(host(31)),
+            None,
+            &[],
+            Some(&campaign_fields),
+        )
+        .unwrap();
+
+        let normal_fields = gate_fields(&policy, "normal", Some("lab-gate-normal.service"));
+        let normal_ticket =
+            gate_request(tmp.path(), "example/order-up", Some(&normal_fields), None).unwrap();
+        // 10 GiB available - 3 GiB floor = 7 GiB live headroom (< 8 GiB needed),
+        // releasing scheduled's 8 GiB makes 15 GiB live and 28 - 8 = 20 GiB ledger.
+        let normal_res = gate_budget(
+            tmp.path(),
+            &measured(8, 6),
+            "example/order-up",
+            RequestedLane::Ordinary,
+            Some(HostMemory::fixed(24, 31, 10)),
+            Some(normal_ticket.path()),
+            &[],
+            Some(&normal_fields),
+        );
+        assert!(matches!(normal_res, Err(AdmitError::BumpRequested(_))));
+        let campaign_marker = bump_marker(tmp.path(), "lab-gate-mutants-campaign.service");
+        assert!(marker.exists(), "scheduled verifier must be bumped");
+        assert!(
+            !campaign_marker.exists(),
+            "unrelated background campaign must NOT be implicitly bumped by normal"
+        );
+
+        drop(scheduled);
+        let _normal = gate_budget(
+            tmp.path(),
+            &measured(8, 6),
+            "example/order-up",
+            RequestedLane::Ordinary,
+            Some(HostMemory::fixed(24, 31, 18)),
+            Some(normal_ticket.path()),
+            &[],
+            Some(&normal_fields),
+        )
+        .unwrap();
+        assert!(!marker.exists());
+        drop(_normal);
+
+        // With ONLY the unrelated background campaign running, a blocked normal request
+        // (bumps = []) stays Blocked rather than bumping the campaign.
+        let normal_blocked = gate_budget(
+            tmp.path(),
+            &measured(8, 6),
+            "example/order-up",
+            RequestedLane::Ordinary,
+            Some(HostMemory::fixed(24, 31, 10)),
+            None,
+            &[],
+            Some(&normal_fields),
+        );
+        assert!(
+            matches!(normal_blocked, Err(AdmitError::Blocked(_))),
+            "normal must not implicitly bump an unrelated background campaign"
+        );
+        assert!(!campaign_marker.exists());
+
+        // Explicit policy `bumps = ["campaign"]` (e.g. release) still bumps the campaign.
+        let rel_fields = gate_fields(&policy, "release", Some("lab-gate-release.service"));
+        let rel_res = gate_budget(
+            tmp.path(),
+            &StageContract::default(),
+            "example/campaign",
+            RequestedLane::Exclusive,
+            Some(host(31)),
+            None,
+            &[],
+            Some(&rel_fields),
+        );
+        assert!(matches!(rel_res, Err(AdmitError::BumpRequested(_))));
+        assert!(campaign_marker.exists());
+        drop(campaign);
+    }
+
+    #[test]
+    fn bump_marker_publication_failures_return_fatal_and_clean_temp_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy_path = tmp.path().join("gate-policy.toml");
+        std::fs::write(&policy_path, SAMPLE_POLICY).unwrap();
+        let policy = load_policy(Some(&policy_path), true).unwrap();
+
+        let owner = "lab-gate-verifier-scheduled-pub.service";
+        let mut scheduled_fields = gate_fields(&policy, "campaign", Some(owner));
+        scheduled_fields.priority = Some(20);
+        scheduled_fields.bumpable = Some(true);
+        scheduled_fields.yield_to_ordinary = Some(true);
+        scheduled_fields.bumps = Some(Vec::new());
+
+        let scheduled = gate_budget(
+            tmp.path(),
+            &measured(8, 6),
+            "example/oracle",
+            RequestedLane::Background,
+            Some(host(31)),
+            None,
+            &[],
+            Some(&scheduled_fields),
+        )
+        .unwrap();
+
+        let pool_dir = tmp.path().join(POOL_DIR);
+        let marker = bump_marker(tmp.path(), owner);
+        let leaked_temps = || -> Vec<PathBuf> {
+            std::fs::read_dir(&pool_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(".bump-") && n.ends_with(".tmp"))
+                })
+                .collect()
+        };
+
+        let mut normal_adm = gate_admission(
+            &measured(8, 6),
+            RequestedLane::Ordinary,
+            Some((24, 31)),
+            &[],
+        )
+        .unwrap();
+        normal_adm.merge_metadata_from(&gate_fields(
+            &policy,
+            "normal",
+            Some("lab-gate-normal-pub.service"),
+        ));
+        let tight = HostMemory::fixed(24, 31, 10);
+
+        // 1. `create_new` collision with a pre-existing sentinel file -> AdmitError::Fatal,
+        //    sentinel bytes stay intact (never unlinked), and no bump marker is published.
+        let colliding_tmp = pool_dir.join(".bump-collision-sentinel.tmp");
+        let sentinel_bytes = b"pre-existing-temp-sentinel-do-not-unlink";
+        std::fs::write(&colliding_tmp, sentinel_bytes).unwrap();
+        let collision_fail = claim_stage_budget_with_publisher(
+            tmp.path(),
+            &tight,
+            Some("example/order-up"),
+            None,
+            Some(&normal_adm),
+            |_dir, dst, body| {
+                publish_bump_marker_at(
+                    &colliding_tmp,
+                    dst,
+                    body,
+                    write_and_flush_temp_file,
+                    |src, dst| std::fs::rename(src, dst),
+                )
+            },
+        );
+        assert!(
+            matches!(collision_fail, Err(AdmitError::Fatal(_))),
+            "create_new collision must propagate as AdmitError::Fatal, got: {:?}",
+            collision_fail.err()
+        );
+        assert!(
+            !marker.exists(),
+            "create_new collision must not publish bump marker"
+        );
+        assert_eq!(
+            std::fs::read(&colliding_tmp).unwrap(),
+            sentinel_bytes,
+            "create_new collision must leave pre-existing sentinel untouched"
+        );
+        std::fs::remove_file(&colliding_tmp).unwrap();
+
+        // 2. Partial write failure -> AdmitError::Fatal, no bump marker, no leaked temp file.
+        let write_fail = claim_stage_budget_with_publisher(
+            tmp.path(),
+            &tight,
+            Some("example/order-up"),
+            None,
+            Some(&normal_adm),
+            |dir, dst, body| {
+                let tmp_path = dir.join(".bump-write-fail.tmp");
+                publish_bump_marker_at(
+                    &tmp_path,
+                    dst,
+                    body,
+                    |file, bytes| {
+                        file.write_all(&bytes[..bytes.len().min(8)])?;
+                        file.flush()?;
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "simulated partial write failure",
+                        ))
+                    },
+                    |src, dst| std::fs::rename(src, dst),
+                )
+            },
+        );
+        assert!(
+            matches!(write_fail, Err(AdmitError::Fatal(_))),
+            "partial write failure must propagate as AdmitError::Fatal, got: {:?}",
+            write_fail.err()
+        );
+        assert!(
+            !marker.exists(),
+            "failed write must not publish bump marker"
+        );
+        assert!(
+            leaked_temps().is_empty(),
+            "partial temp file must be cleaned up: {:?}",
+            leaked_temps()
+        );
+
+        // 3. Rename failure after writing temp file -> AdmitError::Fatal, no bump marker, no leaked temp.
+        let rename_fail = claim_stage_budget_with_publisher(
+            tmp.path(),
+            &tight,
+            Some("example/order-up"),
+            None,
+            Some(&normal_adm),
+            |dir, dst, body| {
+                let tmp_path = dir.join(".bump-rename-fail.tmp");
+                publish_bump_marker_at(
+                    &tmp_path,
+                    dst,
+                    body,
+                    write_and_flush_temp_file,
+                    |_src, _dst| {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "simulated rename failure",
+                        ))
+                    },
+                )
+            },
+        );
+        assert!(
+            matches!(rename_fail, Err(AdmitError::Fatal(_))),
+            "rename failure must propagate as AdmitError::Fatal, got: {:?}",
+            rename_fail.err()
+        );
+        assert!(
+            !marker.exists(),
+            "failed rename must not publish bump marker"
+        );
+        assert!(
+            leaked_temps().is_empty(),
+            "temp file must be cleaned up on rename failure: {:?}",
+            leaked_temps()
+        );
+
+        // 4. Non-regular path occupying marker -> AdmitError::Fatal without leaking temps.
+        std::fs::create_dir(&marker).unwrap();
+        let non_reg = claim_stage_budget(
+            tmp.path(),
+            &tight,
+            Some("example/order-up"),
+            None,
+            Some(&normal_adm),
+        );
+        assert!(
+            matches!(non_reg, Err(AdmitError::Fatal(_))),
+            "non-regular marker path must propagate as AdmitError::Fatal, got: {:?}",
+            non_reg.err()
+        );
+        assert!(leaked_temps().is_empty());
+        std::fs::remove_dir(&marker).unwrap();
+
+        // 5. Success control publishes valid JSON marker with no leaked temp files.
+        let ok_bump = claim_stage_budget(
+            tmp.path(),
+            &tight,
+            Some("example/order-up"),
+            None,
+            Some(&normal_adm),
+        );
+        assert!(matches!(ok_bump, Err(AdmitError::BumpRequested(_))));
+        assert!(marker.is_file());
+        let parsed: BumpMarker =
+            serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+        assert_eq!(parsed.by.as_deref(), Some("normal"));
+        assert_eq!(parsed.project.as_deref(), Some("example/order-up"));
+        assert!(leaked_temps().is_empty());
+
+        // 6. Existing valid marker is preserved intact on repeated bump request.
+        let sentinel = r#"{"by":"deploy","project":"sentinel/keep","at":1.0}"#;
+        std::fs::write(&marker, sentinel).unwrap();
+        let preserve_bump = claim_stage_budget(
+            tmp.path(),
+            &tight,
+            Some("example/order-up"),
+            None,
+            Some(&normal_adm),
+        );
+        assert!(matches!(preserve_bump, Err(AdmitError::BumpRequested(_))));
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), sentinel);
+        assert!(leaked_temps().is_empty());
+
+        drop(scheduled);
     }
 
     #[test]

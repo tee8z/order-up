@@ -20,7 +20,10 @@ use order_up_core::{
         VerificationIdentity,
     },
     land_queue::LandQueueEntry,
-    lessons::{run_task_kind, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, PR_REVIEW_TASK},
+    lessons::{
+        run_task_kind, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, LINT_GRADUATION_TASK,
+        POST_STAGING_REVERT_TASK, PR_REVIEW_TASK, TEST_WEEDING_TASK,
+    },
     model::RunRow,
     workflow_proposals::WORKFLOW_PROPOSAL_TASK,
 };
@@ -234,6 +237,9 @@ fn is_approval_paseo_excluded_task(run: &RunRow) -> bool {
         Some(
             BOOTSTRAP_VERIFICATION_TASK
                 | FRICTION_UPKEEP_TASK
+                | LINT_GRADUATION_TASK
+                | TEST_WEEDING_TASK
+                | POST_STAGING_REVERT_TASK
                 | PR_REVIEW_TASK
                 | WORKFLOW_PROPOSAL_TASK
         )
@@ -244,7 +250,13 @@ fn eligible(run: &RunRow, profile: &TargetProfile) -> bool {
     !run.is_cancelled()
         && !matches!(
             run_task_kind(run.task_spec.as_deref()).as_deref(),
-            Some(BOOTSTRAP_VERIFICATION_TASK | WORKFLOW_PROPOSAL_TASK)
+            Some(
+                BOOTSTRAP_VERIFICATION_TASK
+                    | LINT_GRADUATION_TASK
+                    | TEST_WEEDING_TASK
+                    | POST_STAGING_REVERT_TASK
+                    | WORKFLOW_PROPOSAL_TASK
+            )
         )
         && if profile.uses_git_queue() {
             run.stage == "ready"
@@ -939,7 +951,10 @@ impl Controller {
             .approvers
             .remove(name)
             .context("Missing agent approver")?;
-        let policy = self.deps.config.load_agent_policy();
+        let policy = self
+            .deps
+            .config
+            .load_agent_policy_for_target(&run.target_id);
         ensure!(
             policy.is_enrolled(&definition.provider)
                 && policy.is_valid_model_choice(&definition.provider, &definition.model)
@@ -3320,5 +3335,95 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("Check the Land Queue"), "{err}");
+    }
+
+    #[test]
+    fn lint_graduation_task_is_excluded_from_paseo_approval_and_auto_enrollment() {
+        use order_up_core::config::ProjectRegistry;
+
+        let mut run = RunRow {
+            id: "run-lint-1".to_owned(),
+            issue_id: 1,
+            identifier: "LINT-1".to_owned(),
+            title: "Graduate recurring lint check".to_owned(),
+            instructions: String::new(),
+            fingerprint: "f".repeat(64),
+            stage: "pr_open".to_owned(),
+            attempt: 1,
+            created: "2026-12-15T00:00:00Z".to_owned(),
+            updated: "2026-12-15T00:00:00Z".to_owned(),
+            head: Some("b".repeat(40)),
+            tree: Some("c".repeat(40)),
+            agent_id: None,
+            summary: String::new(),
+            pr_url: Some("https://github.com/example/demo/pull/10".to_owned()),
+            cancel: 0,
+            base: Some("a".repeat(40)),
+            target_id: "demo".to_owned(),
+            profile_hash: "p".repeat(64),
+            stage_id: String::new(),
+            stage_hash: None,
+            stage_spec: None,
+            task_spec: Some(
+                json!({
+                    "inputs": {
+                        "kind": LINT_GRADUATION_TASK,
+                        "target_id": "demo",
+                        "rule_ref": "no-direct-unwrap",
+                    }
+                })
+                .to_string(),
+            ),
+            feedback_parent: None,
+            published_head: None,
+            published_branch: None,
+            order_id: None,
+        };
+        let profile = ProjectRegistry::from_toml_str(
+            "version = 2\n[targets.demo]\nname = 'Demo'\nproject = 'DEMO'\n\
+             repository = 'example/demo'\nbranch = 'main'\ndeployment = 'test'\n\
+             merge = 'review'\n",
+        )
+        .unwrap()
+        .targets
+        .remove("demo")
+        .unwrap();
+
+        assert!(is_approval_paseo_excluded_task(&run));
+        assert!(!eligible(&run, &profile));
+
+        // Scheduled test-suite weeding draft PRs are also strictly excluded from
+        // auto-promotion and auto-landing.
+        run.task_spec = Some(
+            json!({
+                "inputs": {
+                    "kind": TEST_WEEDING_TASK,
+                    "target_id": "demo",
+                    "audit_fingerprint": "f".repeat(64),
+                }
+            })
+            .to_string(),
+        );
+        assert!(is_approval_paseo_excluded_task(&run));
+        assert!(!eligible(&run, &profile));
+
+        // Post-staging draft revert PRs are also strictly draft-only and excluded.
+        run.task_spec = Some(
+            json!({
+                "inputs": {
+                    "kind": POST_STAGING_REVERT_TASK,
+                    "offending_sha": "a".repeat(40),
+                    "failing_stage": "staging-smoke",
+                }
+            })
+            .to_string(),
+        );
+        assert!(is_approval_paseo_excluded_task(&run));
+        assert!(!eligible(&run, &profile));
+
+        // Control: an ordinary implementation run on the same merge=review profile IS eligible.
+        run.task_spec = None;
+        assert!(!is_approval_paseo_excluded_task(&run));
+        assert!(eligible(&run, &profile));
     }
 }

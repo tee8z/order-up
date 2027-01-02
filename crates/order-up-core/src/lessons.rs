@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod promotions;
-pub use promotions::{rule_promotions, RulePromotion};
+pub use promotions::{
+    lint_graduation_clusters, rule_promotions, LintGraduationCluster, RulePromotion,
+    DEFAULT_LINT_GRADUATION_DECAY_DAYS, MIN_LINT_GRADUATION_DISTINCT_RUNS,
+};
 
 /// Task kind identifier for periodic Orderup skill consolidation runs.
 pub const SKILL_CONSOLIDATE_TASK: &str = "skill-consolidate";
@@ -25,6 +28,44 @@ pub const BOOTSTRAP_VERIFICATION_TASK: &str = "bootstrap-verification";
 /// Task kind identifier for nightly low-risk coder friction upkeep runs (OUOSS-38).
 /// Always opens a draft PR strictly outside `protected_paths`.
 pub const FRICTION_UPKEEP_TASK: &str = "friction-upkeep";
+
+/// Task kind identifier for safe declarative AST lint graduation upkeep runs
+/// (`.ast-grep/rules/*.yml`, `.ast-grep/tests/*.yml`, and additive `clippy.toml`
+/// disallowed entries). Always opens a draft PR for human merge.
+pub const LINT_GRADUATION_TASK: &str = "lint-graduation";
+
+/// Task kind identifier for scheduled test-suite weeding audit cleanup runs
+/// (pruning or refactoring brittle, implementation-coupled, ad-hoc-mocked, or
+/// slow/redundant tests). Always opens a draft PR for human review and never
+/// auto-merges.
+pub const TEST_WEEDING_TASK: &str = "test-weeding";
+
+/// Baseline metrics and safety bounds stored in `runs.task_spec` for a
+/// `test-weeding` cleanup proposal run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestWeedingTaskInputs {
+    pub audit_fingerprint: String,
+    pub baseline_test_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_duration_ms: Option<u64>,
+    pub findings_count: usize,
+    pub max_removed_tests_per_pr: usize,
+    #[serde(default = "default_true")]
+    pub require_mutation_non_regression: bool,
+    #[serde(default = "default_true")]
+    pub require_crap_non_regression: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub category_counts: BTreeMap<String, usize>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Task kind identifier for opt-in post-staging failure draft revert PRs.
+/// Strictly draft-only: never auto-promoted, never auto-merged, and never
+/// triggers production rollbacks.
+pub const POST_STAGING_REVERT_TASK: &str = "post-staging-revert";
 
 /// Task kind identifier for read-only independent pull request review runs
 /// (no coding agent, no branch push, and no commit SHA required).
@@ -565,6 +606,63 @@ pub fn friction_upkeep_fingerprint(task_spec: Option<&str>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// Extracts `inputs.rule_ref` from a `lint-graduation` `runs.task_spec` payload.
+pub fn lint_graduation_rule_ref(task_spec: Option<&str>) -> Option<String> {
+    let raw = task_spec?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let inputs = val.get("inputs")?;
+    if inputs.get("kind").and_then(Value::as_str) != Some(LINT_GRADUATION_TASK) {
+        return None;
+    }
+    inputs
+        .get("rule_ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Extracts typed baseline metrics and safety bounds from a `test-weeding`
+/// `runs.task_spec` payload.
+pub fn test_weeding_inputs(task_spec: Option<&str>) -> Option<TestWeedingTaskInputs> {
+    let raw = task_spec?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let inputs = val.get("inputs")?;
+    if inputs.get("kind").and_then(Value::as_str) != Some(TEST_WEEDING_TASK) {
+        return None;
+    }
+    let parsed: TestWeedingTaskInputs = serde_json::from_value(inputs.clone()).ok()?;
+    if parsed.audit_fingerprint.trim().is_empty() || parsed.max_removed_tests_per_pr == 0 {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Deterministic run UUIDv5 for `(target_id, audit_fingerprint, retry_attempt)`
+/// so scheduled test-weeding sweeps deduplicate across ticks while allowing bounded retries.
+pub fn test_weeding_retry_run_id(
+    target_id: &str,
+    audit_fingerprint: &str,
+    attempt: u32,
+) -> uuid::Uuid {
+    let name = format!("order-up:test-weeding:{target_id}:{audit_fingerprint}:attempt:{attempt}");
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, name.as_bytes())
+}
+
+/// Deterministic synthetic issue UUIDv5 scoped per target so target-level
+/// `test-weeding` cooldown and exact-snapshot deduplication inspect all prior
+/// weeding runs for the target even when line shifts change `audit_fingerprint`.
+pub fn test_weeding_issue_uuid(target_id: &str) -> uuid::Uuid {
+    let name = format!("order-up:test-weeding-target:{target_id}");
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, name.as_bytes())
+}
+
 /// Extracts `inputs.{workspace, test, report}` from a `regression-fix` `runs.task_spec` payload.
 pub fn regression_fix_inputs(task_spec: Option<&str>) -> Option<RegressionFixInputs> {
     let raw = task_spec?.trim();
@@ -600,6 +698,72 @@ pub fn regression_fix_inputs(task_spec: Option<&str>) -> Option<RegressionFixInp
         test,
         report,
     })
+}
+
+/// Structured inputs persisted in `runs.task_spec` for an opt-in post-staging
+/// failure draft revert PR (`POST_STAGING_REVERT_TASK`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostStagingRevertInputs {
+    pub offending_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offending_pr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offending_run_id: Option<String>,
+    pub failing_stage: String,
+    pub failing_trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing_receipt_id: Option<i64>,
+    pub failing_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_diff_headline: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visual_artifacts: Vec<crate::visual_qa::BrowserVisualArtifactRef>,
+}
+
+/// Extracts [`PostStagingRevertInputs`] from a `post-staging-revert` `runs.task_spec` payload.
+pub fn post_staging_revert_inputs(task_spec: Option<&str>) -> Option<PostStagingRevertInputs> {
+    let raw = task_spec?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let inputs = val.get("inputs")?;
+    if inputs.get("kind").and_then(Value::as_str) != Some(POST_STAGING_REVERT_TASK) {
+        return None;
+    }
+    let parsed: PostStagingRevertInputs = serde_json::from_value(inputs.clone()).ok()?;
+    let sha = parsed.offending_sha.trim();
+    if sha.len() != 40
+        || !sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || parsed.failing_stage.trim().is_empty()
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Deterministic synthetic issue UUID scoped per `(target_id, offending_sha)` so
+/// multiple open post-staging draft revert PRs on distinct commits never collide
+/// on the `one_open_issue` partial unique index.
+pub fn post_staging_revert_issue_uuid(target_id: &str, offending_sha: &str) -> String {
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("order-up:post-staging-revert:issue:{target_id}:{offending_sha}").as_bytes(),
+    )
+    .hyphenated()
+    .to_string()
+}
+
+/// Deterministic run UUID for one `(target_id, offending_sha)` post-staging draft revert PR.
+pub fn post_staging_revert_run_id(target_id: &str, offending_sha: &str) -> String {
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("order-up:post-staging-revert:run:{target_id}:{offending_sha}").as_bytes(),
+    )
+    .hyphenated()
+    .to_string()
 }
 
 /// Renders a structured, bounded markdown consolidation brief from unconsolidated

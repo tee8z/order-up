@@ -1229,14 +1229,22 @@ impl OrderUpReadDb {
         res
     }
 
-    /// Reads `settings["workstream_expediter"]` strictly (rejecting duplicate keys)
-    /// and projects aggregate-only telemetry for `GET /api/v1/summary`.
-    pub async fn expediter_summary(
+    /// Read the strict execution hold and aggregate telemetry from one snapshot
+    /// so a status card cannot pair fresh counts with an earlier all-clear.
+    pub async fn expediter_summary_with_hold(
         &self,
         now_unix: i64,
-    ) -> Result<Option<order_up_core::expediter::ExpediterSummary>> {
+    ) -> Result<(
+        order_up_core::settings::ExecutionHoldState,
+        Option<order_up_core::expediter::ExpediterSummary>,
+    )> {
         let mut snap = self.acquire_snapshot().await?;
-        let res = crate::expediter::read_expediter_summary(snap.conn(), now_unix).await;
+        let res = async {
+            let hold = crate::expediter::read_execution_hold_strict(snap.conn()).await?;
+            let summary = crate::expediter::read_expediter_summary(snap.conn(), now_unix).await?;
+            Ok((hold, summary))
+        }
+        .await;
         snap.rollback().await;
         res
     }
@@ -1963,6 +1971,48 @@ impl OrderUpReadDb {
     ) -> Result<Option<crate::paseo_threads::RunRuntimeTraceRecord>> {
         let mut snap = self.acquire_snapshot().await?;
         let res = crate::paseo_threads::latest_run_runtime_trace(snap.conn(), run_id).await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn run_visual_artifacts(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<order_up_core::visual_qa::BrowserVisualArtifactRef>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res =
+            crate::visual_artifacts::list_browser_visual_artifacts_for_run(snap.conn(), run_id)
+                .await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn run_visual_artifacts_with_bytes(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<crate::visual_artifacts::StoredVisualArtifact>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::visual_artifacts::list_browser_visual_artifacts_with_bytes_for_run(
+            snap.conn(),
+            run_id,
+        )
+        .await;
+        snap.rollback().await;
+        res
+    }
+
+    pub async fn run_visual_artifact(
+        &self,
+        run_id: &str,
+        artifact_id: &str,
+    ) -> Result<Option<crate::visual_artifacts::StoredVisualArtifact>> {
+        let mut snap = self.acquire_snapshot().await?;
+        let res = crate::visual_artifacts::get_browser_visual_artifact_for_run(
+            snap.conn(),
+            run_id,
+            artifact_id,
+        )
+        .await;
         snap.rollback().await;
         res
     }

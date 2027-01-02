@@ -61,6 +61,7 @@ const PHASES: &[&str] = &[
     "verification",
     "regression-proof",
     "bootstrap-verify",
+    "lint-proof",
     "extended",
     "scheduled",
     "pre-release",
@@ -127,6 +128,7 @@ pub struct StageFailure {
     pub message: String,
     pub browser: Option<BTreeMap<String, i64>>,
     pub browser_error: Option<UnavailableKind>,
+    pub browser_visual: Vec<order_up_core::visual_qa::BrowserVisualArtifactPayload>,
     pub acceptance_tests: Option<BTreeMap<String, String>>,
     pub phase_durations_ms: BTreeMap<String, u64>,
     pub skipped_phases: Vec<String>,
@@ -2175,6 +2177,9 @@ enum VerifierCommand {
     BootstrapVerify {
         only: Option<String>,
     },
+    LintProof {
+        only: Option<String>,
+    },
     StandaloneStage {
         stage_key: String,
         tier: Option<String>,
@@ -2370,6 +2375,7 @@ impl VerifierCommand {
                 "warm" => Self::Warm { only },
                 "regression-proof" => Self::RegressionProof { only },
                 "bootstrap-verify" => Self::BootstrapVerify { only },
+                "lint-proof" => Self::LintProof { only },
                 "verification" => Self::Verification {
                     tier: req_tier,
                     part,
@@ -2401,6 +2407,7 @@ impl VerifierCommand {
             Self::Warm { .. } => "warm",
             Self::RegressionProof { .. } => "regression-proof",
             Self::BootstrapVerify { .. } => "bootstrap-verify",
+            Self::LintProof { .. } => "lint-proof",
             Self::StandaloneStage { .. } | Self::Verification { .. } => "verification",
             Self::Quick { .. } => "quick",
             Self::PostStagingDeploy { .. } => "post-staging-deploy",
@@ -2416,6 +2423,7 @@ impl VerifierCommand {
             Self::Warm { .. }
             | Self::RegressionProof { .. }
             | Self::BootstrapVerify { .. }
+            | Self::LintProof { .. }
             | Self::PostStagingDeploy { .. }
             | Self::PhaseStages { .. } => None,
         }
@@ -2426,6 +2434,7 @@ impl VerifierCommand {
             Self::Warm { only }
             | Self::RegressionProof { only }
             | Self::BootstrapVerify { only }
+            | Self::LintProof { only }
             | Self::PostStagingDeploy { only, .. }
             | Self::PhaseStages { only, .. } => only.as_deref(),
             Self::StandaloneStage { .. } | Self::Verification { .. } | Self::Quick { .. } => None,
@@ -2785,6 +2794,7 @@ async fn plan_command_execution(
                             message: msg,
                             browser: None,
                             browser_error: None,
+                            browser_visual: Vec::new(),
                             acceptance_tests: None,
                             phase_durations_ms: BTreeMap::new(),
                             skipped_phases: Vec::new(),
@@ -2841,6 +2851,69 @@ async fn plan_command_execution(
                             message: msg,
                             browser: None,
                             browser_error: None,
+                            browser_visual: Vec::new(),
+                            acceptance_tests: None,
+                            phase_durations_ms: BTreeMap::new(),
+                            skipped_phases: Vec::new(),
+                        },
+                    )))
+                }
+                Err(StageRunError::Internal(err)) => Err(err),
+            }
+        }
+        VerifierCommand::LintProof { .. } => {
+            ensure!(
+                task_kind == Some(tasks::LINT_GRADUATION),
+                "lint-proof phase requires task_kind=lint-graduation"
+            );
+            if let Some(expected_val) = request.get("expected_stages").filter(|v| !v.is_null()) {
+                let expected = parse_expected_stages(expected_val)?;
+                ensure!(
+                    expected == vec!["lint-proof".to_owned()],
+                    "The controller and verifier disagree on the lint-proof stage"
+                );
+            }
+            let offset = position();
+            match tasks::validate_lint_graduation_in_repo(
+                work,
+                base,
+                actual,
+                environment,
+                work.parent().unwrap_or(workspace),
+            ) {
+                Ok(lp) => {
+                    println!(
+                        "KITCHEN_PHASE_PASS lint-proof {actual} rules={} clippy_added={}",
+                        lp.rule_ids.len(),
+                        lp.clippy_disallowed_added.len()
+                    );
+                    let _ = std::io::stdout().flush();
+                    let mut extra = Map::new();
+                    extra.insert(
+                        "lint_proof".into(),
+                        serde_json::json!({
+                            "rule_ids": lp.rule_ids,
+                            "rule_files": lp.rule_files,
+                            "test_files": lp.test_files,
+                            "clippy_disallowed_added": lp.clippy_disallowed_added,
+                            "ast_grep_tests_passed": lp.ast_grep_tests_passed,
+                            "base_scan_clean": lp.base_scan_clean,
+                        }),
+                    );
+                    Ok(CommandPlan::EarlyReturn(VerifyOutcome::Passed(extra)))
+                }
+                Err(StageRunError::CommandFailed(msg)) => {
+                    println!("{msg}");
+                    let _ = std::io::stdout().flush();
+                    Ok(CommandPlan::EarlyReturn(VerifyOutcome::StageFailed(
+                        StageFailure {
+                            stage: "lint-proof".to_owned(),
+                            start: offset,
+                            end: position(),
+                            message: msg,
+                            browser: None,
+                            browser_error: None,
+                            browser_visual: Vec::new(),
                             acceptance_tests: None,
                             phase_durations_ms: BTreeMap::new(),
                             skipped_phases: Vec::new(),
@@ -3276,6 +3349,8 @@ async fn verify_request_inner(
         .unwrap_or_default();
     let mut phase_durations_ms: BTreeMap<String, u64> = BTreeMap::new();
     let mut observations: Option<BTreeMap<String, i64>> = None;
+    let mut visual_artifacts: Vec<order_up_core::visual_qa::BrowserVisualArtifactPayload> =
+        Vec::new();
     let mut dead_dep_warnings: Vec<DeadDependencyItem> = Vec::new();
 
     // Native static dead-dependency-item check (`LAB-172`).
@@ -3339,6 +3414,7 @@ async fn verify_request_inner(
                                 message: summary,
                                 browser: None,
                                 browser_error: None,
+                                browser_visual: Vec::new(),
                                 acceptance_tests: None,
                                 phase_durations_ms,
                                 skipped_phases,
@@ -3368,6 +3444,7 @@ async fn verify_request_inner(
                             message: msg,
                             browser: None,
                             browser_error: None,
+                            browser_visual: Vec::new(),
                             acceptance_tests: None,
                             phase_durations_ms,
                             skipped_phases,
@@ -3456,10 +3533,11 @@ async fn verify_request_inner(
                 &work,
                 "Gate changed tracked source before browser evaluation",
             )?;
-            match browser::evaluate(&work, app) {
-                Ok(obs) => {
-                    let failed = obs.values().any(|&v| v != 0);
-                    observations = Some(obs);
+            match browser::evaluate_with_visual(&work, app) {
+                Ok(eval) => {
+                    let failed = eval.observations.values().any(|&v| v != 0);
+                    observations = Some(eval.observations);
+                    visual_artifacts = eval.visual_artifacts;
                     if failed {
                         let elapsed_ms =
                             stage_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -3474,6 +3552,7 @@ async fn verify_request_inner(
                             message: msg,
                             browser: observations,
                             browser_error: None,
+                            browser_visual: visual_artifacts,
                             acceptance_tests: None,
                             phase_durations_ms,
                             skipped_phases,
@@ -3498,6 +3577,7 @@ async fn verify_request_inner(
                         message: msg,
                         browser: None,
                         browser_error: Some(unavail.kind),
+                        browser_visual: Vec::new(),
                         acceptance_tests: None,
                         phase_durations_ms,
                         skipped_phases,
@@ -3534,6 +3614,7 @@ async fn verify_request_inner(
                         message: msg,
                         browser: observations,
                         browser_error: None,
+                        browser_visual: Vec::new(),
                         acceptance_tests: None,
                         phase_durations_ms,
                         skipped_phases,
@@ -3594,6 +3675,7 @@ async fn verify_request_inner(
                     message: msg,
                     browser: None,
                     browser_error: None,
+                    browser_visual: Vec::new(),
                     acceptance_tests: (!outcomes.is_empty()).then_some(outcomes),
                     phase_durations_ms,
                     skipped_phases,
@@ -3654,6 +3736,12 @@ async fn verify_request_inner(
         if let Some(obs) = observations {
             extra.insert("browser".into(), serde_json::to_value(obs)?);
             extra.insert("browser_checkout".into(), Value::String(checkout_name));
+            if !visual_artifacts.is_empty() {
+                extra.insert(
+                    "browser_visual".into(),
+                    serde_json::to_value(&visual_artifacts)?,
+                );
+            }
         }
         return Ok(VerifyOutcome::Passed(extra));
     }
@@ -3664,6 +3752,12 @@ async fn verify_request_inner(
     if let Some(obs) = observations {
         extra.insert("browser".into(), serde_json::to_value(obs)?);
         extra.insert("browser_checkout".into(), Value::String(checkout_name));
+        if !visual_artifacts.is_empty() {
+            extra.insert(
+                "browser_visual".into(),
+                serde_json::to_value(&visual_artifacts)?,
+            );
+        }
     }
     if !acceptance_test_outcomes.is_empty() {
         extra.insert(
@@ -3695,6 +3789,7 @@ async fn dispatch_main(
                     "regression-proof" => Some(serde_json::json!({"regression_proof": 1})),
                     "acceptance-tests" => Some(serde_json::json!({"acceptance_tests": 1})),
                     "bootstrap-verify" => Some(serde_json::json!({"bootstrap_verify": 1})),
+                    "lint-proof" => Some(serde_json::json!({"lint_proof": 1})),
                     "stage-manifests" => Some(serde_json::json!({
                         "manifests": [MANIFEST, ORDERUP_MANIFEST, LEGACY_MANIFEST]
                     })),
@@ -3844,6 +3939,11 @@ pub async fn run_check_cli(inputs: &Path, workspace: &Path, data_dir: &Path) -> 
                     Value::String(kind.as_str().to_owned()),
                 );
             }
+            if !failure.browser_visual.is_empty() {
+                if let Ok(val) = serde_json::to_value(&failure.browser_visual) {
+                    outcome.insert("browser_visual".into(), val);
+                }
+            }
             if let Some(tests) = failure.acceptance_tests {
                 if let Ok(val) = serde_json::to_value(tests) {
                     outcome.insert("acceptance_tests".into(), val);
@@ -3906,11 +4006,47 @@ pub async fn run_check_cli(inputs: &Path, workspace: &Path, data_dir: &Path) -> 
 fn trim_optional_telemetry_to_control_limit(outcome: &mut Map<String, Value>) {
     let limit = if outcome.contains_key("regression_proof") {
         order_up_adapters::verifier::MAX_REGRESSION_TRACE_CONTROL_RECORD_BYTES - 1
+    } else if outcome.contains_key("browser_visual") {
+        order_up_adapters::verifier::MAX_BROWSER_VISUAL_CONTROL_RECORD_BYTES - 1
     } else {
         order_up_adapters::verifier::MAX_CONTROL_RECORD_BYTES - 1
     };
     let fits =
         |m: &Map<String, Value>| serde_json::to_vec(m).is_ok_and(|bytes| bytes.len() <= limit);
+    if fits(outcome) {
+        return;
+    }
+    // Trim intermediate browser visual keyframes before dropping final/failure frames.
+    while !fits(outcome) {
+        let Some(arr) = outcome
+            .get_mut("browser_visual")
+            .and_then(Value::as_array_mut)
+        else {
+            break;
+        };
+        if arr.is_empty() {
+            outcome.remove("browser_visual");
+            break;
+        }
+        if let Some(pos) = arr
+            .iter()
+            .rposition(|v| v.get("kind").and_then(Value::as_str) == Some("keyframe"))
+        {
+            arr.remove(pos);
+        } else if let Some((pos, _)) = arr.iter().enumerate().max_by_key(|(_, v)| {
+            v.get("byte_len")
+                .and_then(Value::as_u64)
+                .unwrap_or_default()
+        }) {
+            arr.remove(pos);
+        } else {
+            break;
+        }
+        if arr.is_empty() {
+            outcome.remove("browser_visual");
+            break;
+        }
+    }
     if fits(outcome) {
         return;
     }

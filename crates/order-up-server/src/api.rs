@@ -9,8 +9,10 @@ use order_up_core::evals::{
     EvalCatalogResponse, EvalKind, EvalRunRecord, EvalRunSummary, ModelPerformanceReport,
     ModelPerformanceRow,
 };
+use order_up_core::expediter::{ExpediterMode, ExpediterSummary};
 use order_up_core::format_utc_seconds;
 use order_up_core::model::{OrderState, OrderSummary};
+use order_up_core::settings::ExecutionHoldState;
 use order_up_core::OrderUpError;
 use order_up_db::OrderLookup;
 use serde::{Deserialize, Serialize};
@@ -81,8 +83,24 @@ pub struct SummaryResponse {
     pub public_url: Option<String>,
     #[serde(rename = "fleetEnabled")]
     pub fleet_enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expediter: Option<order_up_core::expediter::ExpediterSummary>,
+    #[serde(flatten)]
+    expediter: Option<VerifiedExpediter>,
+}
+
+/// Keep the strict aggregate schema unchanged. A sibling field distinguishes
+/// verified status from older responses where a failed flow read also gave null.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifiedExpediter {
+    expediter: ExpediterSummary,
+    expediter_hold: ExpediterHold,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ExpediterHold {
+    Clear,
+    Held,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,7 +202,7 @@ pub async fn summary(_actor: Actor, State(state): State<AppState>) -> Response {
             .flow_map(&registry, &state.limits, now, 7, &state.live_environments),
         state.order_up_board(),
         state.db.nightly_sweep_state(),
-        state.db.expediter_summary(now.unix_timestamp()),
+        state.db.expediter_summary_with_hold(now.unix_timestamp()),
     );
     let overview = match overview_res {
         Ok(o) => o,
@@ -196,6 +214,29 @@ pub async fn summary(_actor: Actor, State(state): State<AppState>) -> Response {
     };
     let stored = stored_res.ok().filter(|(b, _)| !b.pending);
     let stored_needs = stored.as_ref().map_or(0, |(b, _)| b.needs_you_count);
+    // The flow map and the ledger are independent snapshots. Never interpret
+    // missing, malformed or disagreeing hold evidence as permission to show Active.
+    let expediter = expediter_res.ok().and_then(|(strict, summary)| {
+        let flow_hold = flow_res.as_ref().ok()?.shared.hold.as_deref();
+        let expediter_hold = match (strict, flow_hold) {
+            (ExecutionHoldState::Clear, None) => ExpediterHold::Clear,
+            (ExecutionHoldState::Active, Some(_)) => ExpediterHold::Held,
+            _ => return None,
+        };
+        let expediter = if state
+            .controller
+            .as_ref()
+            .is_some_and(|c| c.expediter_mode() == ExpediterMode::Off)
+        {
+            ExpediterSummary::off()
+        } else {
+            summary?
+        };
+        Some(VerifiedExpediter {
+            expediter,
+            expediter_hold,
+        })
+    });
     let (hold, open_offers, observed) = match flow_res {
         Ok(f) => {
             let offers = f
@@ -210,15 +251,6 @@ pub async fn summary(_actor: Actor, State(state): State<AppState>) -> Response {
         Err(_) => (None, 0, order_up_core::format_utc_seconds(now)),
     };
     let nightly_failures = nightly_res.ok().map_or(0, |n| n.failing_targets().len());
-    let expediter = if state
-        .controller
-        .as_ref()
-        .is_some_and(|c| c.expediter_mode() == order_up_core::expediter::ExpediterMode::Off)
-    {
-        Some(order_up_core::expediter::ExpediterSummary::off())
-    } else {
-        expediter_res.ok().flatten()
-    };
     let needs_you_count = (overview.needs_call_count + open_offers).max(stored_needs);
     let signals_count = overview.needs_call_count
         + open_offers
@@ -1396,6 +1428,127 @@ pub async fn paseo_thread_run_runtime_trace(
         Ok(None) => api_error(
             &state,
             OrderUpError::NotFound(format!("runtime trace diff for run {id}")),
+        ),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+fn visual_artifact_image_response(
+    artifact: order_up_db::visual_artifacts::StoredVisualArtifact,
+) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, artifact.meta.mime.as_str()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'"),
+            (header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        artifact.bytes,
+    )
+        .into_response()
+}
+
+/// `GET /api/v1/runs/{id}/visual-artifacts` — sanitized visual browser QA
+/// metadata list for run `id`'s active attempt and head.
+pub async fn run_visual_artifacts(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.run_visual_artifacts(&id).await {
+        Ok(artifacts) => {
+            let summary = order_up_core::visual_qa::summarize_visual_artifacts(artifacts.clone());
+            json_ok(serde_json::json!({
+                "run_id": id,
+                "summary": summary,
+                "artifacts": artifacts,
+            }))
+        }
+        Err(err) => api_error(&state, err),
+    }
+}
+
+/// `GET /api/v1/runs/{id}/visual-artifacts/{artifact_id}` — serves a single
+/// validated raster screenshot (`image/jpeg` or `image/png`) with strict headers.
+pub async fn run_visual_artifact_bytes(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path((id, artifact_id)): Path<(String, String)>,
+) -> Response {
+    match state.db.run_visual_artifact(&id, &artifact_id).await {
+        Ok(Some(artifact)) => visual_artifact_image_response(artifact),
+        Ok(None) => api_error(
+            &state,
+            OrderUpError::NotFound(format!("visual artifact {artifact_id} for run {id}")),
+        ),
+        Err(err) => api_error(&state, err),
+    }
+}
+
+/// `GET /api/v1/paseo/threads/runs/{id}/visual-artifacts` — read-only Paseo run
+/// card drill-down returning sanitized metadata and bounded raster `data_url` previews.
+pub async fn paseo_thread_run_visual_artifacts(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.db.run_thread_snapshot(&id, i64::MAX).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return api_error(&state, OrderUpError::NotFound(format!("bound run {id}"))),
+        Err(err) => return api_error(&state, err),
+    }
+    match state.db.run_visual_artifacts_with_bytes(&id).await {
+        Ok(items) => {
+            let refs: Vec<_> = items.iter().map(|i| i.meta.clone()).collect();
+            let summary = order_up_core::visual_qa::summarize_visual_artifacts(refs);
+            let previews: Vec<serde_json::Value> = items
+                .into_iter()
+                .map(|item| {
+                    let b64 = order_up_core::visual_qa::encode_base64(&item.bytes);
+                    let data_url = format!("data:{};base64,{b64}", item.meta.mime.as_str());
+                    serde_json::json!({
+                        "artifact_id": item.meta.artifact_id,
+                        "criterion": item.meta.criterion,
+                        "step": item.meta.step,
+                        "kind": item.meta.kind,
+                        "outcome": item.meta.outcome,
+                        "mime": item.meta.mime,
+                        "sha256": item.meta.sha256,
+                        "byte_len": item.meta.byte_len,
+                        "width": item.meta.width,
+                        "height": item.meta.height,
+                        "data_url": data_url,
+                    })
+                })
+                .collect();
+            json_ok(serde_json::json!({
+                "run_id": id,
+                "summary": summary,
+                "artifacts": previews,
+            }))
+        }
+        Err(err) => api_error(&state, err),
+    }
+}
+
+/// `GET /api/v1/paseo/threads/runs/{id}/visual-artifacts/{artifact_id}` — serves
+/// a single raster screenshot for a Paseo-bound run.
+pub async fn paseo_thread_run_visual_artifact_bytes(
+    _actor: Actor,
+    State(state): State<AppState>,
+    Path((id, artifact_id)): Path<(String, String)>,
+) -> Response {
+    match state.db.run_thread_snapshot(&id, i64::MAX).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return api_error(&state, OrderUpError::NotFound(format!("bound run {id}"))),
+        Err(err) => return api_error(&state, err),
+    }
+    match state.db.run_visual_artifact(&id, &artifact_id).await {
+        Ok(Some(artifact)) => visual_artifact_image_response(artifact),
+        Ok(None) => api_error(
+            &state,
+            OrderUpError::NotFound(format!("visual artifact {artifact_id} for run {id}")),
         ),
         Err(err) => api_error(&state, err),
     }

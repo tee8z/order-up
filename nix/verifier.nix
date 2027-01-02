@@ -3,6 +3,7 @@
   source,
   projectsFile ? source + "/projects.toml",
   monitoringFile ? source + "/monitoring.toml",
+  manifestsDir ? null,
   cacheBackend ? "sccache",
   mbxPackage ? null,
   mbxMaxTotalSize ? "60GiB",
@@ -42,7 +43,16 @@ let
     cp -r ${source}/types ${source}/tasks ${source}/prompts $out/share/order-up/
     if [ -d ${source}/manifests ]; then
       cp -r ${source}/manifests $out/share/order-up/
+      chmod -R u+w $out/share/order-up/manifests
     fi
+    ${lib.optionalString (manifestsDir != null) ''
+      if [ ! -d ${lib.escapeShellArg "${manifestsDir}"} ]; then
+        echo "services.order-up.verifier.manifestsDir must be a directory: ${lib.escapeShellArg "${manifestsDir}"}" >&2
+        exit 1
+      fi
+      mkdir -p $out/share/order-up/manifests
+      cp -rL --no-preserve=mode ${lib.escapeShellArg "${manifestsDir}"}/. $out/share/order-up/manifests/
+    ''}
     ${lib.optionalString useMbx ''
       mkdir -p $out/libexec/order-up-nix-wrap
       cat > $out/libexec/order-up-nix-wrap/nix <<'WRAP'

@@ -1,6 +1,7 @@
+import type { PluginAgentSnapshot } from "@getpaseo/plugin";
 import {useState} from "react";
 import {Pressable, ScrollView, Text, View} from "react-native";
-import {useAgent, useAgents, useRpc, type AgentRef, type PluginAgentPanelProps,
+import {useAgent, useAgents, useRpc, type AgentRef, type PluginAgentPanelProps, type PluginClientContext,
   type PluginWorkspaceRowBadgeItemProps} from "@getpaseo/plugin/client";
 import {ExternalLink, WorkspaceRowBadge} from "@getpaseo/plugin/client/ui";
 import {useMutation, useQuery, useQueryClient} from "@tanstack/react-query";
@@ -10,6 +11,7 @@ import {activeTurn, badge, chip, everyRow, filedUnder, marks, placeOf, pullNumbe
   UNFILED, working} from "./board-view";
 import {findAgentBuilderActivity} from "./plugin-views";
 import {BridgeBurner, ChitDivider, HEAT_LAMP_TINT, InductionBurner, exclusiveAccent, passBrassText} from "./pass-ui";
+import {ExpediterStatusCard, isExpediterChat, openExpediterNow} from "./expediter-status";
 import {useBuilderLive} from "./use-builder-live";
 
 // The board the panel reads is the one the controller already built, so a panel costs
@@ -50,9 +52,21 @@ function PanelPhaseTrail({phases, c}:{phases:readonly BuilderPhase[]; c:PluginAg
 }
 
 // Beside an agent's chat: contextual mini Order Traveler + live Builder Gate Monitor.
-export function AgentWorkstream({params, host, theme}:PluginAgentPanelProps) {
+export function AgentWorkstream({openOrderUp, ...props}:PluginAgentPanelProps & {
+  openOrderUp: PluginClientContext["openScreen"];
+}) {
+  const agent = useAgent(props.params.agentId);
+  if (isExpediterChat(agent, props.host.id)) {
+    return <ScrollView contentContainerStyle={{padding:14}}>
+      <ExpediterStatusCard hostId={props.host.id} c={props.theme.colors}
+        openNow={() => openExpediterNow(openOrderUp)}/>
+    </ScrollView>;
+  }
+  return <RunPanel {...props} agent={agent}/>;
+}
+
+function RunPanel({params, host, theme, agent}:PluginAgentPanelProps & {agent:PluginAgentSnapshot|null}) {
   const c = theme.colors;
-  const agent = useAgent(params.agentId);
   const shown = useBoard(host.id);
   const builder = useBuilderLive(host.id);
   const run = agent ? runOf(agent) : UNFILED;

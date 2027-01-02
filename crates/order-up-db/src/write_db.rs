@@ -1407,6 +1407,21 @@ impl OrderUpWriteDb {
     }
 
     #[sole_writer::write(conn, now)]
+    pub async fn record_browser_visual_artifacts(
+        &self,
+        run_id: String,
+        attempt: i64,
+        head: String,
+        payloads: Vec<order_up_core::visual_qa::BrowserVisualArtifactPayload>,
+    ) -> std::result::Result<Vec<order_up_core::visual_qa::BrowserVisualArtifactRef>, OrderWriteError>
+    {
+        Ok(crate::visual_artifacts::record_browser_visual_artifacts(
+            conn, &run_id, attempt, &head, &payloads, now,
+        )
+        .await?)
+    }
+
+    #[sole_writer::write(conn, now)]
     pub async fn record_first_quick_result(
         &self,
         run_id: String,
@@ -4327,6 +4342,8 @@ mod tests {
                 pr_advance: Default::default(),
                 scorers: Default::default(),
                 workflow_proposals: Default::default(),
+                post_staging_revert: Default::default(),
+                data_tier: Default::default(),
             },
         );
         let meta = FleetInstanceMeta::from_registry(

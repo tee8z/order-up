@@ -1539,6 +1539,8 @@ fn format_provider_model(provider: Option<&str>, model: Option<&str>) -> Option<
         "openrouter" => "OpenRouter".to_owned(),
         "opencode" => "OpenCode".to_owned(),
         "gemini" => "Gemini".to_owned(),
+        "grok" => "Grok".to_owned(),
+        "maple" => "Maple".to_owned(),
         _ => p.to_owned(),
     });
     let raw_model = model.map(str::trim).filter(|s| !s.is_empty());

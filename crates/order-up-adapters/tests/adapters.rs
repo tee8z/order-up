@@ -1775,6 +1775,58 @@ async fn hosted_launch_omits_only_an_unset_mode() {
         .any(|pair| pair == ["--mode", "workspace-write"]));
 }
 
+#[tokio::test]
+async fn local_launch_omits_unset_mode_for_modeless_adapters() {
+    let agent_id = Uuid::new_v4();
+    let runner = MockCommandRunner::new(
+        (0..2)
+            .map(|_| MockCommandRunner::ok_stdout(json!({"agentId": agent_id}).to_string()))
+            .collect(),
+    );
+    let client = PaseoCliClient::new(runner.clone(), PaseoConfig::new("/tmp/home"));
+    let req = LaunchCoderRequest {
+        run_id: Uuid::new_v4(),
+        attempt: 1,
+        session: Uuid::new_v4(),
+        provider: "kitchen-grok".into(),
+        model: "grok-4.6".into(),
+        mode: String::new(),
+        cwd: "/tmp/work".into(),
+        prompt: "Implement feature".into(),
+        title: "Test".into(),
+        identifier: None,
+        project_name: None,
+        task_title: None,
+        kitchen_id: None,
+        repository: None,
+        target_id: None,
+        extra_env: vec![],
+        resume: None,
+        workspace_id: Some("wks_local_bg".into()),
+    };
+    assert_eq!(client.launch_coder(&req).await.unwrap(), agent_id);
+    client
+        .launch_coder(&LaunchCoderRequest {
+            mode: "workspace-write".into(),
+            ..req
+        })
+        .await
+        .unwrap();
+    let calls = runner.calls();
+    assert_eq!(
+        &calls[0].args[2..6],
+        ["--provider", "kitchen-grok", "--model", "grok-4.6"]
+    );
+    assert!(!calls[0]
+        .args
+        .iter()
+        .any(|arg| arg == "--mode" || arg.is_empty()));
+    assert!(calls[1]
+        .args
+        .windows(2)
+        .any(|pair| pair == ["--mode", "workspace-write"]));
+}
+
 #[test]
 fn paseo_provider_info_parses_live_cli_status_and_enabled_strings() {
     let raw = json!([

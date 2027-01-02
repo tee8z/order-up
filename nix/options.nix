@@ -83,7 +83,7 @@ let
         type = lib.types.enum providersLib.adapters;
         description = ''
           Reviewed agent CLI adapter that sandboxes and launches this provider:
-          `codex`, `claude`, `antigravity`, `opencode`, or `gemini`.
+          `codex`, `claude`, `antigravity`, `opencode`, `gemini`, or `grok`.
         '';
       };
       package = lib.mkOption {
@@ -154,6 +154,18 @@ let
           adapter's family. For Antigravity, direct Gemini and Claude model IDs
           identify the family. Routed models use the `<route>/<vendor>/<model>`
           slug.
+        '';
+      };
+      dataTier = lib.mkOption {
+        type = lib.types.nullOr (lib.types.enum [ "public" "private" "confidential" ]);
+        default = null;
+        description = ''
+          Optional maximum target data sensitivity tier this provider's
+          subscription terms are cleared for (`"public"`, `"private"`, or
+          `"confidential"`). Emitted as `max_data_tier` in `agents.toml` so the
+          controller blocks lower-tier subscriptions from higher-sensitivity
+          targets across coding, review, specialist fan-out, tie-breaker,
+          advisor, and recon roles.
         '';
       };
       proxyHosts = lib.mkOption {
@@ -761,7 +773,7 @@ in
       description = ''
         Model providers configured by the runner of order up. Each entry selects
         a reviewed agent CLI adapter (`codex`, `claude`, `antigravity`, `opencode`,
-        or `gemini`), pins its models and model families, and lists the proxy
+        `gemini`, or `grok`), pins its models and model families, and lists the proxy
         hosts it may reach. When empty, the legacy `services.order-up-cook`
         options (`codex`, `claude`, `enabledProviders`) apply.
       '';
@@ -841,6 +853,11 @@ in
         type = lib.types.path;
         default = ../kitchen/monitoring.toml;
         description = "Reviewed, non-secret monitoring configuration copied into the verifier package.";
+      };
+      manifestsDir = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        description = "Optional directory of reviewed, non-secret fallback stage manifests copied into `$out/share/order-up/manifests/` in the verifier package so `projects.toml` targets can set `manifest = \"manifests/<name>.toml\"`.";
       };
       cacheBackend = lib.mkOption {
         type = lib.types.enum [ "sccache" "mbx" ];

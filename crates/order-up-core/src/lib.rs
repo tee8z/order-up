@@ -45,6 +45,7 @@ pub mod stations;
 pub mod subscription;
 pub mod test_health;
 pub mod usage;
+pub mod visual_qa;
 pub mod workflow_proposals;
 pub mod workstreams;
 

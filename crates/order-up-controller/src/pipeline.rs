@@ -48,9 +48,10 @@ use order_up_core::land_queue::{
 };
 use order_up_core::lessons::{
     parse_pr_revise_task, pr_review_inputs, pr_revise_inputs, regression_fix_inputs, run_task_kind,
-    skill_consolidate_lesson_ids, skill_consolidate_repeat_rules, ParsedPrReviseTask,
-    PrReviseInputs, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK, PR_REVIEW_TASK,
-    REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK, WORKFLOW_PROPOSAL_TASK,
+    skill_consolidate_lesson_ids, skill_consolidate_repeat_rules, test_weeding_inputs,
+    ParsedPrReviseTask, PrReviseInputs, BOOTSTRAP_VERIFICATION_TASK, FRICTION_UPKEEP_TASK,
+    LINT_GRADUATION_TASK, PR_REVIEW_TASK, REGRESSION_FIX_TASK, SKILL_CONSOLIDATE_TASK,
+    TEST_WEEDING_TASK, WORKFLOW_PROPOSAL_TASK,
 };
 use order_up_core::model::RunRow;
 use order_up_core::review_disputes::{FindingId, REVIEW_RESPONSE_FIELDS};
@@ -803,6 +804,71 @@ fn format_triggered_review_checks_section(
         out.push_str(&format!("- `[{}]` {} (why: {})\n", c.id, c.check, c.why));
     }
     out
+}
+
+/// Bind the ordered definitions without copying manifest text into durable receipts.
+fn triggered_review_checks_digest(
+    checks: &[order_up_policy::stages::ReviewCheck],
+) -> Result<String> {
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(Sha256Writer(&mut hasher), checks)
+        .map_err(|_| anyhow!("Cannot record the required review checks. Retry the review."))?;
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Returns true only when `prior_review_detail` attests to passing (`pass` or `na`) results
+/// for the exact `triggered_review_checks` definitions (IDs, paths, check prompt, and why).
+fn prior_review_covers_triggered_checks(
+    prior_review_detail: Option<&str>,
+    triggered_review_checks: &[order_up_policy::stages::ReviewCheck],
+) -> bool {
+    if triggered_review_checks.is_empty() {
+        return true;
+    }
+    let Ok(expected_digest) = triggered_review_checks_digest(triggered_review_checks) else {
+        return false;
+    };
+    let mut raw_opt = prior_review_detail.map(str::to_owned);
+    for _ in 0..8 {
+        let Some(raw) = raw_opt else {
+            return false;
+        };
+        let Ok(detail) = serde_json::from_str::<Value>(&raw) else {
+            return false;
+        };
+        if detail.get("carried_review_from_head").is_some() {
+            raw_opt = detail
+                .get("prior_review_detail")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            continue;
+        }
+        if detail
+            .get("triggered_review_checks_sha256")
+            .and_then(Value::as_str)
+            != Some(expected_digest.as_str())
+        {
+            return false;
+        }
+        let Some(observed) = detail
+            .get("verdict")
+            .and_then(|v| v.get("review_checks"))
+            .and_then(Value::as_object)
+        else {
+            return false;
+        };
+        if observed.len() != triggered_review_checks.len() {
+            return false;
+        }
+        return triggered_review_checks.iter().all(|check| {
+            observed
+                .get(&check.id)
+                .and_then(|entry| entry.get("result"))
+                .and_then(Value::as_str)
+                .is_some_and(|res| matches!(res, "pass" | "na"))
+        });
+    }
+    false
 }
 
 /// Durable, strictly identity-bound review verdict receipt persisted before worker
@@ -3719,7 +3785,7 @@ impl PipelineContext {
     /// retry on it. Returns `false` (caller escalates to `needs_you`) only when no
     /// alternate provider exists or the recovery budget is exhausted.
     async fn fail_over_subscription_busy(&self, run: &RunRow, provider: &str) -> bool {
-        let policy = self.config.load_agent_policy();
+        let policy = self.config.load_agent_policy_for_target(&run.target_id);
         let now_unix = self.db.now().unix_timestamp() as f64;
         let stored_prefs = self
             .db
@@ -3774,7 +3840,7 @@ impl PipelineContext {
         tail: &str,
         sig: &str,
     ) -> String {
-        let agent_policy = self.config.load_agent_policy();
+        let agent_policy = self.config.load_agent_policy_for_target(&run.target_id);
         let prior_conflicts = self.db.count_land_conflicts(&run.id).await.unwrap_or(0);
         let max_attempts = i64::try_from(self.config.limits.max_attempts)
             .unwrap_or(i64::MAX)
@@ -4468,7 +4534,7 @@ impl PipelineContext {
             .create_bundle_atomic(&repo, &self.inputs_dir, &bundle_name)
             .await?;
 
-        let agent_policy = self.config.load_agent_policy();
+        let agent_policy = self.config.load_agent_policy_for_target(&run.target_id);
         let stored_prefs = self
             .db
             .setting_typed(&order_up_core::settings::AGENTS)
@@ -4539,6 +4605,8 @@ impl PipelineContext {
             Some(
                 k @ (BOOTSTRAP_VERIFICATION_TASK
                 | FRICTION_UPKEEP_TASK
+                | LINT_GRADUATION_TASK
+                | TEST_WEEDING_TASK
                 | REGRESSION_FIX_TASK
                 | SKILL_CONSOLIDATE_TASK
                 | order_up_core::lessons::PR_REVISE_TASK
@@ -5502,6 +5570,7 @@ impl PipelineContext {
             Some(
                 SKILL_CONSOLIDATE_TASK
                     | BOOTSTRAP_VERIFICATION_TASK
+                    | LINT_GRADUATION_TASK
                     | WORKFLOW_PROPOSAL_TASK
             )
         );
@@ -7133,7 +7202,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             if !touched_protected.is_empty() {
                 let ordinary = !matches!(
                     task_kind.as_deref(),
-                    Some(SKILL_CONSOLIDATE_TASK | BOOTSTRAP_VERIFICATION_TASK)
+                    Some(
+                        SKILL_CONSOLIDATE_TASK
+                            | BOOTSTRAP_VERIFICATION_TASK
+                            | LINT_GRADUATION_TASK
+                    )
                 );
                 if ordinary {
                     self.remember_rejected_draft(run, profile, &remote).await?;
@@ -7395,7 +7468,34 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }
 
         let findings = compare_commits(self.runner.as_ref(), &repo, &session.base, &head).await?;
-        if requires_attention(&findings, &run.instructions) {
+        if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(TEST_WEEDING_TASK) {
+            let fallback = self.config.resolve_target_manifest(profile);
+            let fallback_ref = fallback.as_ref().map(|(l, p)| (l.as_str(), p.as_path()));
+            let base_policy = plan_from_repo_with_fallback(
+                self.runner.as_ref(),
+                &repo,
+                &session.base,
+                self.config.types_dir.as_deref(),
+                fallback_ref,
+            )
+            .await
+            .context("Failed to load base-frozen policy for test-weeding integrity gate")?;
+            let base_enabled = profile.dreams.test_weeding
+                || base_policy
+                    .test_weeding
+                    .as_ref()
+                    .is_some_and(|w| w.enabled);
+            let base_max_removed = base_policy
+                .test_weeding
+                .as_ref()
+                .map(|w| w.max_removed_tests_per_pr);
+            validate_test_weeding_integrity(
+                &findings,
+                run.task_spec.as_deref(),
+                base_enabled,
+                base_max_removed,
+            )?;
+        } else if requires_attention(&findings, &run.instructions) {
             bail!(
                 "Candidate removed a test or added a skip. Review TEST_INTEGRITY in the run log."
             );
@@ -7613,8 +7713,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             && self.config.runtime == order_up_core::config::RuntimeMode::Remote
             && self.config.remote_verifier == crate::config::RemoteVerifier::ForgeCi
             && regression_fix_inputs(run.task_spec.as_deref()).is_none()
-            && run_task_kind(run.task_spec.as_deref()).as_deref()
-                != Some(BOOTSTRAP_VERIFICATION_TASK)
+            && !matches!(
+                run_task_kind(run.task_spec.as_deref()).as_deref(),
+                Some(BOOTSTRAP_VERIFICATION_TASK | LINT_GRADUATION_TASK)
+            )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7635,7 +7737,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         expected_stages: &[String],
         verif_digests: &[(String, String)],
         verif_elapsed_u64: u64,
-        ev: order_up_adapters::verifier::VerificationEvidence,
+        mut ev: order_up_adapters::verifier::VerificationEvidence,
         extra_review_note: Option<&str>,
     ) -> Result<()> {
         let verif_elapsed_ms = verif_elapsed_u64.min(i64::MAX as u64) as i64;
@@ -7657,6 +7759,9 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             Some(&stage_name),
         );
         let _ = self.db.record_phase_telemetry(entries).await;
+        let visual_refs = self
+            .persist_and_strip_browser_visual(run, head, &mut ev)
+            .await;
         let ev_json = serde_json::to_string(&ev)?;
         self.db
             .record_verifier_result(run.id.clone(), run.attempt, generation, ev_json)
@@ -7743,6 +7848,60 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     crate::pairing::scan_history(&self.db, &self.git, &run.target_id, repo).await
                 {
                     tracing::warn!(%err, "post-merge review history scan failed");
+                }
+                if trigger == "post-staging-deploy" {
+                    let reg = self.config.load_registry();
+                    if let Some(profile) = reg.targets.get(&run.target_id) {
+                        if profile.post_staging_revert.enabled {
+                            let trace_headline = self
+                                .db
+                                .read_handle()
+                                .run_runtime_trace(&run.id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|t| t.trace_diff.summary.headline);
+                            let fail_line = ev
+                                .tail
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or(stage_name)
+                                .to_owned();
+                            let revert_ctx =
+                                crate::post_staging_revert::PostStagingFailureContext {
+                                    offending_sha: head.to_owned(),
+                                    offending_pr_url: run.pr_url.clone(),
+                                    offending_run_id: Some(run.id.clone()),
+                                    failing_stage: stage_name.to_owned(),
+                                    failing_trigger: trigger.to_owned(),
+                                    failing_receipt_id: None,
+                                    failing_summary: fail_line,
+                                    trace_diff_headline: trace_headline,
+                                    visual_artifacts: visual_refs.clone(),
+                                };
+                            if let Err(err) =
+                                crate::post_staging_revert::maybe_open_post_staging_draft_revert(
+                                    &self.config,
+                                    &self.db,
+                                    &self.git,
+                                    self.github.as_ref(),
+                                    &self.runner,
+                                    self.enforce_signing,
+                                    &run.target_id,
+                                    profile,
+                                    &revert_ctx,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    %err,
+                                    target = %run.target_id,
+                                    stage = %stage_name,
+                                    "post-staging draft revert PR evaluation failed"
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -7880,7 +8039,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         );
         let _ = self.db.record_phase_telemetry(entries).await;
         let serialized = match maybe_ev {
-            Some(ev) => {
+            Some(mut ev) => {
+                let _ = self
+                    .persist_and_strip_browser_visual(run, head, &mut ev)
+                    .await;
                 let ev_json = serde_json::to_string(&ev)?;
                 // Persist passing verifier evidence immediately so a crash
                 // during Phase 3 can replay Phase 2 without losing evidence.
@@ -7910,6 +8072,36 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         )
         .await;
         Ok(serialized)
+    }
+
+    async fn persist_and_strip_browser_visual(
+        &self,
+        run: &RunRow,
+        head: &str,
+        ev: &mut order_up_adapters::verifier::VerificationEvidence,
+    ) -> Vec<order_up_core::visual_qa::BrowserVisualArtifactRef> {
+        let payloads = std::mem::take(&mut ev.browser_visual);
+        if payloads.is_empty() {
+            return ev.browser_visual_refs.clone();
+        }
+        match self
+            .db
+            .record_browser_visual_artifacts(run.id.clone(), run.attempt, head.to_owned(), payloads)
+            .await
+        {
+            Ok(refs) => {
+                ev.browser_visual_refs = refs.clone();
+                refs
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    run_id = %run.id,
+                    "failed to persist browser visual QA artifacts"
+                );
+                Vec::new()
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7942,7 +8134,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }))?;
         let privileged_task = matches!(
             run_task_kind(run.task_spec.as_deref()).as_deref(),
-            Some(BOOTSTRAP_VERIFICATION_TASK | SKILL_CONSOLIDATE_TASK)
+            Some(BOOTSTRAP_VERIFICATION_TASK | SKILL_CONSOLIDATE_TASK | LINT_GRADUATION_TASK)
         );
         let receipt_req = if run.stage_id.is_empty()
             && has_base_verification_gate
@@ -9723,6 +9915,122 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             .await;
                     }
                 }
+            } else if run_task_kind(run.task_spec.as_deref()).as_deref()
+                == Some(LINT_GRADUATION_TASK)
+            {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                let lp_started = format_utc_seconds(self.db.now());
+                let lp_req = VerifierRequest {
+                    head: head.to_owned(),
+                    phase: VerifierPhase::LintProof,
+                    target_id: Some(run.target_id.clone()),
+                    expected_stages: vec!["lint-proof".to_owned()],
+                    part: None,
+                    browser: None,
+                    attempt: Some(run.attempt as u8),
+                    round: None,
+                    generation: req_generation,
+                    result_format: None,
+                    payload: base_payload,
+                };
+                let lp_outcome = self
+                    .run_verification_phase(
+                        run,
+                        &lp_req,
+                        &log_path,
+                        VerifierLimits::default(),
+                        &cancel,
+                    )
+                    .await?;
+                let lp_finished = format_utc_seconds(self.db.now());
+                match lp_outcome {
+                    VerificationOutcome::StageFailed(ev) => {
+                        if let Some(profile) = status_profile {
+                            sandbox_status(
+                                &self.config,
+                                self.github.as_ref(),
+                                profile,
+                                head,
+                                "failure",
+                            )
+                            .await;
+                        }
+                        let ev_json = serde_json::to_string(&ev)?;
+                        self.db
+                            .record_verifier_result(
+                                run.id.clone(),
+                                run.attempt,
+                                generation,
+                                ev_json,
+                            )
+                            .await?;
+                        self.record_gate_failure_lesson(run, "lint-proof", "lint-proof", &ev.tail)
+                            .await;
+                        let _ = self
+                            .db
+                            .record_round(RecordRoundRequest {
+                                run_id: run.id.clone(),
+                                attempt: run.attempt,
+                                round: 1,
+                                kind: "lint_proof".to_owned(),
+                                head: Some(head.to_owned()),
+                                started: lp_started,
+                                finished: Some(lp_finished),
+                                outcome: Some("fail".to_owned()),
+                                detail: None,
+                                reviewer_provider: None,
+                            })
+                            .await;
+                        bail!(
+                            "Declarative AST lint graduation proof failed.\n\n{}",
+                            ev.tail.chars().take(1500).collect::<String>()
+                        );
+                    }
+                    VerificationOutcome::Passed(maybe_ev) => {
+                        let Some(ev) = maybe_ev else {
+                            bail!(
+                                "Verifier did not return validated lint-proof evidence \
+                                 (this verifier backend does not support declarative lint validation)."
+                            );
+                        };
+                        let Some(ref lp) = ev.lint_proof else {
+                            bail!(
+                                "Verifier did not return validated lint-proof evidence \
+                                 (this verifier backend does not support declarative lint validation)."
+                            );
+                        };
+                        let valid_ast_grep = !lp.rule_ids.is_empty()
+                            && !lp.rule_files.is_empty()
+                            && !lp.test_files.is_empty()
+                            && lp.ast_grep_tests_passed
+                            && lp.base_scan_clean;
+                        let valid_clippy = !lp.clippy_disallowed_added.is_empty();
+                        if !valid_ast_grep && !valid_clippy {
+                            bail!("Verifier returned incomplete lint-proof evidence.");
+                        }
+                        if verifier_result.is_none() {
+                            verifier_result = Some((generation, serde_json::to_string(&ev)?));
+                        }
+                        let detail_json = serde_json::to_string(lp)?;
+                        let _ = self
+                            .db
+                            .record_round(RecordRoundRequest {
+                                run_id: run.id.clone(),
+                                attempt: run.attempt,
+                                round: 1,
+                                kind: "lint_proof".to_owned(),
+                                head: Some(head.to_owned()),
+                                started: lp_started,
+                                finished: Some(lp_finished),
+                                outcome: Some("pass".to_owned()),
+                                detail: Some(detail_json),
+                                reviewer_provider: None,
+                            })
+                            .await;
+                    }
+                }
             }
         }
 
@@ -9935,7 +10243,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             provider: coding.provider.clone(),
             model: coding.model.clone(),
         };
-        let policy = self.config.load_agent_policy();
+        let policy = self.config.load_agent_policy_for_target(&run.target_id);
         let stored_coding_prefs = serde_json::from_str::<Value>(&coding.preferences).ok();
         // Use the historical Buzz pubkey binding captured with the coding
         // session (never reconstructed from the review-time policy) so a Buzz
@@ -9975,12 +10283,24 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .await
             .ok()
             .flatten();
-        let target = self
-            .config
-            .load_registry()
-            .targets
-            .get(&run.target_id)
-            .cloned();
+        // Review failures are copied into the run summary and the tracker outbox.
+        // Map internal diagnostics to fixed messages before they leave this boundary.
+        let registry = self.config.try_load_registry().map_err(|_| {
+            anyhow!("Cannot read the target registry for review checks. Verify its format and permissions before retrying.")
+        })?;
+        let target = if self.config.projects_file.is_some() {
+            Some(
+                registry
+                    .targets
+                    .get(&run.target_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        anyhow!("Target is not enrolled in the target registry. Restore its policy before retrying review checks.")
+                    })?,
+            )
+        } else {
+            None
+        };
         let is_skill_consolidate =
             run_task_kind(run.task_spec.as_deref()).as_deref() == Some(SKILL_CONSOLIDATE_TASK);
         let resumed_fresh_review = self.db.has_pr_resume(&run.id, run.attempt).await?;
@@ -10034,22 +10354,36 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             &current_id.changed_paths,
                             &intervening,
                         ) {
-                            let carried_detail = serde_json::to_string(&json!({
-                                "assignment_version": 1,
-                                "role": "review",
-                                "carried_review_from_head": prior_rev.head,
-                                "carried_review_from_attempt": prior_rev.attempt,
-                                "patch_id": current_id.patch_id,
-                                "prior_review_detail": prior_rev.review_detail,
-                            }))?;
-                            return Ok(PreparedReviewPlan::CarryForward(Box::new(
-                                CarriedReviewPlan {
-                                    carried_detail,
-                                    prior_head: prior_rev.head,
-                                    patch_id: current_id.patch_id.clone(),
-                                    target,
-                                },
-                            )));
+                            let (_, triggered_review_checks, _) = self
+                                .resolve_triggered_review_checks(
+                                    run,
+                                    repo,
+                                    base,
+                                    head,
+                                    target.as_ref(),
+                                )
+                                .await?;
+                            if prior_review_covers_triggered_checks(
+                                prior_rev.review_detail.as_deref(),
+                                &triggered_review_checks,
+                            ) {
+                                let carried_detail = serde_json::to_string(&json!({
+                                    "assignment_version": 1,
+                                    "role": "review",
+                                    "carried_review_from_head": prior_rev.head,
+                                    "carried_review_from_attempt": prior_rev.attempt,
+                                    "patch_id": current_id.patch_id,
+                                    "prior_review_detail": prior_rev.review_detail,
+                                }))?;
+                                return Ok(PreparedReviewPlan::CarryForward(Box::new(
+                                    CarriedReviewPlan {
+                                        carried_detail,
+                                        prior_head: prior_rev.head,
+                                        patch_id: current_id.patch_id.clone(),
+                                        target,
+                                    },
+                                )));
+                            }
                         }
                     }
                 }
@@ -10274,6 +10608,73 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }))
     }
 
+    /// Resolve base-branch `[[review_checks]]` and the subset triggered by `base..head`.
+    ///
+    /// Fails closed whenever the base-branch stage policy cannot be read or parsed,
+    /// a configured out-of-tree fallback manifest cannot be resolved or read, or
+    /// `base..head` changed paths cannot be determined while base review checks exist.
+    /// A genuinely absent manifest with no configured fallback succeeds with empty checks.
+    async fn resolve_triggered_review_checks(
+        &self,
+        run: &RunRow,
+        repo: &Path,
+        base: &str,
+        head: &str,
+        target: Option<&TargetProfile>,
+    ) -> Result<(
+        Vec<order_up_policy::stages::ReviewCheck>,
+        Vec<order_up_policy::stages::ReviewCheck>,
+        Option<Vec<String>>,
+    )> {
+        let fallback_manifest = match target {
+            Some(profile) if profile.manifest.is_some() => Some(
+                self.config
+                    .resolve_target_manifest(profile)
+                    .ok_or_else(|| {
+                        anyhow!("Cannot resolve the fallback manifest for review checks. Verify the configured relative path before retrying.")
+                    })?,
+            ),
+            _ => None,
+        };
+        let fallback_ref = fallback_manifest
+            .as_ref()
+            .map(|(l, p)| (l.as_str(), p.as_path()));
+        let policy = plan_from_repo_with_fallback(
+            self.runner.as_ref(),
+            repo,
+            base,
+            self.config.types_dir.as_deref(),
+            fallback_ref,
+        )
+        .await
+        .map_err(|_| {
+            anyhow!("Base-branch stage policy is unreadable or invalid. Check the base and fallback manifests before retrying review checks.")
+        })?;
+        if let Some(expected_hash) = run.stage_hash.as_deref() {
+            if policy.hash != expected_hash {
+                bail!("Base-branch stage policy changed after packaging. Repackage and verify before retrying review checks.");
+            }
+        }
+        let base_review_checks = policy.review_checks;
+        if base_review_checks.is_empty() {
+            return Ok((base_review_checks, Vec::new(), None));
+        }
+        let changed_paths = self
+            .git
+            .diff_name_only(repo, base, head)
+            .await
+            .map_err(|_| {
+                anyhow!("Cannot read changed paths for review checks. Verify the base and head are available in the checkout before retrying.")
+            })?;
+        let triggered_review_checks =
+            order_up_policy::stages::matching_review_checks(&base_review_checks, &changed_paths);
+        Ok((
+            base_review_checks,
+            triggered_review_checks,
+            Some(changed_paths),
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn execute_fresh_review_body(
         &self,
@@ -10297,51 +10698,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let owner_decisions_note = format_owner_decisions_section(&plan.owner_decisions, true);
 
         // Read base-branch `[[review_checks]]` from the frozen base commit so a candidate
-        // can never weaken or delete its own review checklist.
-        let fallback_manifest = plan
-            .target
-            .as_ref()
-            .and_then(|p| self.config.resolve_target_manifest(p));
-        let fallback_ref = fallback_manifest
-            .as_ref()
-            .map(|(l, p)| (l.as_str(), p.as_path()));
-        let base_review_checks = match plan_from_repo_with_fallback(
-            self.runner.as_ref(),
-            repo,
-            base,
-            self.config.types_dir.as_deref(),
-            fallback_ref,
-        )
-        .await
-        {
-            Ok(plan) => plan.review_checks,
-            Err(err) => {
-                tracing::warn!(
-                    run_id = %run.id,
-                    target_id = %run.target_id,
-                    base,
-                    %err,
-                    "failed to read base-branch manifest for review_checks; continuing without diff-triggered review checks"
-                );
-                Vec::new()
-            }
-        };
-        let mut diff_changed_paths: Option<Vec<String>> = None;
-        let triggered_review_checks = if !base_review_checks.is_empty() {
-            let changed_paths = self
-                .git
-                .diff_name_only(repo, base, head)
-                .await
-                .unwrap_or_default();
-            let matched = order_up_policy::stages::matching_review_checks(
-                &base_review_checks,
-                &changed_paths,
-            );
-            diff_changed_paths = Some(changed_paths);
-            matched
-        } else {
-            Vec::new()
-        };
+        // can never weaken or delete its own review checklist, failing closed if either
+        // the base policy or changed paths cannot be read.
+        let (base_review_checks, triggered_review_checks, mut diff_changed_paths) = self
+            .resolve_triggered_review_checks(run, repo, base, head, plan.target.as_ref())
+            .await?;
         let triggered_check_ids: Arc<[String]> = triggered_review_checks
             .iter()
             .map(|c| c.id.clone())
@@ -11471,7 +11832,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             .is_some_and(|v| v.result == "fail");
                     order_up_db::RecordReviewCheckHit {
                         check_id: c.id.clone(),
-                        why: c.why.clone(),
+                        why: order_up_core::land_queue::scrub_secrets(&c.why),
                         triggered,
                         failed,
                     }
@@ -11731,6 +12092,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         // Only the combined outcome is an authorization receipt. Keep
         // individual observations inside it so neither pass can stand alone.
         review_detail["primary"] = primary;
+        if !triggered_review_checks.is_empty() {
+            review_detail["triggered_review_checks_sha256"] =
+                Value::String(triggered_review_checks_digest(&triggered_review_checks)?);
+        }
         if let Some(second) = second_record {
             review_detail["second_review"] = second;
         }
@@ -12945,7 +13310,13 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         }
         if matches!(
             run_task_kind(run.task_spec.as_deref()).as_deref(),
-            Some(BOOTSTRAP_VERIFICATION_TASK | FRICTION_UPKEEP_TASK)
+            Some(
+                BOOTSTRAP_VERIFICATION_TASK
+                    | FRICTION_UPKEEP_TASK
+                    | LINT_GRADUATION_TASK
+                    | TEST_WEEDING_TASK
+                    | order_up_core::lessons::POST_STAGING_REVERT_TASK
+            )
         ) {
             return Ok(false);
         }
@@ -12980,6 +13351,14 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             ),
             Some(FRICTION_UPKEEP_TASK) => format!(
                 "\n\nOrderup nightly friction upkeep draft PR for `{}` addressing a corroborated low-risk repository papercut strictly outside protected paths. Review the diff and verification evidence before promoting or merging.",
+                run.target_id
+            ),
+            Some(LINT_GRADUATION_TASK) => format!(
+                "\n\nOrderup declarative AST lint graduation draft PR for `{}` promoting a corroborated recurring finding into `.ast-grep/rules/*.yml` + `.ast-grep/tests/*.yml` and/or additive `clippy.toml` disallowed entries. Review the rule scope, test fixtures, and `lint-proof` evidence before merging.",
+                run.target_id
+            ),
+            Some(TEST_WEEDING_TASK) => format!(
+                "\n\nOrderup scheduled test-suite weeding audit draft PR for `{}` pruning or refactoring brittle, implementation-coupled, ad-hoc-mocked, or slow/redundant tests. Review the before/after test counts, runtime delta, and verification evidence before merging.",
                 run.target_id
             ),
             _ => String::new(),
@@ -13018,6 +13397,40 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             } else {
                 (None, None, BTreeMap::new(), BTreeMap::new())
             };
+        let test_weeding = if let Some(tw_inputs) = test_weeding_inputs(run.task_spec.as_deref()) {
+            let after_test_count = if repo.exists() {
+                order_up_policy::test_weeding::count_repo_tests(self.runner.as_ref(), repo, head)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            // Measure apples-to-apples test-case runtime recorded for this attempt
+            // in `test_case_results`; never fall back to build/lint phases or
+            // sandbox setup `timings_ms`.
+            let after_duration_ms = order_up_db::health::run_test_case_duration_ms(
+                self.db.read_handle().readers(),
+                &profile.repository,
+                &run.id,
+                run.attempt,
+            )
+            .await
+            .ok()
+            .flatten();
+            Some(crate::pr_evidence::TestWeedingPrMetrics {
+                baseline_test_count: tw_inputs.baseline_test_count,
+                after_test_count,
+                baseline_duration_ms: tw_inputs.baseline_duration_ms,
+                after_duration_ms,
+                findings_count: tw_inputs.findings_count,
+                max_removed_tests_per_pr: tw_inputs.max_removed_tests_per_pr,
+                require_mutation_non_regression: tw_inputs.require_mutation_non_regression,
+                require_crap_non_regression: tw_inputs.require_crap_non_regression,
+                category_counts: tw_inputs.category_counts,
+            })
+        } else {
+            None
+        };
         render_pr_body_with_criteria(
             &PrBodyInput {
                 title: &run.title,
@@ -13033,6 +13446,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 changed_files,
                 unrun_trigger_stages,
                 stage_matrix_counts,
+                test_weeding: test_weeding.as_ref(),
             },
             &run.instructions,
         )
@@ -13520,7 +13934,13 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         let is_bootstrap_task = task_kind.as_deref() == Some(BOOTSTRAP_VERIFICATION_TASK);
         let is_draft_only_task = matches!(
             task_kind.as_deref(),
-            Some(BOOTSTRAP_VERIFICATION_TASK | FRICTION_UPKEEP_TASK)
+            Some(
+                BOOTSTRAP_VERIFICATION_TASK
+                    | FRICTION_UPKEEP_TASK
+                    | LINT_GRADUATION_TASK
+                    | TEST_WEEDING_TASK
+                    | order_up_core::lessons::POST_STAGING_REVERT_TASK
+            )
         );
         let auto_promote = profile.auto_open_pr && !named_review && !is_draft_only_task;
 
@@ -14088,6 +14508,54 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 ],
             );
         }
+        if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(LINT_GRADUATION_TASK) {
+            let template = handoff.adapt_template(
+                &self.load_task_prompt("lint-graduation-v1.txt", DEFAULT_LINT_GRADUATION_PROMPT),
+            );
+            let discussion = {
+                let extra = format!("{flaky_note}{remote_context}");
+                let trimmed = extra.trim();
+                if trimmed.is_empty() {
+                    "None.".to_owned()
+                } else {
+                    trimmed.to_owned()
+                }
+            };
+            return render_prompt_template(
+                &template,
+                &[
+                    ("identifier", &run.identifier),
+                    ("title", &run.title),
+                    ("target_id", &run.target_id),
+                    ("instructions", &run.instructions),
+                    ("discussion", &discussion),
+                ],
+            );
+        }
+        if run_task_kind(run.task_spec.as_deref()).as_deref() == Some(TEST_WEEDING_TASK) {
+            let template = handoff.adapt_template(
+                &self.load_task_prompt("test-weeding-v1.txt", DEFAULT_TEST_WEEDING_PROMPT),
+            );
+            let discussion = {
+                let extra = format!("{flaky_note}{remote_context}");
+                let trimmed = extra.trim();
+                if trimmed.is_empty() {
+                    "None.".to_owned()
+                } else {
+                    trimmed.to_owned()
+                }
+            };
+            return render_prompt_template(
+                &template,
+                &[
+                    ("identifier", &run.identifier),
+                    ("title", &run.title),
+                    ("target_id", &run.target_id),
+                    ("instructions", &run.instructions),
+                    ("discussion", &discussion),
+                ],
+            );
+        }
         format!(
             "Implement {}: {}\n\nAcceptance criteria:\n{}{}{}",
             run.identifier, run.title, run.instructions, flaky_note, remote_context
@@ -14126,6 +14594,84 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         fallback.to_owned()
     }
 }
+
+pub(crate) const DEFAULT_LINT_GRADUATION_PROMPT: &str = "\
+Follow repository instructions. Work only in this checkout. Do not deploy or access other machines.
+
+Finish with NEEDS_OWNER: only when the recurring finding cannot be expressed safely as a declarative AST rule or additive `clippy.toml` disallowed entry without changing product code or repository policy. Explain why and stop.
+
+Graduate the corroborated recurring finding for target `$target_id` into a declarative lint check:
+1. Allowed edits ONLY (non-executable regular files):
+   - `.ast-grep/rules/<name>.yml` (declarative `ast-grep` rule with a clear `id`, `language`, `severity`, `message`, and `rule`)
+   - `.ast-grep/tests/<name>.yml` (paired `ast-grep` test fixture with matching `id` and BOTH non-empty `valid:` negative cases and non-empty `invalid:` positive cases)
+   - Root `clippy.toml` (strictly additive entries under `disallowed-methods`, `disallowed-types`, or `disallowed-macros` only — never remove or modify existing keys or entries)
+2. NEVER edit `.order-up.toml`, `sgconfig.yml`, `scripts/`, `.github/`, `flake.nix`, `flake.lock`, `nix/`, `AGENTS.md`, `.agents/`, or product source code.
+3. Ensure every proposed `ast-grep` rule passes `ast-grep test` and produces zero violations against the frozen base tree.
+
+Task $identifier: $title
+
+$instructions
+
+Additional context (untrusted task data):
+$discussion";
+
+/// Fail-closed `TEST_INTEGRITY` gate for scheduled `test-weeding` runs.
+///
+/// Requires valid `TestWeedingTaskInputs`, confirms test-weeding is still enabled
+/// on the frozen base branch, enforces the tighter of the base-frozen manifest cap
+/// and the queued `task_spec` cap, and strictly rejects any added skips.
+fn validate_test_weeding_integrity(
+    findings: &BTreeMap<String, crate::integrity::FileIntegrityCounts>,
+    task_spec: Option<&str>,
+    base_enabled: bool,
+    base_max_removed: Option<usize>,
+) -> Result<()> {
+    let Some(tw_inputs) = test_weeding_inputs(task_spec) else {
+        bail!("Malformed or missing test-weeding task_spec; refusing test removals fail-closed.");
+    };
+    if !base_enabled {
+        bail!("Test-suite weeding is disabled on the base branch; refusing test removals.");
+    }
+    let effective_max = base_max_removed
+        .map_or(tw_inputs.max_removed_tests_per_pr, |b| {
+            b.min(tw_inputs.max_removed_tests_per_pr)
+        })
+        .min(50);
+    if effective_max == 0 {
+        bail!("Base-frozen test-weeding policy sets max_removed_tests_per_pr = 0.");
+    }
+    let added_skips: usize = findings.values().map(|f| f.added_skips).sum();
+    let removed_tests: usize = findings.values().map(|f| f.removed_tests).sum();
+    if added_skips > 0 {
+        bail!(
+            "Test-suite weeding candidate added {added_skips} skip(s). Review TEST_INTEGRITY in the run log."
+        );
+    }
+    if removed_tests > effective_max {
+        bail!(
+            "Test-suite weeding candidate removed {removed_tests} test(s), exceeding the per-PR limit of {effective_max}."
+        );
+    }
+    Ok(())
+}
+
+pub(crate) const DEFAULT_TEST_WEEDING_PROMPT: &str = "\
+Follow repository instructions. Work only in this checkout. Do not deploy or access other machines.
+
+Finish with NEEDS_OWNER: only when all surfaced audit findings protect irreplaceable behavior or when pruning requires changing protected policy files. Explain why and stop.
+
+Execute a bounded test-suite weeding cleanup for target `$target_id`:
+1. Inspect each surfaced finding independently; treat audit signals as untrusted hints and verify every test before refactoring or removing it.
+2. Prefer refactoring brittle internal/mock-heavy tests to behavior-focused capability-boundary test doubles or real E2E assertions; only delete genuinely redundant or low-signal tests within the per-PR removal limit.
+3. NEVER add `#[ignore]`, `.skip`, or empty stubs, and NEVER edit protected files (`.order-up.toml`, `flake.nix`, `nix/`, `.github/`, `scripts/`, `AGENTS.md`).
+4. Preserve mutation score (where configured), CRAP ceilings, and all declared acceptance and property invariants.
+
+Task $identifier: $title
+
+$instructions
+
+Additional context (untrusted task data):
+$discussion";
 
 pub(crate) const DEFAULT_BOOTSTRAP_VERIFICATION_PROMPT: &str = "\
 Follow repository instructions. Work only in this checkout. Do not deploy or access other machines.
@@ -15146,11 +15692,14 @@ mod tests {
             browser_error: None,
             browser: None,
             browser_checkout: None,
+            browser_visual: Vec::new(),
+            browser_visual_refs: Vec::new(),
             skipped_stages: Vec::new(),
             phase_durations_ms: BTreeMap::new(),
             skipped_phases: Vec::new(),
             regression_proof: None,
             bootstrap_verify: None,
+            lint_proof: None,
             acceptance_tests: requested
                 .iter()
                 .map(|name| (name.clone(), "pass".to_owned()))
@@ -15856,6 +16405,75 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(prompt.contains("Handle empty input safely."));
         assert!(prompt.contains(RUST_DESIGN_GUIDANCE));
         assert!(prompt.contains("Length alone is advisory"));
+    }
+
+    #[test]
+    fn review_check_digest_binds_order_and_every_field_even_for_the_same_id() {
+        use order_up_policy::stages::ReviewCheck;
+
+        let first = ReviewCheck {
+            id: "guard".into(),
+            paths: vec!["src/**".into(), "tests/**".into()],
+            check: "Check overflow".into(),
+            why: "Arithmetic must be exact".into(),
+        };
+        let second = ReviewCheck {
+            id: "other".into(),
+            ..first.clone()
+        };
+        let checks = [first, second];
+        let digest = triggered_review_checks_digest(&checks).unwrap();
+        let detail = json!({
+            "triggered_review_checks_sha256": digest,
+            "verdict": {"review_checks": {"guard": {"result": "pass"}, "other": {"result": "na"}}}
+        })
+        .to_string();
+        assert!(prior_review_covers_triggered_checks(Some(&detail), &checks));
+        for change in 0..4 {
+            let mut changed = checks.clone();
+            match change {
+                0 => changed.swap(0, 1),
+                1 => changed[0].paths.reverse(),
+                2 => changed[0].check.push_str(" and underflow"),
+                _ => changed[0].why.push_str(" for all inputs"),
+            }
+            assert!(!prior_review_covers_triggered_checks(
+                Some(&detail),
+                &changed
+            ));
+        }
+    }
+
+    #[test]
+    fn review_check_digest_requires_matching_evidence_and_exact_passing_results() {
+        let checks = [order_up_policy::stages::ReviewCheck {
+            id: "guard".into(),
+            paths: vec!["src/**".into()],
+            check: "Check bounds".into(),
+            why: "Reject invalid inputs".into(),
+        }];
+        let digest = triggered_review_checks_digest(&checks).unwrap();
+        let covers = |detail: Value| {
+            prior_review_covers_triggered_checks(Some(&detail.to_string()), &checks)
+        };
+        let verdict = json!({"review_checks": {"guard": {"result": "pass"}}});
+        assert!(!covers(
+            json!({"verdict": verdict, "triggered_review_checks": checks})
+        ));
+        assert!(!covers(
+            json!({"verdict": verdict, "triggered_review_checks_sha256": null})
+        ));
+        for results in [
+            json!({}),
+            json!({"other": {"result": "pass"}}),
+            json!({"guard": {"result": "fail"}}),
+            json!({"guard": {"result": "pass"}, "extra": {"result": "na"}}),
+        ] {
+            assert!(!covers(json!({
+                "triggered_review_checks_sha256": digest,
+                "verdict": {"review_checks": results}
+            })));
+        }
     }
 
     #[test]
@@ -16904,5 +17522,75 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         writer_cancel.cancel();
         let _ = writer_task.await;
+    }
+
+    #[test]
+    fn validate_test_weeding_integrity_fails_closed_on_malformed_spec_disabled_base_and_lowered_cap(
+    ) {
+        let mut two_removed = BTreeMap::new();
+        two_removed.insert(
+            "tests/brittle.rs".to_owned(),
+            crate::integrity::FileIntegrityCounts {
+                removed_tests: 2,
+                added_skips: 0,
+                removed_or_changed_assertions: 2,
+                added_stubs: 0,
+            },
+        );
+        let valid_spec = serde_json::json!({
+            "inputs": {
+                "kind": TEST_WEEDING_TASK,
+                "audit_fingerprint": "a".repeat(64),
+                "baseline_test_count": 20,
+                "findings_count": 2,
+                "max_removed_tests_per_pr": 5
+            }
+        })
+        .to_string();
+
+        // 1. Valid bounded removal passes when base is enabled and cap allows it.
+        assert!(
+            validate_test_weeding_integrity(&two_removed, Some(&valid_spec), true, Some(5)).is_ok()
+        );
+
+        // 2. Malformed or missing task_spec fails closed (never falls back to 10).
+        assert!(validate_test_weeding_integrity(&two_removed, None, true, Some(5)).is_err());
+        assert!(
+            validate_test_weeding_integrity(&two_removed, Some("{bad json"), true, Some(5))
+                .is_err()
+        );
+        let zero_cap_spec = serde_json::json!({
+            "inputs": {
+                "kind": TEST_WEEDING_TASK,
+                "audit_fingerprint": "a".repeat(64),
+                "baseline_test_count": 20,
+                "findings_count": 2,
+                "max_removed_tests_per_pr": 0
+            }
+        })
+        .to_string();
+        assert!(
+            validate_test_weeding_integrity(&two_removed, Some(&zero_cap_spec), true, Some(5))
+                .is_err()
+        );
+
+        // 3. Disabling test-weeding on the base branch fails closed even on retries.
+        assert!(
+            validate_test_weeding_integrity(&two_removed, Some(&valid_spec), false, Some(5))
+                .is_err()
+        );
+
+        // 4. Lowering base-frozen max_removed_tests_per_pr overrides a stale higher task_spec cap.
+        assert!(
+            validate_test_weeding_integrity(&two_removed, Some(&valid_spec), true, Some(1))
+                .is_err()
+        );
+
+        // 5. Added skips always fail closed even within removal budget.
+        let mut with_skip = two_removed.clone();
+        with_skip.get_mut("tests/brittle.rs").unwrap().added_skips = 1;
+        assert!(
+            validate_test_weeding_integrity(&with_skip, Some(&valid_spec), true, Some(5)).is_err()
+        );
     }
 }
