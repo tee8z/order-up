@@ -31,18 +31,29 @@ pull request enforces `draft_only = true` and `merge_mode = "human_manual"`.
 
 Scoped edits to existing deployment workflows (for example, containing
 `id-token: write`) remain permanently ineligible for publication. Workers and
-private `ProposalStore` metadata may report `status: "review_only"` alongside
-`draft_only: true` and sanitized `reviews` entries of the exact shape
+private metadata may report `status: "review_only"` alongside `draft_only: true`
+and sanitized `reviews` entries. Denied entries must use
 `{"path": "...", "passed": false, "reason": "publication_policy_denied"}` with
-no raw findings.
+no raw findings. Passing entries may include bounded `checked_dimensions` from
+`permissions`, `triggers`, `runner`, `external_actions`, `reusable_workflows`,
+`oidc`, `environments`, and `pr_push_safety`.
 
 Canonical `attempt` is private-only inside `ProposalStore` metadata and is
 required for `review_only` artifacts. Normal `status: "proposed"` artifacts
-remain compatible with older peers that omit `attempt`.
+remain compatible with older peers that omit `attempt` or `checked_dimensions`.
 
-The controller cross-checks private metadata against worker completion metadata,
-active trusted assignment, exact allowed paths, tree OID, and patch SHA-256.
-Full structural YAML validation and independent policy review still run before
+Publishable and deny-only private stores use separate opt-in roots with zero
+fallback:
+
+- `workflow_proposals.private_artifact_dir` (publishable `proposed`):
+  `<private_artifact_dir>/<run_id>/<attempt>/<64-hex>.{json,patch}`
+- `workflow_proposals.private_review_dir` (deny-only `review_only`):
+  `<private_review_dir>/review-only/<run_id>/<attempt>/<64-hex>.{json,patch}`
+
+The controller persists canonical denied workflow paths across delayed recovery
+and restarts, cross-checking private metadata against worker metadata, active
+trusted assignment, exact allowed paths, tree OID, and patch SHA-256. Full
+structural YAML validation and independent policy review always run before
 persistence. Invalid, unscoped, or status-mismatched diffs fail closed without
 persisting. Confirmed `review_only` proposals persist permanently in
 `review_only` state for owner-authenticated `no-store` review and remain

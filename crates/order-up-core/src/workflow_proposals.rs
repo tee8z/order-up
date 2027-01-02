@@ -68,6 +68,20 @@ pub const WORKFLOW_PROPOSAL_TASK: &str = "workflow-proposal";
 /// `status = "review_only"` metadata (no raw findings allowed).
 pub const PUBLICATION_POLICY_DENIED_REASON: &str = "publication_policy_denied";
 
+/// Exact bounded static review dimensions emitted by Ghost Kitchen
+/// `review_workflow_yaml` / `ProposalStore.public_metadata` for passing entries.
+/// Never used as a source of authority; independent controller policy review always runs.
+pub const ALLOWED_REVIEW_CHECKED_DIMENSIONS: &[&str] = &[
+    "permissions",
+    "triggers",
+    "runner",
+    "external_actions",
+    "reusable_workflows",
+    "oidc",
+    "environments",
+    "pr_push_safety",
+];
+
 /// Bounded status reported in worker `propose-workflow` completion JSON and
 /// private `ProposalStore` metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -103,6 +117,8 @@ pub struct WorkerProposalReviewEntry {
     pub passed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_dimensions: Option<Vec<String>>,
 }
 
 /// Validates canonical decimal attempt identifiers (`"1"`, `"2"`, ...; no leading zeros).
@@ -117,12 +133,14 @@ pub fn is_canonical_attempt(s: &str) -> bool {
 /// Validates sanitized `reviews` entries against `status` and `paths`.
 ///
 /// - For `Proposed`: empty `reviews` is allowed for old-peer compatibility; any
-///   present entry must have `passed == true`, `reason == None`, and a unique
-///   path inside `paths`.
+///   present entry must have `passed == true`, `reason == None`, optional bounded
+///   `checked_dimensions` (subset of `ALLOWED_REVIEW_CHECKED_DIMENSIONS`, non-empty,
+///   no duplicates), and a unique path inside `paths`.
 /// - For `ReviewOnly`: `reviews` must be non-empty, contain unique paths inside
 ///   `paths`, forbid raw findings (`passed == false` requires exact reason
-///   `"publication_policy_denied"`, `passed == true` requires `reason == None`),
-///   and include at least one denied entry.
+///   `"publication_policy_denied"` and `checked_dimensions == None`; `passed == true`
+///   requires `reason == None` and optional bounded `checked_dimensions`), and
+///   include at least one denied entry.
 pub fn validate_worker_proposal_reviews(
     status: WorkerProposalStatus,
     paths: &[String],
@@ -140,24 +158,47 @@ pub fn validate_worker_proposal_reviews(
         if !seen.insert(entry.path.as_str()) {
             return Err(format!("duplicate review entry for path `{}`", entry.path));
         }
-        match (status, entry.passed, entry.reason.as_deref()) {
-            (WorkerProposalStatus::Proposed, true, None) => {}
-            (WorkerProposalStatus::Proposed, _, _) => {
+        if entry.passed {
+            if entry.reason.is_some() {
+                return Err("passing review entry must not include a reason".to_owned());
+            }
+            if let Some(ref dims) = entry.checked_dimensions {
+                if dims.is_empty() || dims.len() > ALLOWED_REVIEW_CHECKED_DIMENSIONS.len() {
+                    return Err(
+                        "passing review checked_dimensions must be non-empty and bounded"
+                            .to_owned(),
+                    );
+                }
+                let mut seen_dims = HashSet::new();
+                for dim in dims {
+                    if !ALLOWED_REVIEW_CHECKED_DIMENSIONS.contains(&dim.as_str()) {
+                        return Err(format!(
+                            "passing review contains unexpected checked_dimension `{dim}`"
+                        ));
+                    }
+                    if !seen_dims.insert(dim.as_str()) {
+                        return Err(format!(
+                            "passing review contains duplicate checked_dimension `{dim}`"
+                        ));
+                    }
+                }
+            }
+        } else {
+            if status != WorkerProposalStatus::ReviewOnly {
                 return Err(
                     "status=\"proposed\" reviews may only contain passed=true entries without reason"
                         .to_owned(),
                 );
             }
-            (WorkerProposalStatus::ReviewOnly, true, None) => {}
-            (WorkerProposalStatus::ReviewOnly, false, Some(PUBLICATION_POLICY_DENIED_REASON)) => {
-                denied_count += 1;
-            }
-            (WorkerProposalStatus::ReviewOnly, _, _) => {
+            if entry.reason.as_deref() != Some(PUBLICATION_POLICY_DENIED_REASON)
+                || entry.checked_dimensions.is_some()
+            {
                 return Err(
-                    "status=\"review_only\" reviews must use {path,passed:false,reason:\"publication_policy_denied\"} without raw findings"
+                    "status=\"review_only\" denied reviews must use {path,passed:false,reason:\"publication_policy_denied\"} without raw findings"
                         .to_owned(),
                 );
             }
+            denied_count += 1;
         }
     }
     if status == WorkerProposalStatus::ReviewOnly && denied_count == 0 {
@@ -167,6 +208,19 @@ pub fn validate_worker_proposal_reviews(
         );
     }
     Ok(())
+}
+
+/// Extracts the canonical sorted unique list of denied paths (`passed == false`)
+/// from validated review entries.
+pub fn canonical_denied_paths(reviews: &[WorkerProposalReviewEntry]) -> Vec<String> {
+    let mut denied: Vec<String> = reviews
+        .iter()
+        .filter(|r| !r.passed)
+        .map(|r| r.path.clone())
+        .collect();
+    denied.sort();
+    denied.dedup();
+    denied
 }
 
 /// Target-level workflow proposal policy (`[targets.<id>.workflow_proposals]`).
@@ -1192,6 +1246,10 @@ pub struct PendingWorkflowProposalDelivery {
     pub base: String,
     pub branch: String,
     pub paths: Vec<String>,
+    /// Canonical sorted denied workflow paths bound at worker completion for
+    /// `status = "review_only"` (required on delayed recovery; `None` for `"proposed"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denied_paths: Option<Vec<String>>,
     pub candidate_tree: String,
     pub patch_sha256: String,
     pub patch_bytes: u64,

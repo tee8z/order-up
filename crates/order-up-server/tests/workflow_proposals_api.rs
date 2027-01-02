@@ -2342,9 +2342,11 @@ jobs:
       - run: echo "deploy v2"
 "#;
 
+/// Writes a Ghost Kitchen `#311` `ReviewOnlyProposalCollector` artifact pair
+/// (`<private_review_dir>/review-only/<run_id>/<attempt>/<64-hex>.{json,patch}`).
 #[allow(clippy::too_many_arguments)]
 fn write_review_only_proposal_store_artifact(
-    root: &Path,
+    private_review_dir: &Path,
     run_id: &str,
     attempt: &str,
     meta_attempt: Option<&str>,
@@ -2361,7 +2363,10 @@ fn write_review_only_proposal_store_artifact(
     let patch_sha256 = sha256_hex(patch_bytes);
     let proposal_id =
         sha256_hex(format!("{repository}\0{base}\0{candidate_tree}\0{patch_sha256}").as_bytes());
-    let job_dir = root.join(run_id).join(attempt);
+    let job_dir = private_review_dir
+        .join("review-only")
+        .join(run_id)
+        .join(attempt);
     std::fs::create_dir_all(&job_dir).unwrap();
     let mut meta = json!({
         "status": status,
@@ -2454,7 +2459,9 @@ async fn review_only_immediate_delayed_restart_private_review_and_tampering_end_
     let thread_root = "e".repeat(64);
 
     let private_artifact_dir = tmp.path().join("private-proposal-store");
+    let private_review_dir = tmp.path().join("private-review-only-store");
     std::fs::create_dir_all(&private_artifact_dir).unwrap();
+    std::fs::create_dir_all(&private_review_dir).unwrap();
     let pub_token_file = tmp.path().join("pub.token");
     std::fs::write(&pub_token_file, PUBLISHER_TOKEN).unwrap();
     let manager_token_file = tmp.path().join("manager.token");
@@ -2552,6 +2559,7 @@ max_approval_lifetime_secs = 3600
                 "publisher_url": pub_url,
                 "publisher_token_file": pub_token_file,
                 "private_artifact_dir": private_artifact_dir,
+                "private_review_dir": private_review_dir,
             }
         }))
         .unwrap();
@@ -2654,9 +2662,10 @@ max_approval_lifetime_secs = 3600
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // Private ProposalStore files are ALREADY present before worker finishes (immediate intake).
+    // Private ReviewOnlyProposalCollector files are ALREADY present under
+    // `<private_review_dir>/review-only/<run>/<attempt>/` before worker finishes.
     let written_a = write_review_only_proposal_store_artifact(
-        &private_artifact_dir,
+        &private_review_dir,
         &run_a,
         "1",
         Some("1"),
@@ -2942,6 +2951,19 @@ max_approval_lifetime_secs = 3600
         .unwrap()
         .unwrap();
     assert_eq!(pending_b.status, "awaiting_delivery_review_only");
+    assert_eq!(
+        pending_b.denied_paths.as_deref(),
+        Some(&[".github/workflows/deploy.yml".to_owned()][..])
+    );
+    let waiting_b = write_db
+        .read_handle()
+        .run_by_id(&run_b)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(waiting_b
+        .summary
+        .contains("<private_review_dir>/review-only/"));
 
     // Simulate controller restart with brand-new Controller & AppState on the same SQLite DB.
     drop(controller);
@@ -2950,7 +2972,36 @@ max_approval_lifetime_secs = 3600
         build_controller_and_state(&write_db, fake_paseo.clone());
     _restarted_controller.startup_recover().await.unwrap();
 
-    // Ingest before files arrive returns 403 WITHOUT failing the pending delivery.
+    // Wrong store: placing the review_only artifact in `private_artifact_dir` (publishable store)
+    // must NOT be read by delayed review_only recovery (zero fallback!).
+    let wrong_dir_b = private_artifact_dir.join(&run_b).join("1");
+    std::fs::create_dir_all(&wrong_dir_b).unwrap();
+    std::fs::write(wrong_dir_b.join(format!("{oidc_gk_id}.patch")), &oidc_patch).unwrap();
+    std::fs::write(
+        wrong_dir_b.join(format!("{oidc_gk_id}.json")),
+        serde_json::to_vec(&json!({
+            "status": "review_only",
+            "proposal_id": oidc_gk_id,
+            "repository": "tee8z/order-up",
+            "base_ref": "main",
+            "base": base,
+            "branch": branch_b,
+            "run": run_b,
+            "attempt": "1",
+            "paths": [".github/workflows/deploy.yml"],
+            "candidate_tree": oidc_tree,
+            "patch_sha256": oidc_sha,
+            "patch_bytes": oidc_patch.len(),
+            "draft_only": true,
+            "created_at": FIXED_NOW_UNIX,
+            "reviews": reviews_json,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Ingest before review-only files arrive in `<private_review_dir>/review-only/` returns 403
+    // WITHOUT failing the pending delivery.
     let (status, _) = send(
         &restarted_state,
         Method::POST,
@@ -2971,9 +3022,10 @@ max_approval_lifetime_secs = 3600
         "awaiting_delivery_review_only"
     );
 
-    // Deliver private files with canonical attempt "1" and ingest on restarted controller.
+    // Deliver private files into `<private_review_dir>/review-only/` with canonical attempt "1"
+    // and ingest on restarted controller.
     let written_b = write_review_only_proposal_store_artifact(
-        &private_artifact_dir,
+        &private_review_dir,
         &run_b,
         "1",
         Some("1"),
@@ -3081,22 +3133,32 @@ max_approval_lifetime_secs = 3600
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // Private store says review_only, while worker completion JSON claims proposed -> mismatch!
-    write_review_only_proposal_store_artifact(
-        &private_artifact_dir,
-        &run_c,
-        "1",
-        Some("1"),
-        "review_only",
-        "tee8z/order-up",
-        "main",
-        &base,
-        &branch_c,
-        &[".github/workflows/deploy.yml"],
-        &oidc_tree,
-        &oidc_patch,
-        reviews_json,
-    );
+    // Private store says review_only inside publishable store, while worker claims proposed -> mismatch!
+    let wrong_c_dir = private_artifact_dir.join(&run_c).join("1");
+    std::fs::create_dir_all(&wrong_c_dir).unwrap();
+    std::fs::write(wrong_c_dir.join(format!("{oidc_gk_id}.patch")), &oidc_patch).unwrap();
+    std::fs::write(
+        wrong_c_dir.join(format!("{oidc_gk_id}.json")),
+        serde_json::to_vec(&json!({
+            "status": "review_only",
+            "proposal_id": oidc_gk_id,
+            "repository": "tee8z/order-up",
+            "base_ref": "main",
+            "base": base,
+            "branch": branch_c,
+            "run": run_c,
+            "attempt": "1",
+            "paths": [".github/workflows/deploy.yml"],
+            "candidate_tree": oidc_tree,
+            "patch_sha256": oidc_sha,
+            "patch_bytes": oidc_patch.len(),
+            "draft_only": true,
+            "created_at": FIXED_NOW_UNIX,
+            "reviews": reviews_json,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     let tampered_worker_meta_c = json!({
         "status": "proposed",
         "proposal_id": oidc_gk_id,
@@ -3140,6 +3202,252 @@ max_approval_lifetime_secs = 3600
         .unwrap();
     assert_eq!(pending_c.status, "failed");
     assert!(pending_c.controller_proposal_id.is_none());
+
+    // === PART D: Altered denied paths on delayed recovery + mixed reviews with checked_dimensions ===
+    // Build a mixed 2-workflow candidate: safe ci.yml (passing with #311 checked_dimensions)
+    // + OIDC deploy.yml (denied with publication_policy_denied).
+    std::fs::write(
+        repo_dir.join(".github/workflows/ci.yml"),
+        SAFE_WORKFLOW_YAML,
+    )
+    .unwrap();
+    std::fs::write(
+        repo_dir.join(".github/workflows/deploy.yml"),
+        SYNTHETIC_OIDC_DEPLOY_WORKFLOW_EDITED,
+    )
+    .unwrap();
+    git(
+        &repo_dir,
+        &[
+            "add",
+            ".github/workflows/ci.yml",
+            ".github/workflows/deploy.yml",
+        ],
+    );
+    let mixed_tree = git(&repo_dir, &["write-tree"]);
+    let mixed_diff = Command::new("git")
+        .args(["diff", "--cached", "--binary"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+    assert!(mixed_diff.status.success());
+    let mixed_patch = mixed_diff.stdout;
+    git(&repo_dir, &["reset", "--hard", "HEAD"]);
+    git(&repo_dir, &["clean", "-fd"]);
+
+    let mixed_sha = sha256_hex(&mixed_patch);
+    let mixed_gk_id =
+        sha256_hex(format!("tee8z/order-up\0{base}\0{mixed_tree}\0{mixed_sha}").as_bytes());
+    let checked_dims = json!([
+        "permissions",
+        "triggers",
+        "runner",
+        "external_actions",
+        "reusable_workflows",
+        "oidc",
+        "environments",
+        "pr_push_safety"
+    ]);
+    let mixed_reviews_worker = json!([
+        {
+            "path": ".github/workflows/ci.yml",
+            "passed": true,
+            "checked_dimensions": checked_dims,
+        },
+        {
+            "path": ".github/workflows/deploy.yml",
+            "passed": false,
+            "reason": "publication_policy_denied",
+        }
+    ]);
+    // Tampered private reviews swap which path is denied!
+    let altered_denied_reviews_private = json!([
+        {
+            "path": ".github/workflows/ci.yml",
+            "passed": false,
+            "reason": "publication_policy_denied",
+        },
+        {
+            "path": ".github/workflows/deploy.yml",
+            "passed": true,
+            "checked_dimensions": checked_dims,
+        }
+    ]);
+
+    let (status, enq_d) = send(
+        &restarted_state,
+        Method::POST,
+        "/api/v1/runs",
+        Some(json!({
+            "target_id": "order-up",
+            "kind": "workflow-proposal",
+            "title": "Mixed review altered denied_paths after restart",
+            "instructions": "Must fail closed when private denied_paths differ from persisted worker binding.",
+        })),
+        true,
+    )
+    .await;
+    assert!(status == StatusCode::OK || status == StatusCode::CREATED);
+    let run_d = enq_d["run_id"].as_str().unwrap().to_owned();
+    let branch_d = order_up_core::workflow_proposals::expected_branch_for_run(&run_d);
+    _restarted_controller
+        .run_tick(cancel.clone(), true)
+        .await
+        .unwrap();
+    let (status, _) = send(
+        &restarted_state,
+        Method::POST,
+        "/api/v1/workflow-proposals/scopes",
+        Some(json!({
+            "run_id": run_d,
+            "attempt": 1,
+            "base": base,
+            "allowed_paths": [".github/workflows/ci.yml", ".github/workflows/deploy.yml"],
+            "expires_at": test_now_unix + 1800,
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = send(
+        &restarted_state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/runs/{run_d}/continue"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    _restarted_controller
+        .run_tick(cancel.clone(), true)
+        .await
+        .unwrap();
+    let (agent_d, req_d) = fake_paseo.launched.lock().unwrap().last().unwrap().clone();
+    let nonce_d = extract_bind_nonce_from_prompt(&req_d.prompt);
+    let (status, _) = send(
+        &restarted_state,
+        Method::POST,
+        "/api/v1/job-events/bind-thread",
+        Some(json!({
+            "nonce": nonce_d,
+            "agent": agent_pk,
+            "channel_id": channel_id.to_string(),
+            "thread_root": thread_root,
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Worker completes with mixed reviews BEFORE private files arrive.
+    let worker_meta_d = json!({
+        "status": "review_only",
+        "proposal_id": mixed_gk_id,
+        "repository": "tee8z/order-up",
+        "base_ref": "main",
+        "base": base,
+        "branch": branch_d,
+        "run": run_d,
+        "paths": [".github/workflows/ci.yml", ".github/workflows/deploy.yml"],
+        "candidate_tree": mixed_tree,
+        "patch_sha256": mixed_sha,
+        "patch_bytes": mixed_patch.len(),
+        "draft_only": true,
+        "created_at": FIXED_NOW_UNIX,
+        "reviews": mixed_reviews_worker,
+    });
+    fake_paseo.logs_by_agent.lock().unwrap().insert(
+        agent_d,
+        vec![json!({
+            "type": "assistant_message",
+            "text": format!(
+                "Mixed review_only.\n```order-up-workflow-proposal\n{}\n```",
+                serde_json::to_string(&worker_meta_d).unwrap()
+            ),
+        })],
+    );
+    fake_paseo
+        .status_by_agent
+        .lock()
+        .unwrap()
+        .insert(agent_d, "idle".to_owned());
+    _restarted_controller
+        .run_tick(cancel.clone(), true)
+        .await
+        .unwrap();
+    let pending_d = write_db
+        .read_handle()
+        .get_pending_workflow_proposal_delivery(&run_d, "1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending_d.status, "awaiting_delivery_review_only");
+    assert_eq!(
+        pending_d.denied_paths.as_deref(),
+        Some(&[".github/workflows/deploy.yml".to_owned()][..])
+    );
+
+    // Deliver private artifact with ALTERED denied_paths -> delayed ingest MUST fail closed!
+    write_review_only_proposal_store_artifact(
+        &private_review_dir,
+        &run_d,
+        "1",
+        Some("1"),
+        "review_only",
+        "tee8z/order-up",
+        "main",
+        &base,
+        &branch_d,
+        &[".github/workflows/ci.yml", ".github/workflows/deploy.yml"],
+        &mixed_tree,
+        &mixed_patch,
+        altered_denied_reviews_private,
+    );
+    let (status, _) = send(
+        &restarted_state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/runs/{run_d}/ingest"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let failed_d = write_db
+        .read_handle()
+        .get_pending_workflow_proposal_delivery(&run_d, "1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed_d.status, "failed");
+    assert!(failed_d.controller_proposal_id.is_none());
+
+    // === PART E: Missing persisted denied_paths binding on delayed review_only recovery fails closed ===
+    let mut missing_binding = failed_d.clone();
+    missing_binding.status = "awaiting_delivery_review_only".to_owned();
+    missing_binding.denied_paths = None;
+    write_db
+        .upsert_pending_workflow_proposal_delivery(missing_binding)
+        .await
+        .unwrap();
+    let (status, _) = send(
+        &restarted_state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/runs/{run_d}/ingest"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        write_db
+            .read_handle()
+            .get_pending_workflow_proposal_delivery(&run_d, "1")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "failed"
+    );
 
     cancel.cancel();
 }

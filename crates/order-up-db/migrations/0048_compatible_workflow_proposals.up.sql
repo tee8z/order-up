@@ -110,6 +110,7 @@ CREATE TABLE workflow_proposal_pending_deliveries (
     base TEXT NOT NULL,
     branch TEXT NOT NULL,
     paths_json TEXT NOT NULL,
+    denied_paths_json TEXT,
     candidate_tree TEXT NOT NULL,
     patch_sha256 TEXT NOT NULL,
     patch_bytes INTEGER NOT NULL,

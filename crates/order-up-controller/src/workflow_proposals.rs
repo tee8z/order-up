@@ -69,14 +69,32 @@ pub struct WorkflowProposalControllerConfig {
     /// (read per request; strictly separate from worker/job tokens).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publisher_token_file: Option<PathBuf>,
-    /// Optional controller-private root directory for read-only import of Ghost
-    /// Kitchen `ProposalStore` job artifacts (`<dir>/<run_id>/<attempt>/<64-hex>.{json,patch}`).
+    /// Optional controller-private root directory for read-only import of publishable
+    /// Ghost Kitchen `ProposalStore` job artifacts (`<dir>/<run_id>/<attempt>/<64-hex>.{json,patch}`).
     /// Strictly disabled (`None`) by default; never a shared worker mount.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_artifact_dir: Option<PathBuf>,
+    /// Optional separate controller-private root directory for read-only import of
+    /// deny-only `ReviewOnlyProposalCollector` artifacts
+    /// (`<dir>/review-only/<run_id>/<attempt>/<64-hex>.{json,patch}`).
+    /// Strictly disabled (`None`) by default; must be distinct from `private_artifact_dir`
+    /// and never falls back to the publishable store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_review_dir: Option<PathBuf>,
 }
 
 impl WorkflowProposalControllerConfig {
+    /// Builds the status-segregated controller-private artifact importer when
+    /// at least one private root is explicitly configured.
+    pub fn build_private_artifact_source(&self) -> Option<ControllerPrivateProposalStoreSource> {
+        if self.private_artifact_dir.is_none() && self.private_review_dir.is_none() {
+            return None;
+        }
+        Some(ControllerPrivateProposalStoreSource::from_roots(
+            self.private_artifact_dir.clone(),
+            self.private_review_dir.clone(),
+        ))
+    }
     fn validate_prerequisites(&self, target: &TargetProfile) -> Result<(&str, &str), String> {
         if !self.enabled {
             return Err(
@@ -205,6 +223,7 @@ pub trait PrivateCandidateArtifactSource: Send + Sync {
     async fn fetch_private_artifact(
         &self,
         assignment: &WorkflowProposalAssignment,
+        expected_status: WorkerProposalStatus,
         artifact_ref: &str,
     ) -> Result<LoadedPrivateProposalArtifact, PrivateArtifactFetchError>;
 }
@@ -335,21 +354,86 @@ struct GhostKitchenProposalStoreMeta {
     reviews: Vec<WorkerProposalReviewEntry>,
 }
 
-/// Read-only controller-private importer for Ghost Kitchen `31bf619c`
-/// `ProposalStore` job artifacts (`<root>/<run_id>/<attempt>/<64-hex>.{json,patch}`).
+/// Read-only controller-private importer supporting separate status-specific roots:
+/// - `Proposed`: `<private_artifact_dir>/<run_id>/<attempt>/<64-hex>.{json,patch}`
+/// - `ReviewOnly`: `<private_review_dir>/review-only/<run_id>/<attempt>/<64-hex>.{json,patch}`
 ///
-/// Strictly disabled unless explicitly configured on the controller, never uses
-/// shared worker mounts, enforces bounded reads, rejects symlinks and path
-/// traversal, verifies the derived 64-hex `proposal_id` and `patch_sha256`, and
-/// validates every scope field (including canonical private `attempt` and
-/// sanitized `reviews`) against the trusted controller assignment.
+/// Strictly disabled unless explicitly configured on the controller, enforces
+/// distinct roots with zero fallback between stores, never uses shared worker
+/// mounts, enforces bounded reads, rejects symlinks and path traversal, verifies
+/// the derived 64-hex `proposal_id` and `patch_sha256`, and validates every scope
+/// field (including canonical private `attempt` and sanitized `reviews`) against
+/// the trusted controller assignment.
 pub struct ControllerPrivateProposalStoreSource {
-    root: PathBuf,
+    proposed_root: Option<PathBuf>,
+    review_only_root: Option<PathBuf>,
 }
 
 impl ControllerPrivateProposalStoreSource {
-    pub fn new(root: PathBuf) -> Self {
-        Self { root }
+    /// Constructs a publishable-only importer (`private_artifact_dir` only).
+    pub fn new(proposed_root: PathBuf) -> Self {
+        Self {
+            proposed_root: Some(proposed_root),
+            review_only_root: None,
+        }
+    }
+
+    /// Constructs a status-segregated importer with separate optional roots for
+    /// publishable (`proposed_root`) and deny-only (`review_only_root`) artifacts.
+    pub fn from_roots(proposed_root: Option<PathBuf>, review_only_root: Option<PathBuf>) -> Self {
+        Self {
+            proposed_root,
+            review_only_root,
+        }
+    }
+
+    fn ensure_distinct_roots(&self) -> Result<(), PrivateArtifactFetchError> {
+        let (Some(prop), Some(rev)) = (&self.proposed_root, &self.review_only_root) else {
+            return Ok(());
+        };
+        if prop == rev {
+            return Err(PrivateArtifactFetchError::Invalid(
+                "private_artifact_dir and private_review_dir must be distinct directories"
+                    .to_owned(),
+            ));
+        }
+        if let (Ok(prop_c), Ok(rev_c)) = (std::fs::canonicalize(prop), std::fs::canonicalize(rev)) {
+            if prop_c == rev_c || prop_c.starts_with(&rev_c) || rev_c.starts_with(&prop_c) {
+                return Err(PrivateArtifactFetchError::Invalid(
+                    "private_artifact_dir and private_review_dir must be distinct non-overlapping directories"
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn require_regular_dir(
+        root_canonical: &Path,
+        path: &Path,
+        label: &str,
+    ) -> Result<(), PrivateArtifactFetchError> {
+        let meta = std::fs::symlink_metadata(path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                PrivateArtifactFetchError::NotAvailable(format!("{label} not found"))
+            } else {
+                PrivateArtifactFetchError::Invalid(format!("failed to stat {label}"))
+            }
+        })?;
+        if !meta.file_type().is_dir() {
+            return Err(PrivateArtifactFetchError::Invalid(format!(
+                "{label} must be a regular directory (no symlinks)"
+            )));
+        }
+        let canonical = std::fs::canonicalize(path).map_err(|_| {
+            PrivateArtifactFetchError::Invalid(format!("failed to resolve {label}"))
+        })?;
+        if !canonical.starts_with(root_canonical) {
+            return Err(PrivateArtifactFetchError::Invalid(format!(
+                "{label} escapes controller-private root"
+            )));
+        }
+        Ok(())
     }
 
     fn read_bounded_regular_file(
@@ -410,8 +494,10 @@ impl PrivateCandidateArtifactSource for ControllerPrivateProposalStoreSource {
     async fn fetch_private_artifact(
         &self,
         assignment: &WorkflowProposalAssignment,
+        expected_status: WorkerProposalStatus,
         artifact_ref: &str,
     ) -> Result<LoadedPrivateProposalArtifact, PrivateArtifactFetchError> {
+        self.ensure_distinct_roots()?;
         if !assignment.active {
             return Err(PrivateArtifactFetchError::Invalid(
                 "trusted workflow proposal assignment is inactive".to_owned(),
@@ -427,7 +513,25 @@ impl PrivateCandidateArtifactSource for ControllerPrivateProposalStoreSource {
                 "assignment run_id or attempt is invalid for artifact path".to_owned(),
             ));
         }
-        let root_canonical = std::fs::canonicalize(&self.root).map_err(|err| {
+        let selected_root = match expected_status {
+            WorkerProposalStatus::Proposed => {
+                self.proposed_root.as_ref().ok_or_else(|| {
+                    PrivateArtifactFetchError::NotAvailable(
+                        "controller-private ProposalStore directory (`private_artifact_dir`) is disabled"
+                            .to_owned(),
+                    )
+                })?
+            }
+            WorkerProposalStatus::ReviewOnly => {
+                self.review_only_root.as_ref().ok_or_else(|| {
+                    PrivateArtifactFetchError::NotAvailable(
+                        "controller-private review-only directory (`private_review_dir`) is disabled (never falls back to publishable store)"
+                            .to_owned(),
+                    )
+                })?
+            }
+        };
+        let root_canonical = std::fs::canonicalize(selected_root).map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 PrivateArtifactFetchError::NotAvailable(
                     "controller-private artifact root is unavailable".to_owned(),
@@ -438,40 +542,22 @@ impl PrivateCandidateArtifactSource for ControllerPrivateProposalStoreSource {
                 )
             }
         })?;
-        let run_dir = root_canonical.join(&assignment.run_id);
-        let run_meta = std::fs::symlink_metadata(&run_dir).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                PrivateArtifactFetchError::NotAvailable(
-                    "assigned run artifact directory not found".to_owned(),
-                )
-            } else {
-                PrivateArtifactFetchError::Invalid(
-                    "failed to stat assigned run artifact directory".to_owned(),
-                )
+        let base_dir = match expected_status {
+            WorkerProposalStatus::Proposed => root_canonical.clone(),
+            WorkerProposalStatus::ReviewOnly => {
+                let review_only_dir = root_canonical.join("review-only");
+                Self::require_regular_dir(
+                    &root_canonical,
+                    &review_only_dir,
+                    "review-only artifact directory",
+                )?;
+                review_only_dir
             }
-        })?;
-        if !run_meta.file_type().is_dir() {
-            return Err(PrivateArtifactFetchError::Invalid(
-                "assigned run artifact path must be a regular directory".to_owned(),
-            ));
-        }
+        };
+        let run_dir = base_dir.join(&assignment.run_id);
+        Self::require_regular_dir(&root_canonical, &run_dir, "assigned run artifact directory")?;
         let job_dir = run_dir.join(&assignment.attempt);
-        let job_meta = std::fs::symlink_metadata(&job_dir).map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                PrivateArtifactFetchError::NotAvailable(
-                    "assigned job artifact directory not found".to_owned(),
-                )
-            } else {
-                PrivateArtifactFetchError::Invalid(
-                    "failed to stat assigned job artifact directory".to_owned(),
-                )
-            }
-        })?;
-        if !job_meta.file_type().is_dir() {
-            return Err(PrivateArtifactFetchError::Invalid(
-                "assigned job artifact path must be a regular directory".to_owned(),
-            ));
-        }
+        Self::require_regular_dir(&root_canonical, &job_dir, "assigned job artifact directory")?;
         let meta_path = job_dir.join(format!("{artifact_ref}.json"));
         let patch_path = job_dir.join(format!("{artifact_ref}.patch"));
 
@@ -508,6 +594,13 @@ impl PrivateCandidateArtifactSource for ControllerPrivateProposalStoreSource {
                 "private proposal metadata JSON failed strict schema validation".to_owned(),
             )
         })?;
+        if meta.status != expected_status {
+            return Err(PrivateArtifactFetchError::Invalid(format!(
+                "private proposal metadata status `{}` does not match store status `{}`",
+                meta.status.as_str(),
+                expected_status.as_str()
+            )));
+        }
         if !meta.draft_only {
             return Err(PrivateArtifactFetchError::Invalid(
                 "private proposal metadata must have draft_only=true".to_owned(),
@@ -712,6 +805,10 @@ pub struct SubmitWorkflowProposalRequest {
     /// Optional private job artifact reference resolved via trusted transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_ref: Option<String>,
+    /// Expected artifact status for private store selection (`proposed` by default;
+    /// `review_only` requires `artifact_ref` from `private_review_dir/review-only`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_status: Option<WorkerProposalStatus>,
     pub expires_at: u64,
 }
 

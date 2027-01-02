@@ -738,12 +738,21 @@ pub async fn upsert_pending_workflow_proposal_delivery(
 ) -> Result<()> {
     let paths_json = serde_json::to_string(&pending.paths)
         .map_err(|e| OrderUpError::InvalidData(format!("encode pending delivery paths: {e}")))?;
+    let denied_paths_json = pending
+        .denied_paths
+        .as_ref()
+        .map(|d| {
+            serde_json::to_string(d).map_err(|e| {
+                OrderUpError::InvalidData(format!("encode pending delivery denied_paths: {e}"))
+            })
+        })
+        .transpose()?;
     sqlx::query(
         "INSERT INTO workflow_proposal_pending_deliveries (
             run_id, attempt, gk_proposal_id, repository, base_ref, base, branch,
-            paths_json, candidate_tree, patch_sha256, patch_bytes, status,
+            paths_json, denied_paths_json, candidate_tree, patch_sha256, patch_bytes, status,
             controller_proposal_id, last_error, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(run_id, attempt) DO UPDATE SET
             gk_proposal_id = excluded.gk_proposal_id,
             repository = excluded.repository,
@@ -751,6 +760,7 @@ pub async fn upsert_pending_workflow_proposal_delivery(
             base = excluded.base,
             branch = excluded.branch,
             paths_json = excluded.paths_json,
+            denied_paths_json = excluded.denied_paths_json,
             candidate_tree = excluded.candidate_tree,
             patch_sha256 = excluded.patch_sha256,
             patch_bytes = excluded.patch_bytes,
@@ -767,6 +777,7 @@ pub async fn upsert_pending_workflow_proposal_delivery(
     .bind(&pending.base)
     .bind(&pending.branch)
     .bind(&paths_json)
+    .bind(&denied_paths_json)
     .bind(&pending.candidate_tree)
     .bind(&pending.patch_sha256)
     .bind(pending.patch_bytes as i64)
@@ -790,7 +801,7 @@ pub async fn get_pending_workflow_proposal_delivery(
     let row = sqlx::query(
         "SELECT
             run_id, attempt, gk_proposal_id, repository, base_ref, base, branch,
-            paths_json, candidate_tree, patch_sha256, patch_bytes, status,
+            paths_json, denied_paths_json, candidate_tree, patch_sha256, patch_bytes, status,
             controller_proposal_id, last_error, created_at, updated_at
          FROM workflow_proposal_pending_deliveries
          WHERE run_id = ? AND attempt = ?",
@@ -806,6 +817,15 @@ pub async fn get_pending_workflow_proposal_delivery(
     let paths_json: String = row.get("paths_json");
     let paths: Vec<String> = serde_json::from_str(&paths_json)
         .map_err(|e| OrderUpError::InvalidData(format!("invalid pending paths_json: {e}")))?;
+    let denied_paths_raw: Option<String> = row.get("denied_paths_json");
+    let denied_paths: Option<Vec<String>> = denied_paths_raw
+        .as_deref()
+        .map(|raw| {
+            serde_json::from_str(raw).map_err(|e| {
+                OrderUpError::InvalidData(format!("invalid pending denied_paths_json: {e}"))
+            })
+        })
+        .transpose()?;
     Ok(Some(PendingWorkflowProposalDelivery {
         run_id: row.get("run_id"),
         attempt: row.get("attempt"),
@@ -815,6 +835,7 @@ pub async fn get_pending_workflow_proposal_delivery(
         base: row.get("base"),
         branch: row.get("branch"),
         paths,
+        denied_paths,
         candidate_tree: row.get("candidate_tree"),
         patch_sha256: row.get("patch_sha256"),
         patch_bytes: row.get::<i64, _>("patch_bytes").max(0) as u64,

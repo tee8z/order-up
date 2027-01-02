@@ -318,6 +318,7 @@ fn enabled_config() -> WorkflowProposalControllerConfig {
         publisher_url: None,
         publisher_token_file: None,
         private_artifact_dir: None,
+        private_review_dir: None,
     }
 }
 
@@ -1444,11 +1445,133 @@ async fn review_only_oidc_deployment_workflow_is_permanent_and_rejects_tampering
     let branch = expected_branch_for_run(&run);
     let now = 1_800_000_000u64;
 
-    // 1. Completion JSON contract: accepts valid review_only, rejects attempt (private-only),
-    //    rejects raw findings / unknown review fields, preserves old-peer proposed.
+    // 1. Completion JSON contract: accepts valid review_only (including mixed
+    //    passing + denied reviews with #311 checked_dimensions), rejects attempt
+    //    (private-only), rejects raw findings / unexpected dimensions, preserves legacy proposed.
     let oidc_sha = sha256_hex(&oidc_patch);
     let oidc_gk_id =
         sha256_hex(format!("tee8z/order-up\0{base}\0{oidc_tree}\0{oidc_sha}").as_bytes());
+    let checked_dims = serde_json::json!([
+        "permissions",
+        "triggers",
+        "runner",
+        "external_actions",
+        "reusable_workflows",
+        "oidc",
+        "environments",
+        "pr_push_safety"
+    ]);
+    let good_proposed_with_dims_reply = format!(
+        "```order-up-workflow-proposal\n{}\n```",
+        serde_json::json!({
+            "status": "proposed",
+            "proposal_id": oidc_gk_id,
+            "repository": "tee8z/order-up",
+            "base_ref": "main",
+            "base": base,
+            "branch": branch,
+            "run": run,
+            "paths": [".github/workflows/deploy.yml"],
+            "candidate_tree": oidc_tree,
+            "patch_sha256": oidc_sha,
+            "patch_bytes": oidc_patch.len(),
+            "draft_only": true,
+            "reviews": [{
+                "path": ".github/workflows/deploy.yml",
+                "passed": true,
+                "checked_dimensions": checked_dims,
+            }]
+        })
+    );
+    let parsed_proposed = parse_worker_propose_workflow_metadata(&good_proposed_with_dims_reply)
+        .expect("proposed completion JSON with bounded checked_dimensions must parse");
+    assert_eq!(parsed_proposed.status, WorkerProposalStatus::Proposed);
+
+    // Unexpected checked_dimension must be rejected fail-closed.
+    let bad_dim_reply = format!(
+        "```order-up-workflow-proposal\n{}\n```",
+        serde_json::json!({
+            "status": "proposed",
+            "proposal_id": oidc_gk_id,
+            "repository": "tee8z/order-up",
+            "base_ref": "main",
+            "base": base,
+            "branch": branch,
+            "run": run,
+            "paths": [".github/workflows/deploy.yml"],
+            "candidate_tree": oidc_tree,
+            "patch_sha256": oidc_sha,
+            "patch_bytes": oidc_patch.len(),
+            "draft_only": true,
+            "reviews": [{
+                "path": ".github/workflows/deploy.yml",
+                "passed": true,
+                "checked_dimensions": ["permissions", "unknown_dimension"],
+            }]
+        })
+    );
+    assert!(parse_worker_propose_workflow_metadata(&bad_dim_reply).is_err());
+
+    // Mixed review_only (passing ci.yml with checked_dimensions + denied deploy.yml) must parse.
+    let mixed_reply = format!(
+        "```order-up-workflow-proposal\n{}\n```",
+        serde_json::json!({
+            "status": "review_only",
+            "proposal_id": oidc_gk_id,
+            "repository": "tee8z/order-up",
+            "base_ref": "main",
+            "base": base,
+            "branch": branch,
+            "run": run,
+            "paths": [".github/workflows/ci.yml", ".github/workflows/deploy.yml"],
+            "candidate_tree": oidc_tree,
+            "patch_sha256": oidc_sha,
+            "patch_bytes": oidc_patch.len(),
+            "draft_only": true,
+            "reviews": [
+                {
+                    "path": ".github/workflows/ci.yml",
+                    "passed": true,
+                    "checked_dimensions": checked_dims,
+                },
+                {
+                    "path": ".github/workflows/deploy.yml",
+                    "passed": false,
+                    "reason": PUBLICATION_POLICY_DENIED_REASON,
+                }
+            ]
+        })
+    );
+    let parsed_mixed = parse_worker_propose_workflow_metadata(&mixed_reply)
+        .expect("mixed review_only completion JSON with bounded checked_dimensions must parse");
+    assert_eq!(parsed_mixed.status, WorkerProposalStatus::ReviewOnly);
+
+    // Denied entry must never carry checked_dimensions.
+    let denied_with_dims_reply = format!(
+        "```order-up-workflow-proposal\n{}\n```",
+        serde_json::json!({
+            "status": "review_only",
+            "proposal_id": oidc_gk_id,
+            "repository": "tee8z/order-up",
+            "base_ref": "main",
+            "base": base,
+            "branch": branch,
+            "run": run,
+            "paths": [".github/workflows/deploy.yml"],
+            "candidate_tree": oidc_tree,
+            "patch_sha256": oidc_sha,
+            "patch_bytes": oidc_patch.len(),
+            "draft_only": true,
+            "reviews": [{
+                "path": ".github/workflows/deploy.yml",
+                "passed": false,
+                "reason": PUBLICATION_POLICY_DENIED_REASON,
+                "checked_dimensions": ["oidc"],
+            }]
+        })
+    );
+    assert!(parse_worker_propose_workflow_metadata(&denied_with_dims_reply).is_err());
+
     let good_review_only_reply = format!(
         "```order-up-workflow-proposal\n{}\n```",
         serde_json::json!({
@@ -1527,12 +1650,22 @@ async fn review_only_oidc_deployment_workflow_is_permanent_and_rejects_tampering
     );
     assert!(parse_worker_propose_workflow_metadata(&raw_findings_reply).is_err());
 
-    // 2. Private ProposalStore metadata validation: attempt required for review_only,
-    //    optional for old-peer proposed, rejected on attempt mismatch.
-    let store_dir = TempDir::new().unwrap();
-    let job_dir = store_dir.path().join(&run).join("1");
-    std::fs::create_dir_all(&job_dir).unwrap();
-    std::fs::write(job_dir.join(format!("{oidc_gk_id}.patch")), &oidc_patch).unwrap();
+    // 2. Private ProposalStore metadata validation: separate publishable vs review-only
+    //    roots (`<private_review_dir>/review-only/<run>/<attempt>`), attempt required for
+    //    review_only, optional for old-peer proposed, zero fallback between stores.
+    let proposed_store_dir = TempDir::new().unwrap();
+    let review_store_dir = TempDir::new().unwrap();
+    let review_job_dir = review_store_dir
+        .path()
+        .join("review-only")
+        .join(&run)
+        .join("1");
+    std::fs::create_dir_all(&review_job_dir).unwrap();
+    std::fs::write(
+        review_job_dir.join(format!("{oidc_gk_id}.patch")),
+        &oidc_patch,
+    )
+    .unwrap();
 
     let assignment = WorkflowProposalAssignment {
         run_id: run.clone(),
@@ -1552,11 +1685,26 @@ async fn review_only_oidc_deployment_workflow_is_permanent_and_rejects_tampering
         expires_at: now + 1800,
         active: true,
     };
-    let source = ControllerPrivateProposalStoreSource::new(store_dir.path().to_path_buf());
+    let source = ControllerPrivateProposalStoreSource::from_roots(
+        Some(proposed_store_dir.path().to_path_buf()),
+        Some(review_store_dir.path().to_path_buf()),
+    );
+
+    // Distinct roots check: overlapping proposed and review_only roots fail closed.
+    let overlapping_source = ControllerPrivateProposalStoreSource::from_roots(
+        Some(proposed_store_dir.path().to_path_buf()),
+        Some(proposed_store_dir.path().to_path_buf()),
+    );
+    assert!(matches!(
+        overlapping_source
+            .fetch_private_artifact(&assignment, WorkerProposalStatus::ReviewOnly, &oidc_gk_id)
+            .await,
+        Err(PrivateArtifactFetchError::Invalid(_))
+    ));
 
     // Missing attempt on review_only must fail closed.
     std::fs::write(
-        job_dir.join(format!("{oidc_gk_id}.json")),
+        review_job_dir.join(format!("{oidc_gk_id}.json")),
         serde_json::to_vec(&serde_json::json!({
             "status": "review_only",
             "proposal_id": oidc_gk_id,
@@ -1581,14 +1729,14 @@ async fn review_only_oidc_deployment_workflow_is_permanent_and_rejects_tampering
     .unwrap();
     assert!(matches!(
         source
-            .fetch_private_artifact(&assignment, &oidc_gk_id)
+            .fetch_private_artifact(&assignment, WorkerProposalStatus::ReviewOnly, &oidc_gk_id)
             .await,
         Err(PrivateArtifactFetchError::Invalid(_))
     ));
 
     // Wrong attempt ("2" vs "1") on review_only must fail closed.
     std::fs::write(
-        job_dir.join(format!("{oidc_gk_id}.json")),
+        review_job_dir.join(format!("{oidc_gk_id}.json")),
         serde_json::to_vec(&serde_json::json!({
             "status": "review_only",
             "proposal_id": oidc_gk_id,
@@ -1614,14 +1762,14 @@ async fn review_only_oidc_deployment_workflow_is_permanent_and_rejects_tampering
     .unwrap();
     assert!(matches!(
         source
-            .fetch_private_artifact(&assignment, &oidc_gk_id)
+            .fetch_private_artifact(&assignment, WorkerProposalStatus::ReviewOnly, &oidc_gk_id)
             .await,
         Err(PrivateArtifactFetchError::Invalid(_))
     ));
 
-    // Valid review_only with canonical attempt "1" loads cleanly.
+    // Valid review_only with canonical attempt "1" loads cleanly from review-only store.
     std::fs::write(
-        job_dir.join(format!("{oidc_gk_id}.json")),
+        review_job_dir.join(format!("{oidc_gk_id}.json")),
         serde_json::to_vec(&serde_json::json!({
             "status": "review_only",
             "proposal_id": oidc_gk_id,
@@ -1646,11 +1794,48 @@ async fn review_only_oidc_deployment_workflow_is_permanent_and_rejects_tampering
     )
     .unwrap();
     let loaded = source
-        .fetch_private_artifact(&assignment, &oidc_gk_id)
+        .fetch_private_artifact(&assignment, WorkerProposalStatus::ReviewOnly, &oidc_gk_id)
         .await
         .expect("valid review_only ProposalStore artifact must load");
     assert_eq!(loaded.status, WorkerProposalStatus::ReviewOnly);
     assert_eq!(loaded.attempt.as_deref(), Some("1"));
+
+    // No fallback: requesting Proposed must NEVER read from review-only store,
+    // and requesting ReviewOnly when private_review_dir is None must NEVER read from publishable store.
+    assert!(matches!(
+        source
+            .fetch_private_artifact(&assignment, WorkerProposalStatus::Proposed, &oidc_gk_id)
+            .await,
+        Err(PrivateArtifactFetchError::NotAvailable(_))
+    ));
+    let proposed_only_source =
+        ControllerPrivateProposalStoreSource::new(proposed_store_dir.path().to_path_buf());
+    assert!(matches!(
+        proposed_only_source
+            .fetch_private_artifact(&assignment, WorkerProposalStatus::ReviewOnly, &oidc_gk_id)
+            .await,
+        Err(PrivateArtifactFetchError::NotAvailable(_))
+    ));
+
+    // Wrong status placed inside the publishable store (review_only inside private_artifact_dir) fails closed!
+    let wrong_store_job_dir = proposed_store_dir.path().join(&run).join("1");
+    std::fs::create_dir_all(&wrong_store_job_dir).unwrap();
+    std::fs::copy(
+        review_job_dir.join(format!("{oidc_gk_id}.json")),
+        wrong_store_job_dir.join(format!("{oidc_gk_id}.json")),
+    )
+    .unwrap();
+    std::fs::copy(
+        review_job_dir.join(format!("{oidc_gk_id}.patch")),
+        wrong_store_job_dir.join(format!("{oidc_gk_id}.patch")),
+    )
+    .unwrap();
+    assert!(matches!(
+        source
+            .fetch_private_artifact(&assignment, WorkerProposalStatus::Proposed, &oidc_gk_id)
+            .await,
+        Err(PrivateArtifactFetchError::Invalid(_))
+    ));
 
     // 3. Coordinator validation: fails closed without persisting on malformed YAML,
     //    unscoped diffs, and safe workflows claiming review_only.
@@ -1664,6 +1849,7 @@ async fn review_only_oidc_deployment_workflow_is_permanent_and_rejects_tampering
             publisher_url: None,
             publisher_token_file: None,
             private_artifact_dir: None,
+            private_review_dir: None,
         },
         db.clone(),
     );
@@ -1674,6 +1860,7 @@ async fn review_only_oidc_deployment_workflow_is_permanent_and_rejects_tampering
         path: ".github/workflows/deploy.yml".into(),
         passed: false,
         reason: Some(PUBLICATION_POLICY_DENIED_REASON.into()),
+        checked_dimensions: None,
     }];
 
     // Malformed YAML claiming review_only -> rejected, NOT persisted.

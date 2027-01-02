@@ -6036,11 +6036,11 @@ Run the required tests, inspect the changes and stage only intended files. Use `
     ) -> Result<()> {
         use crate::workflow_proposals::{
             extract_worker_propose_workflow_metadata, AuthoritativeProposalInput,
-            ControllerPrivateProposalStoreSource, PrivateArtifactFetchError,
-            PrivateCandidateArtifactSource, WorkflowProposalCoordinator,
+            PrivateArtifactFetchError, PrivateCandidateArtifactSource, WorkflowProposalCoordinator,
         };
         use order_up_core::workflow_proposals::{
-            sha256_hex, PendingWorkflowProposalDelivery, WorkerProposalStatus,
+            canonical_denied_paths, sha256_hex, PendingWorkflowProposalDelivery,
+            WorkerProposalStatus,
         };
 
         let now_unix = self.db.now().unix_timestamp().max(0) as u64;
@@ -6200,6 +6200,31 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             WorkerProposalStatus::Proposed => "awaiting_delivery",
             WorkerProposalStatus::ReviewOnly => "awaiting_delivery_review_only",
         };
+        let worker_denied_paths = if meta.status == WorkerProposalStatus::ReviewOnly {
+            let denied = canonical_denied_paths(&meta.reviews);
+            if denied.is_empty() {
+                self.db
+                    .stop_coding_for_owner(
+                        run.attempt,
+                        agent_id.to_string(),
+                        RecordRunEventRequest {
+                            run_id: run.id.clone(),
+                            stage: "needs_you".to_owned(),
+                            summary: format!(
+                                "Workflow proposal review_only metadata missing denied workflow paths. Attempt history: {history}"
+                            ),
+                            stamp: None,
+                            notice: Some("workflow_proposal_rejected".to_owned()),
+                            emit_outbox: true,
+                        },
+                    )
+                    .await?;
+                return Ok(());
+            }
+            Some(denied)
+        } else {
+            None
+        };
         let mut pending = PendingWorkflowProposalDelivery {
             run_id: run.id.clone(),
             attempt: attempt_str.clone(),
@@ -6209,6 +6234,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             base: meta.base.clone(),
             branch: meta.branch.clone(),
             paths: meta.paths.clone(),
+            denied_paths: worker_denied_paths.clone(),
             candidate_tree: meta.candidate_tree.clone(),
             patch_sha256: meta.patch_sha256.clone(),
             patch_bytes: meta.patch_bytes,
@@ -6222,41 +6248,44 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .upsert_pending_workflow_proposal_delivery(pending.clone())
             .await?;
 
-        let private_artifact = match self.config.workflow_proposals.private_artifact_dir.as_ref() {
-            Some(dir) => {
-                let source = ControllerPrivateProposalStoreSource::new(dir.clone());
+        let private_artifact = match self
+            .config
+            .workflow_proposals
+            .build_private_artifact_source()
+        {
+            Some(source) => {
                 source
-                    .fetch_private_artifact(&assignment, &meta.proposal_id)
+                    .fetch_private_artifact(&assignment, meta.status, &meta.proposal_id)
                     .await
             }
-            None => Err(PrivateArtifactFetchError::NotAvailable(
-                "controller-private ProposalStore directory (`private_artifact_dir`) is disabled"
-                    .to_owned(),
-            )),
+            None => Err(PrivateArtifactFetchError::NotAvailable(match meta.status {
+                WorkerProposalStatus::Proposed => {
+                    "controller-private ProposalStore directory (`private_artifact_dir`) is disabled"
+                        .to_owned()
+                }
+                WorkerProposalStatus::ReviewOnly => {
+                    "controller-private review-only directory (`private_review_dir`) is disabled"
+                        .to_owned()
+                }
+            })),
         };
 
         let artifact = match private_artifact {
             Ok(artifact) => {
-                let worker_denied: std::collections::BTreeSet<&str> = meta
-                    .reviews
-                    .iter()
-                    .filter(|r| !r.passed)
-                    .map(|r| r.path.as_str())
-                    .collect();
-                let private_denied: std::collections::BTreeSet<&str> = artifact
-                    .reviews
-                    .iter()
-                    .filter(|r| !r.passed)
-                    .map(|r| r.path.as_str())
-                    .collect();
+                let private_denied = canonical_denied_paths(&artifact.reviews);
+                let denied_ok = match meta.status {
+                    WorkerProposalStatus::Proposed => private_denied.is_empty(),
+                    WorkerProposalStatus::ReviewOnly => {
+                        worker_denied_paths.as_deref() == Some(private_denied.as_slice())
+                    }
+                };
                 let cross_check_ok = artifact.status == meta.status
                     && artifact.paths == meta.paths
                     && artifact.candidate_tree == meta.candidate_tree
                     && artifact.patch_sha256 == meta.patch_sha256
                     && artifact.patch_bytes.len() as u64 == meta.patch_bytes
                     && sha256_hex(&artifact.patch_bytes) == meta.patch_sha256
-                    && (meta.status != WorkerProposalStatus::ReviewOnly
-                        || worker_denied == private_denied);
+                    && denied_ok;
                 if !cross_check_ok {
                     pending.status = "failed".to_owned();
                     pending.last_error = Some(
@@ -6320,6 +6349,20 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                 self.db
                     .upsert_pending_workflow_proposal_delivery(pending)
                     .await?;
+                let delivery_path_hint = match meta.status {
+                    WorkerProposalStatus::Proposed => format!(
+                        "<private_artifact_dir>/{run_id}/{attempt}/{gk}.{{json,patch}}",
+                        run_id = run.id,
+                        attempt = run.attempt,
+                        gk = meta.proposal_id,
+                    ),
+                    WorkerProposalStatus::ReviewOnly => format!(
+                        "<private_review_dir>/review-only/{run_id}/{attempt}/{gk}.{{json,patch}}",
+                        run_id = run.id,
+                        attempt = run.attempt,
+                        gk = meta.proposal_id,
+                    ),
+                };
                 self.db
                     .stop_coding_for_owner(
                         run.attempt,
@@ -6328,13 +6371,12 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                             run_id: run.id.clone(),
                             stage: "needs_you".to_owned(),
                             summary: format!(
-                                "Workflow proposal `{gk}` retained by worker and awaiting private ProposalStore delivery (no coder re-run required). candidate_tree=`{tree}`, patch_sha256=`{sha}`, paths=`{paths}`. Deliver `<private_artifact_dir>/{run_id}/{attempt}/{gk}.{{json,patch}}` then POST /api/v1/workflow-proposals/runs/{run_id}/ingest. Attempt history: {history}",
+                                "Workflow proposal `{gk}` retained by worker and awaiting private ProposalStore delivery (no coder re-run required). candidate_tree=`{tree}`, patch_sha256=`{sha}`, paths=`{paths}`. Deliver `{delivery_path_hint}` then POST /api/v1/workflow-proposals/runs/{run_id}/ingest. Attempt history: {history}",
                                 gk = meta.proposal_id,
                                 tree = meta.candidate_tree,
                                 sha = meta.patch_sha256,
                                 paths = meta.paths.join(", "),
                                 run_id = run.id,
-                                attempt = run.attempt,
                             ),
                             stamp: None,
                             notice: Some("workflow_proposal_awaiting_delivery".to_owned()),

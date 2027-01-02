@@ -971,14 +971,9 @@ impl Controller {
         > = if deps.config.workflow_proposals.enabled {
             deps.config
                 .workflow_proposals
-                .private_artifact_dir
-                .as_ref()
-                .map(|dir| {
-                    Arc::new(
-                        crate::workflow_proposals::ControllerPrivateProposalStoreSource::new(
-                            dir.clone(),
-                        ),
-                    )
+                .build_private_artifact_source()
+                .map(|source| {
+                    Arc::new(source)
                         as Arc<dyn crate::workflow_proposals::PrivateCandidateArtifactSource>
                 })
         } else {
@@ -1543,6 +1538,9 @@ impl Controller {
                 ),
             })?;
 
+        let expected_status = req
+            .expected_status
+            .unwrap_or(order_up_core::workflow_proposals::WorkerProposalStatus::Proposed);
         let (retained_patch, review_only_reviews) = match (
             req.artifact_ref.as_deref(),
             req.patch_hex.as_deref(),
@@ -1568,7 +1566,7 @@ impl Controller {
                             .to_owned(),
                     })?;
                 let artifact = source
-                    .fetch_private_artifact(&assignment, artifact_ref)
+                    .fetch_private_artifact(&assignment, expected_status, artifact_ref)
                     .await
                     .map_err(|reason| WorkflowProposalCoordinatorError::Permission {
                         proposal_id: None,
@@ -1586,15 +1584,27 @@ impl Controller {
                     .then_some(artifact.reviews);
                 (artifact.patch_bytes, reviews)
             }
-            (None, Some(patch_hex)) => (
-                hex::decode(patch_hex.trim()).map_err(|_| {
-                    WorkflowProposalCoordinatorError::Permission {
-                        proposal_id: None,
-                        reason: "proposal patch_hex is not valid hex".to_owned(),
-                    }
-                })?,
-                None,
-            ),
+            (None, Some(patch_hex)) => {
+                if expected_status
+                    == order_up_core::workflow_proposals::WorkerProposalStatus::ReviewOnly
+                {
+                    return Err(WorkflowProposalCoordinatorError::Permission {
+                            proposal_id: None,
+                            reason:
+                                "review_only submissions require private artifact_ref from private_review_dir"
+                                    .to_owned(),
+                        });
+                }
+                (
+                    hex::decode(patch_hex.trim()).map_err(|_| {
+                        WorkflowProposalCoordinatorError::Permission {
+                            proposal_id: None,
+                            reason: "proposal patch_hex is not valid hex".to_owned(),
+                        }
+                    })?,
+                    None,
+                )
+            }
             _ => {
                 return Err(WorkflowProposalCoordinatorError::Permission {
                     proposal_id: None,
@@ -1720,7 +1730,9 @@ impl Controller {
         use crate::workflow_proposals::{
             AuthoritativeProposalInput, PrivateArtifactFetchError, WorkflowProposalCoordinatorError,
         };
-        use order_up_core::workflow_proposals::{sha256_hex, WorkerProposalStatus};
+        use order_up_core::workflow_proposals::{
+            canonical_denied_paths, sha256_hex, WorkerProposalStatus,
+        };
 
         let run = self
             .deps
@@ -1843,8 +1855,35 @@ impl Controller {
                 reason: "controller-private ProposalStore artifact source is disabled".to_owned(),
             }
         })?;
+        let expected_denied_paths = if expected_status == WorkerProposalStatus::ReviewOnly {
+            let Some(denied) = pending.denied_paths.as_ref().filter(|d| !d.is_empty()) else {
+                pending.status = "failed".to_owned();
+                pending.last_error = Some(
+                    "missing persisted review_only denied_paths binding for delayed recovery"
+                        .to_owned(),
+                );
+                pending.updated_at = now;
+                let _ = self
+                    .deps
+                    .db
+                    .upsert_pending_workflow_proposal_delivery(pending)
+                    .await;
+                return Err(WorkflowProposalCoordinatorError::Permission {
+                    proposal_id: None,
+                    reason:
+                        "missing persisted review_only denied_paths binding for delayed recovery"
+                            .to_owned(),
+                });
+            };
+            let mut canonical = denied.clone();
+            canonical.sort();
+            canonical.dedup();
+            Some(canonical)
+        } else {
+            None
+        };
         let artifact = match source
-            .fetch_private_artifact(&assignment, &pending.gk_proposal_id)
+            .fetch_private_artifact(&assignment, expected_status, &pending.gk_proposal_id)
             .await
         {
             Ok(artifact) => artifact,
@@ -1869,16 +1908,24 @@ impl Controller {
                 });
             }
         };
+        let private_denied = canonical_denied_paths(&artifact.reviews);
+        let denied_ok = match expected_status {
+            WorkerProposalStatus::Proposed => private_denied.is_empty(),
+            WorkerProposalStatus::ReviewOnly => {
+                expected_denied_paths.as_deref() == Some(private_denied.as_slice())
+            }
+        };
         if artifact.status != expected_status
             || artifact.paths != pending.paths
             || artifact.candidate_tree != pending.candidate_tree
             || artifact.patch_sha256 != pending.patch_sha256
             || artifact.patch_bytes.len() as u64 != pending.patch_bytes
             || sha256_hex(&artifact.patch_bytes) != pending.patch_sha256
+            || !denied_ok
         {
             pending.status = "failed".to_owned();
             pending.last_error = Some(
-                "private ProposalStore status, paths, tree, or patch digest did not match worker metadata"
+                "private ProposalStore status, denied paths, paths, tree, or patch digest did not match worker metadata"
                     .to_owned(),
             );
             pending.updated_at = now;
@@ -1890,7 +1937,7 @@ impl Controller {
             return Err(WorkflowProposalCoordinatorError::Permission {
                 proposal_id: None,
                 reason:
-                    "private ProposalStore status, paths, tree, or patch digest did not match worker metadata"
+                    "private ProposalStore status, denied paths, paths, tree, or patch digest did not match worker metadata"
                         .to_owned(),
             });
         }
