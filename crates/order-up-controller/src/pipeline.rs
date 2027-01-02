@@ -6036,10 +6036,12 @@ Run the required tests, inspect the changes and stage only intended files. Use `
     ) -> Result<()> {
         use crate::workflow_proposals::{
             extract_worker_propose_workflow_metadata, AuthoritativeProposalInput,
-            ControllerPrivateProposalStoreSource, PrivateCandidateArtifactSource,
-            WorkflowProposalCoordinator,
+            ControllerPrivateProposalStoreSource, PrivateArtifactFetchError,
+            PrivateCandidateArtifactSource, WorkflowProposalCoordinator,
         };
-        use order_up_core::workflow_proposals::{sha256_hex, PendingWorkflowProposalDelivery};
+        use order_up_core::workflow_proposals::{
+            sha256_hex, PendingWorkflowProposalDelivery, WorkerProposalStatus,
+        };
 
         let now_unix = self.db.now().unix_timestamp().max(0) as u64;
         let history = self.attempt_history_link(&run.id);
@@ -6194,6 +6196,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             return Ok(());
         }
 
+        let awaiting_status = match meta.status {
+            WorkerProposalStatus::Proposed => "awaiting_delivery",
+            WorkerProposalStatus::ReviewOnly => "awaiting_delivery_review_only",
+        };
         let mut pending = PendingWorkflowProposalDelivery {
             run_id: run.id.clone(),
             attempt: attempt_str.clone(),
@@ -6206,7 +6212,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             candidate_tree: meta.candidate_tree.clone(),
             patch_sha256: meta.patch_sha256.clone(),
             patch_bytes: meta.patch_bytes,
-            status: "awaiting_delivery".to_owned(),
+            status: awaiting_status.to_owned(),
             controller_proposal_id: None,
             last_error: None,
             created_at: now_unix,
@@ -6216,26 +6222,45 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             .upsert_pending_workflow_proposal_delivery(pending.clone())
             .await?;
 
-        let private_patch = match self.config.workflow_proposals.private_artifact_dir.as_ref() {
+        let private_artifact = match self.config.workflow_proposals.private_artifact_dir.as_ref() {
             Some(dir) => {
                 let source = ControllerPrivateProposalStoreSource::new(dir.clone());
                 source
-                    .fetch_private_patch(&assignment, &meta.proposal_id)
+                    .fetch_private_artifact(&assignment, &meta.proposal_id)
                     .await
             }
-            None => Err(
+            None => Err(PrivateArtifactFetchError::NotAvailable(
                 "controller-private ProposalStore directory (`private_artifact_dir`) is disabled"
                     .to_owned(),
-            ),
+            )),
         };
 
-        let retained_patch = match private_patch {
-            Ok(bytes) => {
-                if bytes.len() as u64 != meta.patch_bytes || sha256_hex(&bytes) != meta.patch_sha256
-                {
+        let artifact = match private_artifact {
+            Ok(artifact) => {
+                let worker_denied: std::collections::BTreeSet<&str> = meta
+                    .reviews
+                    .iter()
+                    .filter(|r| !r.passed)
+                    .map(|r| r.path.as_str())
+                    .collect();
+                let private_denied: std::collections::BTreeSet<&str> = artifact
+                    .reviews
+                    .iter()
+                    .filter(|r| !r.passed)
+                    .map(|r| r.path.as_str())
+                    .collect();
+                let cross_check_ok = artifact.status == meta.status
+                    && artifact.paths == meta.paths
+                    && artifact.candidate_tree == meta.candidate_tree
+                    && artifact.patch_sha256 == meta.patch_sha256
+                    && artifact.patch_bytes.len() as u64 == meta.patch_bytes
+                    && sha256_hex(&artifact.patch_bytes) == meta.patch_sha256
+                    && (meta.status != WorkerProposalStatus::ReviewOnly
+                        || worker_denied == private_denied);
+                if !cross_check_ok {
                     pending.status = "failed".to_owned();
                     pending.last_error = Some(
-                        "private ProposalStore patch digest or byte length did not match worker metadata"
+                        "private ProposalStore metadata, status, reviews, tree, or patch digest did not match worker metadata"
                             .to_owned(),
                     );
                     pending.updated_at = now_unix;
@@ -6250,7 +6275,7 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 run_id: run.id.clone(),
                                 stage: "needs_you".to_owned(),
                                 summary: format!(
-                                    "Workflow proposal private artifact digest mismatch for `{}` (candidate_tree=`{}`, patch_sha256=`{}`). Attempt history: {history}",
+                                    "Workflow proposal private artifact mismatch for `{}` (candidate_tree=`{}`, patch_sha256=`{}`). Attempt history: {history}",
                                     meta.proposal_id, meta.candidate_tree, meta.patch_sha256
                                 ),
                                 stamp: None,
@@ -6261,9 +6286,35 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                         .await?;
                     return Ok(());
                 }
-                bytes
+                artifact
             }
-            Err(reason) => {
+            Err(PrivateArtifactFetchError::Invalid(reason)) => {
+                pending.status = "failed".to_owned();
+                pending.last_error = Some(reason.clone());
+                pending.updated_at = now_unix;
+                self.db
+                    .upsert_pending_workflow_proposal_delivery(pending)
+                    .await?;
+                self.db
+                    .stop_coding_for_owner(
+                        run.attempt,
+                        agent_id.to_string(),
+                        RecordRunEventRequest {
+                            run_id: run.id.clone(),
+                            stage: "needs_you".to_owned(),
+                            summary: format!(
+                                "Workflow proposal private artifact rejected for `{}`: {reason}. Attempt history: {history}",
+                                meta.proposal_id
+                            ),
+                            stamp: None,
+                            notice: Some("workflow_proposal_rejected".to_owned()),
+                            emit_outbox: true,
+                        },
+                    )
+                    .await?;
+                return Ok(());
+            }
+            Err(PrivateArtifactFetchError::NotAvailable(reason)) => {
                 pending.last_error = Some(reason);
                 pending.updated_at = now_unix;
                 self.db
@@ -6331,24 +6382,93 @@ Run the required tests, inspect the changes and stage only intended files. Use `
             self.config.workflow_proposals.clone(),
             (*self.db).clone(),
         );
+        let input = AuthoritativeProposalInput {
+            kitchen_id: assignment.kitchen_id.clone(),
+            session_id: assignment.session_id.clone(),
+            agent_pubkey: assignment.agent_pubkey.clone(),
+            channel_id: assignment.channel_id,
+            thread_root: assignment.thread_root.clone(),
+            paths: meta.paths.clone(),
+            candidate_tree: meta.candidate_tree.clone(),
+            retained_patch: artifact.patch_bytes,
+            expires_at: assignment.expires_at,
+        };
+
+        if meta.status == WorkerProposalStatus::ReviewOnly {
+            let proposal = match coordinator
+                .propose_review_only_for_authoritative_run(
+                    self.runner.as_ref(),
+                    &repo_path,
+                    run,
+                    profile,
+                    &session.base,
+                    input,
+                    &artifact.reviews,
+                    now_unix,
+                )
+                .await
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    pending.status = "failed".to_owned();
+                    pending.last_error = Some(err.to_string());
+                    pending.updated_at = now_unix;
+                    self.db
+                        .upsert_pending_workflow_proposal_delivery(pending)
+                        .await?;
+                    self.db
+                        .stop_coding_for_owner(
+                            run.attempt,
+                            agent_id.to_string(),
+                            RecordRunEventRequest {
+                                run_id: run.id.clone(),
+                                stage: "needs_you".to_owned(),
+                                summary: format!(
+                                    "Workflow proposal review_only intake refused: {err}. Attempt history: {history}"
+                                ),
+                                stamp: None,
+                                notice: Some("workflow_proposal_rejected".to_owned()),
+                                emit_outbox: true,
+                            },
+                        )
+                        .await?;
+                    return Ok(());
+                }
+            };
+
+            pending.status = "review_only".to_owned();
+            pending.controller_proposal_id = Some(proposal.proposal_id.clone());
+            pending.last_error = None;
+            pending.updated_at = now_unix;
+            self.db
+                .upsert_pending_workflow_proposal_delivery(pending)
+                .await?;
+
+            self.db
+                .stop_coding_for_owner(
+                    run.attempt,
+                    agent_id.to_string(),
+                    RecordRunEventRequest {
+                        run_id: run.id.clone(),
+                        stage: "needs_you".to_owned(),
+                        summary: format!(
+                            "Workflow proposal `{pid}` permanently denied for publication (`review_only`, `publication_policy_denied`; ineligible for approval or publication) and retained for restricted owner review only. candidate_tree=`{tree}`, patch_sha256=`{sha}`, paths=`{paths}`. Inspect privately at GET /api/v1/workflow-proposals/{pid}/review. Attempt history: {history}",
+                            pid = proposal.proposal_id,
+                            tree = proposal.candidate.candidate_tree,
+                            sha = proposal.candidate.patch_sha256,
+                            paths = proposal.paths.join(", "),
+                        ),
+                        stamp: None,
+                        notice: Some("workflow_proposal_review_only".to_owned()),
+                        emit_outbox: true,
+                    },
+                )
+                .await?;
+            return Ok(());
+        }
+
         let proposal = match coordinator
-            .propose_for_authoritative_run(
-                run,
-                profile,
-                &session.base,
-                AuthoritativeProposalInput {
-                    kitchen_id: assignment.kitchen_id.clone(),
-                    session_id: assignment.session_id.clone(),
-                    agent_pubkey: assignment.agent_pubkey.clone(),
-                    channel_id: assignment.channel_id,
-                    thread_root: assignment.thread_root.clone(),
-                    paths: meta.paths.clone(),
-                    candidate_tree: meta.candidate_tree.clone(),
-                    retained_patch,
-                    expires_at: assignment.expires_at,
-                },
-                now_unix,
-            )
+            .propose_for_authoritative_run(run, profile, &session.base, input, now_unix)
             .await
         {
             Ok(p) => p,

@@ -64,6 +64,111 @@ pub const MAX_PATCH_BYTES: usize = 16 * 1024 * 1024;
 /// logic unconditionally treat them as draft-only and human-manual.
 pub const WORKFLOW_PROPOSAL_TASK: &str = "workflow-proposal";
 
+/// Fixed sanitized reason emitted for policy-denied workflow reviews in
+/// `status = "review_only"` metadata (no raw findings allowed).
+pub const PUBLICATION_POLICY_DENIED_REASON: &str = "publication_policy_denied";
+
+/// Bounded status reported in worker `propose-workflow` completion JSON and
+/// private `ProposalStore` metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerProposalStatus {
+    Proposed,
+    ReviewOnly,
+}
+
+impl WorkerProposalStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::ReviewOnly => "review_only",
+        }
+    }
+
+    pub fn from_column(raw: &str) -> Option<Self> {
+        match raw {
+            "proposed" => Some(Self::Proposed),
+            "review_only" => Some(Self::ReviewOnly),
+            _ => None,
+        }
+    }
+}
+
+/// Strictly sanitized per-path review entry carried in bounded completion JSON
+/// and private `ProposalStore` metadata. Raw findings or unknown keys are rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerProposalReviewEntry {
+    pub path: String,
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Validates canonical decimal attempt identifiers (`"1"`, `"2"`, ...; no leading zeros).
+pub fn is_canonical_attempt(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 10
+        && !s.starts_with('0')
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.parse::<u64>().is_ok_and(|n| n >= 1)
+}
+
+/// Validates sanitized `reviews` entries against `status` and `paths`.
+///
+/// - For `Proposed`: empty `reviews` is allowed for old-peer compatibility; any
+///   present entry must have `passed == true`, `reason == None`, and a unique
+///   path inside `paths`.
+/// - For `ReviewOnly`: `reviews` must be non-empty, contain unique paths inside
+///   `paths`, forbid raw findings (`passed == false` requires exact reason
+///   `"publication_policy_denied"`, `passed == true` requires `reason == None`),
+///   and include at least one denied entry.
+pub fn validate_worker_proposal_reviews(
+    status: WorkerProposalStatus,
+    paths: &[String],
+    reviews: &[WorkerProposalReviewEntry],
+) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    let mut denied_count = 0usize;
+    for entry in reviews {
+        if !paths.iter().any(|p| p == &entry.path) {
+            return Err(format!(
+                "review entry path `{}` is not in proposal paths",
+                entry.path
+            ));
+        }
+        if !seen.insert(entry.path.as_str()) {
+            return Err(format!("duplicate review entry for path `{}`", entry.path));
+        }
+        match (status, entry.passed, entry.reason.as_deref()) {
+            (WorkerProposalStatus::Proposed, true, None) => {}
+            (WorkerProposalStatus::Proposed, _, _) => {
+                return Err(
+                    "status=\"proposed\" reviews may only contain passed=true entries without reason"
+                        .to_owned(),
+                );
+            }
+            (WorkerProposalStatus::ReviewOnly, true, None) => {}
+            (WorkerProposalStatus::ReviewOnly, false, Some(PUBLICATION_POLICY_DENIED_REASON)) => {
+                denied_count += 1;
+            }
+            (WorkerProposalStatus::ReviewOnly, _, _) => {
+                return Err(
+                    "status=\"review_only\" reviews must use {path,passed:false,reason:\"publication_policy_denied\"} without raw findings"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    if status == WorkerProposalStatus::ReviewOnly && denied_count == 0 {
+        return Err(
+            "status=\"review_only\" requires at least one {path,passed:false,reason:\"publication_policy_denied\"} review entry"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// Target-level workflow proposal policy (`[targets.<id>.workflow_proposals]`).
 /// Strictly disabled by default.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +267,7 @@ impl WorkflowProposalActorRole {
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowProposalState {
     Proposed,
+    ReviewOnly,
     Verified,
     Approved,
     Publishing,
@@ -175,6 +281,7 @@ impl WorkflowProposalState {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Proposed => "proposed",
+            Self::ReviewOnly => "review_only",
             Self::Verified => "verified",
             Self::Approved => "approved",
             Self::Publishing => "publishing",
@@ -188,6 +295,7 @@ impl WorkflowProposalState {
     pub fn from_column(raw: &str) -> Option<Self> {
         match raw {
             "proposed" => Some(Self::Proposed),
+            "review_only" => Some(Self::ReviewOnly),
             "verified" => Some(Self::Verified),
             "approved" => Some(Self::Approved),
             "publishing" => Some(Self::Publishing),
@@ -197,6 +305,12 @@ impl WorkflowProposalState {
             "expired" => Some(Self::Expired),
             _ => None,
         }
+    }
+
+    /// True when the proposal is permanently denied for publication and retained
+    /// exclusively for restricted owner review.
+    pub const fn is_permanent_review_only(self) -> bool {
+        matches!(self, Self::ReviewOnly)
     }
 }
 
@@ -1081,7 +1195,7 @@ pub struct PendingWorkflowProposalDelivery {
     pub candidate_tree: String,
     pub patch_sha256: String,
     pub patch_bytes: u64,
-    /// `awaiting_delivery` | `ready_for_review` | `failed`
+    /// `awaiting_delivery` | `awaiting_delivery_review_only` | `ready_for_review` | `review_only` | `failed`
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_proposal_id: Option<String>,
@@ -1089,6 +1203,18 @@ pub struct PendingWorkflowProposalDelivery {
     pub last_error: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
+}
+
+impl PendingWorkflowProposalDelivery {
+    /// Expected worker/private `ProposalStore` status when recovering an
+    /// awaiting delivery without re-running the coder.
+    pub fn expected_worker_status(&self) -> Option<WorkerProposalStatus> {
+        match self.status.as_str() {
+            "awaiting_delivery" => Some(WorkerProposalStatus::Proposed),
+            "awaiting_delivery_review_only" => Some(WorkerProposalStatus::ReviewOnly),
+            _ => None,
+        }
+    }
 }
 
 /// Validates a canonical proposal ID (`wfp-` followed by 32 lowercase hex chars).

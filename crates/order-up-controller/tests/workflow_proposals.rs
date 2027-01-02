@@ -1338,3 +1338,593 @@ async fn enforces_default_off_ordinary_restrictions_and_typed_publisher_failure_
     shutdown.cancel();
     let _ = handle.await;
 }
+
+const EXISTING_OIDC_DEPLOY_WORKFLOW_BASE: &str = r#"name: Deploy Staging
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/staging-deploy
+          aws-region: us-east-1
+      - run: echo "deploy v1"
+"#;
+
+const EXISTING_OIDC_DEPLOY_WORKFLOW_EDITED: &str = r#"name: Deploy Staging
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/staging-deploy
+          aws-region: us-east-1
+      - run: echo "deploy v2"
+"#;
+
+#[tokio::test]
+async fn review_only_oidc_deployment_workflow_is_permanent_and_rejects_tampering_and_invalid_diffs()
+{
+    use order_up_controller::workflow_proposals::{
+        parse_worker_propose_workflow_metadata, AuthoritativeProposalInput,
+        ControllerPrivateProposalStoreSource, PrivateArtifactFetchError,
+        PrivateCandidateArtifactSource,
+    };
+    use order_up_core::workflow_proposals::{
+        WorkerProposalReviewEntry, WorkerProposalStatus, PUBLICATION_POLICY_DENIED_REASON,
+    };
+
+    let (repo_dir, base) = init_test_repo(&[(
+        ".github/workflows/deploy.yml",
+        EXISTING_OIDC_DEPLOY_WORKFLOW_BASE,
+    )]);
+
+    let (oidc_tree, oidc_patch) = stage_candidate(
+        repo_dir.path(),
+        &[(
+            ".github/workflows/deploy.yml",
+            EXISTING_OIDC_DEPLOY_WORKFLOW_EDITED,
+        )],
+        &[],
+    );
+    let (safe_tree, safe_patch) = stage_candidate(
+        repo_dir.path(),
+        &[(
+            ".github/workflows/deploy.yml",
+            "name: Safe\non:\n  workflow_dispatch:\npermissions:\n  contents: read\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - run: echo safe\n",
+        )],
+        &[],
+    );
+    let (malformed_tree, malformed_patch) = stage_candidate(
+        repo_dir.path(),
+        &[(
+            ".github/workflows/deploy.yml",
+            "name: Broken\non:\n  workflow_dispatch:\njobs:\n  a: &anc\n    runs-on: ubuntu-latest\n  b: *anc\n",
+        )],
+        &[],
+    );
+    let (unscoped_tree, unscoped_patch) = stage_candidate(
+        repo_dir.path(),
+        &[
+            (
+                ".github/workflows/deploy.yml",
+                EXISTING_OIDC_DEPLOY_WORKFLOW_EDITED,
+            ),
+            ("README.md", "unscoped tamper\n"),
+        ],
+        &[],
+    );
+
+    let owner_pk = owner_pubkey_hex();
+    let agent_pk = agent_pubkey_hex();
+    let channel = Uuid::parse_str("77777777-7777-7777-7777-777777777777").unwrap();
+    let thread_root = "c".repeat(64);
+    let run = Uuid::parse_str("88888888-8888-8888-8888-888888888888")
+        .unwrap()
+        .to_string();
+    let branch = expected_branch_for_run(&run);
+    let now = 1_800_000_000u64;
+
+    // 1. Completion JSON contract: accepts valid review_only, rejects attempt (private-only),
+    //    rejects raw findings / unknown review fields, preserves old-peer proposed.
+    let oidc_sha = sha256_hex(&oidc_patch);
+    let oidc_gk_id =
+        sha256_hex(format!("tee8z/order-up\0{base}\0{oidc_tree}\0{oidc_sha}").as_bytes());
+    let good_review_only_reply = format!(
+        "```order-up-workflow-proposal\n{}\n```",
+        serde_json::json!({
+            "status": "review_only",
+            "proposal_id": oidc_gk_id,
+            "repository": "tee8z/order-up",
+            "base_ref": "main",
+            "base": base,
+            "branch": branch,
+            "run": run,
+            "paths": [".github/workflows/deploy.yml"],
+            "candidate_tree": oidc_tree,
+            "patch_sha256": oidc_sha,
+            "patch_bytes": oidc_patch.len(),
+            "draft_only": true,
+            "reviews": [{
+                "path": ".github/workflows/deploy.yml",
+                "passed": false,
+                "reason": PUBLICATION_POLICY_DENIED_REASON,
+            }]
+        })
+    );
+    let parsed = parse_worker_propose_workflow_metadata(&good_review_only_reply)
+        .expect("valid review_only completion JSON must parse");
+    assert_eq!(parsed.status, WorkerProposalStatus::ReviewOnly);
+
+    // Canonical attempt is private-only: must be rejected in worker completion JSON.
+    let with_attempt_reply = format!(
+        "```order-up-workflow-proposal\n{}\n```",
+        serde_json::json!({
+            "status": "review_only",
+            "proposal_id": oidc_gk_id,
+            "repository": "tee8z/order-up",
+            "base_ref": "main",
+            "base": base,
+            "branch": branch,
+            "run": run,
+            "attempt": "1",
+            "paths": [".github/workflows/deploy.yml"],
+            "candidate_tree": oidc_tree,
+            "patch_sha256": oidc_sha,
+            "patch_bytes": oidc_patch.len(),
+            "draft_only": true,
+            "reviews": [{
+                "path": ".github/workflows/deploy.yml",
+                "passed": false,
+                "reason": PUBLICATION_POLICY_DENIED_REASON,
+            }]
+        })
+    );
+    assert!(parse_worker_propose_workflow_metadata(&with_attempt_reply).is_err());
+
+    // Raw findings or non-canonical reason in reviews must be rejected.
+    let raw_findings_reply = format!(
+        "```order-up-workflow-proposal\n{}\n```",
+        serde_json::json!({
+            "status": "review_only",
+            "proposal_id": oidc_gk_id,
+            "repository": "tee8z/order-up",
+            "base_ref": "main",
+            "base": base,
+            "branch": branch,
+            "run": run,
+            "paths": [".github/workflows/deploy.yml"],
+            "candidate_tree": oidc_tree,
+            "patch_sha256": oidc_sha,
+            "patch_bytes": oidc_patch.len(),
+            "draft_only": true,
+            "reviews": [{
+                "path": ".github/workflows/deploy.yml",
+                "passed": false,
+                "reason": PUBLICATION_POLICY_DENIED_REASON,
+                "findings": ["id-token: write"]
+            }]
+        })
+    );
+    assert!(parse_worker_propose_workflow_metadata(&raw_findings_reply).is_err());
+
+    // 2. Private ProposalStore metadata validation: attempt required for review_only,
+    //    optional for old-peer proposed, rejected on attempt mismatch.
+    let store_dir = TempDir::new().unwrap();
+    let job_dir = store_dir.path().join(&run).join("1");
+    std::fs::create_dir_all(&job_dir).unwrap();
+    std::fs::write(job_dir.join(format!("{oidc_gk_id}.patch")), &oidc_patch).unwrap();
+
+    let assignment = WorkflowProposalAssignment {
+        run_id: run.clone(),
+        attempt: "1".into(),
+        target_id: "order-up".into(),
+        kitchen_id: "kitchen-1".into(),
+        session_id: "sess-1".into(),
+        agent_pubkey: agent_pk.clone(),
+        channel_id: channel,
+        thread_root: thread_root.clone(),
+        project: "order-up".into(),
+        repository: "tee8z/order-up".into(),
+        base_ref: "main".into(),
+        base: base.clone(),
+        branch: branch.clone(),
+        allowed_paths: vec![".github/workflows/deploy.yml".into()],
+        expires_at: now + 1800,
+        active: true,
+    };
+    let source = ControllerPrivateProposalStoreSource::new(store_dir.path().to_path_buf());
+
+    // Missing attempt on review_only must fail closed.
+    std::fs::write(
+        job_dir.join(format!("{oidc_gk_id}.json")),
+        serde_json::to_vec(&serde_json::json!({
+            "status": "review_only",
+            "proposal_id": oidc_gk_id,
+            "repository": "tee8z/order-up",
+            "base_ref": "main",
+            "base": base,
+            "branch": branch,
+            "run": run,
+            "paths": [".github/workflows/deploy.yml"],
+            "candidate_tree": oidc_tree,
+            "patch_sha256": oidc_sha,
+            "patch_bytes": oidc_patch.len(),
+            "draft_only": true,
+            "reviews": [{
+                "path": ".github/workflows/deploy.yml",
+                "passed": false,
+                "reason": PUBLICATION_POLICY_DENIED_REASON,
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        source
+            .fetch_private_artifact(&assignment, &oidc_gk_id)
+            .await,
+        Err(PrivateArtifactFetchError::Invalid(_))
+    ));
+
+    // Wrong attempt ("2" vs "1") on review_only must fail closed.
+    std::fs::write(
+        job_dir.join(format!("{oidc_gk_id}.json")),
+        serde_json::to_vec(&serde_json::json!({
+            "status": "review_only",
+            "proposal_id": oidc_gk_id,
+            "repository": "tee8z/order-up",
+            "base_ref": "main",
+            "base": base,
+            "branch": branch,
+            "run": run,
+            "attempt": "2",
+            "paths": [".github/workflows/deploy.yml"],
+            "candidate_tree": oidc_tree,
+            "patch_sha256": oidc_sha,
+            "patch_bytes": oidc_patch.len(),
+            "draft_only": true,
+            "reviews": [{
+                "path": ".github/workflows/deploy.yml",
+                "passed": false,
+                "reason": PUBLICATION_POLICY_DENIED_REASON,
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        source
+            .fetch_private_artifact(&assignment, &oidc_gk_id)
+            .await,
+        Err(PrivateArtifactFetchError::Invalid(_))
+    ));
+
+    // Valid review_only with canonical attempt "1" loads cleanly.
+    std::fs::write(
+        job_dir.join(format!("{oidc_gk_id}.json")),
+        serde_json::to_vec(&serde_json::json!({
+            "status": "review_only",
+            "proposal_id": oidc_gk_id,
+            "repository": "tee8z/order-up",
+            "base_ref": "main",
+            "base": base,
+            "branch": branch,
+            "run": run,
+            "attempt": "1",
+            "paths": [".github/workflows/deploy.yml"],
+            "candidate_tree": oidc_tree,
+            "patch_sha256": oidc_sha,
+            "patch_bytes": oidc_patch.len(),
+            "draft_only": true,
+            "reviews": [{
+                "path": ".github/workflows/deploy.yml",
+                "passed": false,
+                "reason": PUBLICATION_POLICY_DENIED_REASON,
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let loaded = source
+        .fetch_private_artifact(&assignment, &oidc_gk_id)
+        .await
+        .expect("valid review_only ProposalStore artifact must load");
+    assert_eq!(loaded.status, WorkerProposalStatus::ReviewOnly);
+    assert_eq!(loaded.attempt.as_deref(), Some("1"));
+
+    // 3. Coordinator validation: fails closed without persisting on malformed YAML,
+    //    unscoped diffs, and safe workflows claiming review_only.
+    let (_db_dir, db, shutdown, handle) = open_test_db().await;
+    let target = target_profile(true, vec![]);
+    let coord = WorkflowProposalCoordinator::new(
+        WorkflowProposalControllerConfig {
+            enabled: true,
+            developer: Some("tee8z".into()),
+            enrolled_owner_pubkey: Some(owner_pk.clone()),
+            publisher_url: None,
+            publisher_token_file: None,
+            private_artifact_dir: None,
+        },
+        db.clone(),
+    );
+    coord.register_assignment(assignment.clone()).await.unwrap();
+    let runner = TokioCommandRunner::new();
+    let run_row = synthetic_run_row(&run, "order-up", &base);
+    let reviews = vec![WorkerProposalReviewEntry {
+        path: ".github/workflows/deploy.yml".into(),
+        passed: false,
+        reason: Some(PUBLICATION_POLICY_DENIED_REASON.into()),
+    }];
+
+    // Malformed YAML claiming review_only -> rejected, NOT persisted.
+    let err = coord
+        .propose_review_only_for_authoritative_run(
+            &runner,
+            repo_dir.path(),
+            &run_row,
+            &target,
+            &base,
+            AuthoritativeProposalInput {
+                kitchen_id: "kitchen-1".into(),
+                session_id: "sess-1".into(),
+                agent_pubkey: agent_pk.clone(),
+                channel_id: channel,
+                thread_root: thread_root.clone(),
+                paths: vec![".github/workflows/deploy.yml".into()],
+                candidate_tree: malformed_tree,
+                retained_patch: malformed_patch,
+                expires_at: now + 1800,
+            },
+            &reviews,
+            now,
+        )
+        .await
+        .expect_err("malformed YAML must fail closed in review_only path");
+    assert!(matches!(
+        err,
+        WorkflowProposalCoordinatorError::Policy {
+            proposal_id: None,
+            ..
+        }
+    ));
+
+    // Unscoped diff claiming review_only -> rejected, NOT persisted.
+    let err = coord
+        .propose_review_only_for_authoritative_run(
+            &runner,
+            repo_dir.path(),
+            &run_row,
+            &target,
+            &base,
+            AuthoritativeProposalInput {
+                kitchen_id: "kitchen-1".into(),
+                session_id: "sess-1".into(),
+                agent_pubkey: agent_pk.clone(),
+                channel_id: channel,
+                thread_root: thread_root.clone(),
+                paths: vec![".github/workflows/deploy.yml".into()],
+                candidate_tree: unscoped_tree,
+                retained_patch: unscoped_patch,
+                expires_at: now + 1800,
+            },
+            &reviews,
+            now,
+        )
+        .await
+        .expect_err("unscoped diff must fail closed in review_only path");
+    assert!(matches!(
+        err,
+        WorkflowProposalCoordinatorError::Policy {
+            proposal_id: None,
+            ..
+        }
+    ));
+
+    // Safe workflow unexpectedly claiming review_only -> status mismatch, fail closed!
+    let err = coord
+        .propose_review_only_for_authoritative_run(
+            &runner,
+            repo_dir.path(),
+            &run_row,
+            &target,
+            &base,
+            AuthoritativeProposalInput {
+                kitchen_id: "kitchen-1".into(),
+                session_id: "sess-1".into(),
+                agent_pubkey: agent_pk.clone(),
+                channel_id: channel,
+                thread_root: thread_root.clone(),
+                paths: vec![".github/workflows/deploy.yml".into()],
+                candidate_tree: safe_tree,
+                retained_patch: safe_patch,
+                expires_at: now + 1800,
+            },
+            &reviews,
+            now,
+        )
+        .await
+        .expect_err("safe workflow claiming review_only must fail closed on status mismatch");
+    assert!(matches!(
+        err,
+        WorkflowProposalCoordinatorError::Policy {
+            proposal_id: None,
+            ..
+        }
+    ));
+
+    // 4. Valid existing OIDC deployment workflow edit persists permanently as ReviewOnly.
+    let record = coord
+        .propose_review_only_for_authoritative_run(
+            &runner,
+            repo_dir.path(),
+            &run_row,
+            &target,
+            &base,
+            AuthoritativeProposalInput {
+                kitchen_id: "kitchen-1".into(),
+                session_id: "sess-1".into(),
+                agent_pubkey: agent_pk.clone(),
+                channel_id: channel,
+                thread_root: thread_root.clone(),
+                paths: vec![".github/workflows/deploy.yml".into()],
+                candidate_tree: oidc_tree.clone(),
+                retained_patch: oidc_patch.clone(),
+                expires_at: now + 1800,
+            },
+            &reviews,
+            now,
+        )
+        .await
+        .expect("valid scoped OIDC workflow edit must persist in permanent review_only state");
+    assert_eq!(record.state, WorkflowProposalState::ReviewOnly);
+    assert_eq!(
+        record.last_failure_kind,
+        Some(WorkflowProposalFailureKind::Policy)
+    );
+
+    // Observer sees sanitized metadata only; run is blocked from ready/land-queue.
+    assert!(coord
+        .observer()
+        .is_workflow_proposal_pr_or_run(Some(&run), None)
+        .await
+        .unwrap());
+
+    // Permanent disposition: verify_proposal refused; approval refused EVEN WITH a valid signature;
+    // DB failure recorder cannot downgrade review_only to failed!
+    assert!(matches!(
+        coord
+            .verify_proposal(
+                &runner,
+                repo_dir.path(),
+                &target,
+                &record.proposal_id,
+                now + 5
+            )
+            .await,
+        Err(WorkflowProposalCoordinatorError::Permission { .. })
+    ));
+
+    let valid_sig_event = sign_v2_event_with_secret(
+        &OWNER_SECRET,
+        &SignedWorkflowDraftPayloadV2 {
+            version: VERSION_V2,
+            purpose: PURPOSE_V2.into(),
+            developer: "tee8z".into(),
+            owner: owner_pk.clone(),
+            agent: agent_pk.clone(),
+            channel_id: channel,
+            thread_root: thread_root.clone(),
+            scope: record.scope.clone(),
+            repository: "tee8z/order-up".into(),
+            base_ref: "main".into(),
+            base: base.clone(),
+            paths: vec![".github/workflows/deploy.yml".into()],
+            candidate_tree: oidc_tree.clone(),
+            patch_sha256: oidc_sha.clone(),
+            branch: branch.clone(),
+            expires: now + 1200,
+            draft_only: true,
+            merge_mode: MERGE_MODE.into(),
+        },
+        now + 10,
+        &[0x55; 32],
+    )
+    .unwrap();
+    assert!(matches!(
+        coord
+            .verify_and_consume_owner_approval(
+                &target,
+                &record.proposal_id,
+                Some(&valid_sig_event),
+                now + 11,
+            )
+            .await,
+        Err(WorkflowProposalCoordinatorError::Permission { .. })
+    ));
+
+    // Direct DB-level approval consumption and failure recording cannot mutate review_only!
+    let db_consume = db
+        .consume_workflow_approval_event(
+            record.proposal_id.clone(),
+            valid_sig_event.id.clone(),
+            serde_json::to_string(&valid_sig_event).unwrap(),
+            owner_pk.clone(),
+            now + 1200,
+            now + 12,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        db_consume,
+        order_up_db::ConsumeApprovalEventOutcome::Ineligible
+    );
+    db.record_workflow_proposal_failure(
+        record.proposal_id.clone(),
+        order_up_core::workflow_proposals::WorkflowProposalActorRole::Controller,
+        WorkflowProposalFailureKind::Permission,
+        "must not downgrade review_only".into(),
+        None,
+        now + 13,
+    )
+    .await
+    .unwrap();
+
+    let after = coord
+        .observer()
+        .get_proposal(&record.proposal_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.state, WorkflowProposalState::ReviewOnly);
+    assert!(after.approved_event_id.is_none());
+
+    // Replay under the same run/attempt is rejected because assignment was revoked.
+    assert!(matches!(
+        coord
+            .propose_review_only_for_authoritative_run(
+                &runner,
+                repo_dir.path(),
+                &run_row,
+                &target,
+                &base,
+                AuthoritativeProposalInput {
+                    kitchen_id: "kitchen-1".into(),
+                    session_id: "sess-1".into(),
+                    agent_pubkey: agent_pk,
+                    channel_id: channel,
+                    thread_root,
+                    paths: vec![".github/workflows/deploy.yml".into()],
+                    candidate_tree: oidc_tree,
+                    retained_patch: oidc_patch,
+                    expires_at: now + 1800,
+                },
+                &reviews,
+                now + 15,
+            )
+            .await,
+        Err(WorkflowProposalCoordinatorError::Permission { .. })
+    ));
+
+    shutdown.cancel();
+    let _ = handle.await;
+}

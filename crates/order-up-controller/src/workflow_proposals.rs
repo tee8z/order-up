@@ -27,22 +27,26 @@ use uuid::Uuid;
 use order_up_adapters::command::CommandRunner;
 use order_up_adapters::github::GitHub;
 use order_up_core::config::TargetProfile;
+use order_up_core::expediter::parse_json_no_duplicate_keys;
 use order_up_core::model::RunRow;
 use order_up_core::workflow_proposals::{
-    expected_branch_for_run, is_lower_hex, is_valid_base_ref, is_valid_branch, is_valid_oid,
-    is_valid_proposal_id, is_valid_repository, is_valid_run_id, is_valid_workflow_path, sha256_hex,
-    validate_v2_paths, verify_v2_event, ConsumedWorkflowDraftApproval, ExpectedWorkflowDraftV2,
-    NostrWorkflowDraftEvent, ScopeIds, WorkflowCandidateRef, WorkflowDraftError,
-    WorkflowProposalActorRole, WorkflowProposalAssignment, WorkflowProposalAuditEntry,
-    WorkflowProposalFailureKind, WorkflowProposalMetadata, WorkflowProposalRecord,
-    WorkflowProposalScope, WorkflowProposalState, MAX_LIFETIME_SECS, MAX_PATCH_BYTES, MERGE_MODE,
+    expected_branch_for_run, is_canonical_attempt, is_lower_hex, is_valid_base_ref,
+    is_valid_branch, is_valid_oid, is_valid_proposal_id, is_valid_repository, is_valid_run_id,
+    is_valid_workflow_path, sha256_hex, validate_v2_paths, validate_worker_proposal_reviews,
+    verify_v2_event, ConsumedWorkflowDraftApproval, ExpectedWorkflowDraftV2,
+    NostrWorkflowDraftEvent, ScopeIds, WorkerProposalReviewEntry, WorkerProposalStatus,
+    WorkflowCandidateRef, WorkflowDraftError, WorkflowProposalActorRole,
+    WorkflowProposalAssignment, WorkflowProposalAuditEntry, WorkflowProposalFailureKind,
+    WorkflowProposalMetadata, WorkflowProposalRecord, WorkflowProposalScope, WorkflowProposalState,
+    MAX_LIFETIME_SECS, MAX_PATCH_BYTES, MERGE_MODE,
 };
 use order_up_db::{
     ClaimPublishOutcome, ConsumeApprovalEventOutcome, CreateWorkflowProposalRequest, OrderUpReadDb,
     OrderUpWriteDb, RestrictedWorkflowProposalBundle,
 };
 use order_up_policy::workflow_proposals::{
-    validate_workflow_candidate_diff, VerifiedWorkflowCandidate, WorkflowPolicyViolation,
+    validate_review_only_workflow_candidate_diff, validate_workflow_candidate_diff,
+    VerifiedWorkflowCandidate, WorkflowPolicyViolation,
 };
 
 /// Controller-level workflow proposal trust prerequisites.
@@ -162,16 +166,47 @@ pub struct AuthoritativeProposalInput {
     pub expires_at: u64,
 }
 
+/// Typed failure when loading a private `ProposalStore` artifact.
+/// Distinguishes not-yet-delivered files (recoverable later without re-running
+/// the coder) from tampered, malformed, or scope-mismatched artifacts (fail closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrivateArtifactFetchError {
+    NotAvailable(String),
+    Invalid(String),
+}
+
+impl std::fmt::Display for PrivateArtifactFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotAvailable(msg) | Self::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+
+/// Validated private `ProposalStore` artifact and metadata loaded from the
+/// controller-private store for cross-checking against worker completion metadata
+/// and trusted controller assignment records.
+#[derive(Debug, Clone)]
+pub struct LoadedPrivateProposalArtifact {
+    pub status: WorkerProposalStatus,
+    pub attempt: Option<String>,
+    pub paths: Vec<String>,
+    pub candidate_tree: String,
+    pub patch_sha256: String,
+    pub patch_bytes: Vec<u8>,
+    pub reviews: Vec<WorkerProposalReviewEntry>,
+}
+
 /// Optional trusted private artifact transport for reading candidate patch bytes
-/// directly from an assigned job's private artifact store rather than untrusted
-/// worker message text.
+/// and private metadata directly from an assigned job's private artifact store
+/// rather than untrusted worker message text.
 #[async_trait]
 pub trait PrivateCandidateArtifactSource: Send + Sync {
-    async fn fetch_private_patch(
+    async fn fetch_private_artifact(
         &self,
         assignment: &WorkflowProposalAssignment,
         artifact_ref: &str,
-    ) -> Result<Vec<u8>, String>;
+    ) -> Result<LoadedPrivateProposalArtifact, PrivateArtifactFetchError>;
 }
 
 /// Independent read-only checker verifying the current remote base commit OID
@@ -277,19 +312,27 @@ impl ReadOnlyForgeEvidence for GitHubReadOnlyForgeEvidence {
 const MAX_PROPOSAL_STORE_META_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GhostKitchenProposalStoreMeta {
-    status: String,
+    status: WorkerProposalStatus,
     proposal_id: String,
     repository: String,
     base_ref: String,
     base: String,
     branch: String,
     run: String,
+    #[serde(default)]
+    attempt: Option<String>,
     paths: Vec<String>,
     candidate_tree: String,
     patch_sha256: String,
     patch_bytes: usize,
     draft_only: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    created_at: Option<u64>,
+    #[serde(default)]
+    reviews: Vec<WorkerProposalReviewEntry>,
 }
 
 /// Read-only controller-private importer for Ghost Kitchen `31bf619c`
@@ -298,7 +341,8 @@ struct GhostKitchenProposalStoreMeta {
 /// Strictly disabled unless explicitly configured on the controller, never uses
 /// shared worker mounts, enforces bounded reads, rejects symlinks and path
 /// traversal, verifies the derived 64-hex `proposal_id` and `patch_sha256`, and
-/// validates every scope field against the trusted controller assignment.
+/// validates every scope field (including canonical private `attempt` and
+/// sanitized `reviews`) against the trusted controller assignment.
 pub struct ControllerPrivateProposalStoreSource {
     root: PathBuf,
 }
@@ -312,29 +356,50 @@ impl ControllerPrivateProposalStoreSource {
         root_canonical: &Path,
         path: &Path,
         max_bytes: usize,
-    ) -> Result<Vec<u8>, String> {
-        let meta = std::fs::symlink_metadata(path)
-            .map_err(|_| "private proposal artifact file not found".to_owned())?;
+    ) -> Result<Vec<u8>, PrivateArtifactFetchError> {
+        let meta = std::fs::symlink_metadata(path).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                PrivateArtifactFetchError::NotAvailable(
+                    "private proposal artifact file not found".to_owned(),
+                )
+            } else {
+                PrivateArtifactFetchError::Invalid(
+                    "failed to stat private proposal artifact file".to_owned(),
+                )
+            }
+        })?;
         if !meta.file_type().is_file() {
-            return Err(
+            return Err(PrivateArtifactFetchError::Invalid(
                 "private proposal artifact must be a regular file (no symlinks)".to_owned(),
-            );
+            ));
         }
-        let canonical = std::fs::canonicalize(path)
-            .map_err(|_| "failed to resolve private proposal artifact path".to_owned())?;
+        let canonical = std::fs::canonicalize(path).map_err(|_| {
+            PrivateArtifactFetchError::Invalid(
+                "failed to resolve private proposal artifact path".to_owned(),
+            )
+        })?;
         if !canonical.starts_with(root_canonical) {
-            return Err("private proposal artifact escapes controller-private root".to_owned());
+            return Err(PrivateArtifactFetchError::Invalid(
+                "private proposal artifact escapes controller-private root".to_owned(),
+            ));
         }
-        let file = std::fs::File::open(&canonical)
-            .map_err(|_| "failed to open private proposal artifact".to_owned())?;
+        let file = std::fs::File::open(&canonical).map_err(|_| {
+            PrivateArtifactFetchError::Invalid(
+                "failed to open private proposal artifact".to_owned(),
+            )
+        })?;
         let mut buf = Vec::new();
         file.take((max_bytes as u64).saturating_add(1))
             .read_to_end(&mut buf)
-            .map_err(|_| "failed to read private proposal artifact".to_owned())?;
+            .map_err(|_| {
+                PrivateArtifactFetchError::Invalid(
+                    "failed to read private proposal artifact".to_owned(),
+                )
+            })?;
         if buf.len() > max_bytes {
-            return Err(format!(
+            return Err(PrivateArtifactFetchError::Invalid(format!(
                 "private proposal artifact exceeds bounded read cap ({max_bytes} bytes)"
-            ));
+            )));
         }
         Ok(buf)
     }
@@ -342,38 +407,70 @@ impl ControllerPrivateProposalStoreSource {
 
 #[async_trait]
 impl PrivateCandidateArtifactSource for ControllerPrivateProposalStoreSource {
-    async fn fetch_private_patch(
+    async fn fetch_private_artifact(
         &self,
         assignment: &WorkflowProposalAssignment,
         artifact_ref: &str,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<LoadedPrivateProposalArtifact, PrivateArtifactFetchError> {
         if !assignment.active {
-            return Err("trusted workflow proposal assignment is inactive".to_owned());
+            return Err(PrivateArtifactFetchError::Invalid(
+                "trusted workflow proposal assignment is inactive".to_owned(),
+            ));
         }
         if !is_lower_hex(artifact_ref, 64) {
-            return Err(
+            return Err(PrivateArtifactFetchError::Invalid(
                 "artifact_ref must be a 64-char lowercase hex Ghost Kitchen proposal_id".to_owned(),
-            );
+            ));
         }
-        if !is_valid_run_id(&assignment.run_id)
-            || assignment.attempt.is_empty()
-            || !assignment.attempt.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err("assignment run_id or attempt is invalid for artifact path".to_owned());
+        if !is_valid_run_id(&assignment.run_id) || !is_canonical_attempt(&assignment.attempt) {
+            return Err(PrivateArtifactFetchError::Invalid(
+                "assignment run_id or attempt is invalid for artifact path".to_owned(),
+            ));
         }
-        let root_canonical = std::fs::canonicalize(&self.root)
-            .map_err(|_| "controller-private artifact root is unavailable".to_owned())?;
+        let root_canonical = std::fs::canonicalize(&self.root).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                PrivateArtifactFetchError::NotAvailable(
+                    "controller-private artifact root is unavailable".to_owned(),
+                )
+            } else {
+                PrivateArtifactFetchError::Invalid(
+                    "controller-private artifact root could not be resolved".to_owned(),
+                )
+            }
+        })?;
         let run_dir = root_canonical.join(&assignment.run_id);
-        let run_meta = std::fs::symlink_metadata(&run_dir)
-            .map_err(|_| "assigned run artifact directory not found".to_owned())?;
+        let run_meta = std::fs::symlink_metadata(&run_dir).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                PrivateArtifactFetchError::NotAvailable(
+                    "assigned run artifact directory not found".to_owned(),
+                )
+            } else {
+                PrivateArtifactFetchError::Invalid(
+                    "failed to stat assigned run artifact directory".to_owned(),
+                )
+            }
+        })?;
         if !run_meta.file_type().is_dir() {
-            return Err("assigned run artifact path must be a regular directory".to_owned());
+            return Err(PrivateArtifactFetchError::Invalid(
+                "assigned run artifact path must be a regular directory".to_owned(),
+            ));
         }
         let job_dir = run_dir.join(&assignment.attempt);
-        let job_meta = std::fs::symlink_metadata(&job_dir)
-            .map_err(|_| "assigned job artifact directory not found".to_owned())?;
+        let job_meta = std::fs::symlink_metadata(&job_dir).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                PrivateArtifactFetchError::NotAvailable(
+                    "assigned job artifact directory not found".to_owned(),
+                )
+            } else {
+                PrivateArtifactFetchError::Invalid(
+                    "failed to stat assigned job artifact directory".to_owned(),
+                )
+            }
+        })?;
         if !job_meta.file_type().is_dir() {
-            return Err("assigned job artifact path must be a regular directory".to_owned());
+            return Err(PrivateArtifactFetchError::Invalid(
+                "assigned job artifact path must be a regular directory".to_owned(),
+            ));
         }
         let meta_path = job_dir.join(format!("{artifact_ref}.json"));
         let patch_path = job_dir.join(format!("{artifact_ref}.patch"));
@@ -386,28 +483,73 @@ impl PrivateCandidateArtifactSource for ControllerPrivateProposalStoreSource {
         let patch_bytes =
             Self::read_bounded_regular_file(&root_canonical, &patch_path, MAX_PATCH_BYTES)?;
         if patch_bytes.is_empty() {
-            return Err("private proposal patch artifact is empty".to_owned());
+            return Err(PrivateArtifactFetchError::Invalid(
+                "private proposal patch artifact is empty".to_owned(),
+            ));
         }
 
-        let meta: GhostKitchenProposalStoreMeta = serde_json::from_slice(&meta_bytes)
-            .map_err(|_| "private proposal metadata JSON is invalid".to_owned())?;
-        if meta.status != "proposed" || !meta.draft_only {
-            return Err(
-                "private proposal metadata must have status=proposed and draft_only=true"
-                    .to_owned(),
-            );
+        let meta_str = std::str::from_utf8(&meta_bytes).map_err(|_| {
+            PrivateArtifactFetchError::Invalid(
+                "private proposal metadata JSON is not valid UTF-8".to_owned(),
+            )
+        })?;
+        let parsed_val = parse_json_no_duplicate_keys(meta_str).map_err(|_| {
+            PrivateArtifactFetchError::Invalid(
+                "private proposal metadata JSON is invalid or has duplicate keys".to_owned(),
+            )
+        })?;
+        if !parsed_val.is_object() {
+            return Err(PrivateArtifactFetchError::Invalid(
+                "private proposal metadata JSON must be an object".to_owned(),
+            ));
+        }
+        let meta: GhostKitchenProposalStoreMeta = serde_json::from_str(meta_str).map_err(|_| {
+            PrivateArtifactFetchError::Invalid(
+                "private proposal metadata JSON failed strict schema validation".to_owned(),
+            )
+        })?;
+        if !meta.draft_only {
+            return Err(PrivateArtifactFetchError::Invalid(
+                "private proposal metadata must have draft_only=true".to_owned(),
+            ));
+        }
+        // Canonical attempt is private only: required and must match assignment
+        // for review_only; optional on old-peer proposed artifacts, but if
+        // present must be canonical and match assignment.
+        match (meta.status, meta.attempt.as_deref()) {
+            (WorkerProposalStatus::ReviewOnly, Some(att))
+                if is_canonical_attempt(att) && att == assignment.attempt => {}
+            (WorkerProposalStatus::ReviewOnly, _) => {
+                return Err(PrivateArtifactFetchError::Invalid(
+                    "private review_only metadata requires canonical attempt matching trusted assignment"
+                        .to_owned(),
+                ));
+            }
+            (WorkerProposalStatus::Proposed, None) => {}
+            (WorkerProposalStatus::Proposed, Some(att))
+                if is_canonical_attempt(att) && att == assignment.attempt => {}
+            (WorkerProposalStatus::Proposed, Some(_)) => {
+                return Err(PrivateArtifactFetchError::Invalid(
+                    "private proposal metadata attempt does not match trusted assignment"
+                        .to_owned(),
+                ));
+            }
         }
         if meta.proposal_id != artifact_ref {
-            return Err(
+            return Err(PrivateArtifactFetchError::Invalid(
                 "private proposal metadata proposal_id does not match artifact_ref".to_owned(),
-            );
+            ));
         }
         if meta.patch_bytes != patch_bytes.len() {
-            return Err("private proposal patch_bytes does not match actual patch size".to_owned());
+            return Err(PrivateArtifactFetchError::Invalid(
+                "private proposal patch_bytes does not match actual patch size".to_owned(),
+            ));
         }
         let actual_patch_sha = sha256_hex(&patch_bytes);
         if actual_patch_sha != meta.patch_sha256 {
-            return Err("private proposal patch digest does not match metadata".to_owned());
+            return Err(PrivateArtifactFetchError::Invalid(
+                "private proposal patch digest does not match metadata".to_owned(),
+            ));
         }
         let expected_id = sha256_hex(
             format!(
@@ -417,10 +559,10 @@ impl PrivateCandidateArtifactSource for ControllerPrivateProposalStoreSource {
             .as_bytes(),
         );
         if expected_id != artifact_ref {
-            return Err(
+            return Err(PrivateArtifactFetchError::Invalid(
                 "private proposal_id does not match derived sha256(repo\\0base\\0tree\\0patch_sha256)"
                     .to_owned(),
-            );
+            ));
         }
         if meta.repository != assignment.repository
             || meta.base_ref != assignment.base_ref
@@ -428,25 +570,38 @@ impl PrivateCandidateArtifactSource for ControllerPrivateProposalStoreSource {
             || meta.branch != assignment.branch
             || meta.run != assignment.run_id
         {
-            return Err(
+            return Err(PrivateArtifactFetchError::Invalid(
                 "private proposal artifact scope does not match trusted controller assignment"
                     .to_owned(),
-            );
+            ));
         }
-        validate_v2_paths(&meta.paths)
-            .map_err(|err| format!("private proposal artifact paths invalid: {err}"))?;
+        validate_v2_paths(&meta.paths).map_err(|err| {
+            PrivateArtifactFetchError::Invalid(format!(
+                "private proposal artifact paths invalid: {err}"
+            ))
+        })?;
         let allowed_set: BTreeSet<&str> = assignment
             .allowed_paths
             .iter()
             .map(String::as_str)
             .collect();
         if !meta.paths.iter().all(|p| allowed_set.contains(p.as_str())) {
-            return Err(
+            return Err(PrivateArtifactFetchError::Invalid(
                 "private proposal artifact paths exceed trusted assignment allowed_paths"
                     .to_owned(),
-            );
+            ));
         }
-        Ok(patch_bytes)
+        validate_worker_proposal_reviews(meta.status, &meta.paths, &meta.reviews)
+            .map_err(PrivateArtifactFetchError::Invalid)?;
+        Ok(LoadedPrivateProposalArtifact {
+            status: meta.status,
+            attempt: meta.attempt,
+            paths: meta.paths,
+            candidate_tree: meta.candidate_tree,
+            patch_sha256: meta.patch_sha256,
+            patch_bytes,
+            reviews: meta.reviews,
+        })
     }
 }
 
@@ -613,11 +768,12 @@ const MAX_WORKER_PROPOSAL_METADATA_BYTES: usize = 64 * 1024;
 
 /// Bounded metadata returned by an isolated worker after running
 /// `buzz-job-git propose-workflow` inside a fenced `order-up-workflow-proposal`
-/// JSON block. Strictly rejects raw patch fields, credentials, or unknown keys.
+/// JSON block. Strictly rejects raw patch fields, credentials, `attempt`
+/// (private-only), or unknown keys.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerProposeWorkflowMetadata {
-    pub status: String,
+    pub status: WorkerProposalStatus,
     pub proposal_id: String,
     pub repository: String,
     pub base_ref: String,
@@ -632,7 +788,7 @@ pub struct WorkerProposeWorkflowMetadata {
     #[serde(default)]
     pub created_at: Option<u64>,
     #[serde(default)]
-    pub reviews: Vec<serde_json::Value>,
+    pub reviews: Vec<WorkerProposalReviewEntry>,
 }
 
 /// Parses and validates the last fenced `order-up-workflow-proposal` metadata
@@ -667,12 +823,16 @@ pub fn parse_worker_propose_workflow_metadata(
             "worker proposal metadata exceeds bounded cap ({MAX_WORKER_PROPOSAL_METADATA_BYTES} bytes)"
         ));
     }
+    let parsed_val = parse_json_no_duplicate_keys(raw).map_err(|err| {
+        format!("malformed `order-up-workflow-proposal` metadata JSON (or duplicate keys): {err}")
+    })?;
+    if !parsed_val.is_object() {
+        return Err("`order-up-workflow-proposal` metadata JSON must be an object".to_owned());
+    }
     let meta: WorkerProposeWorkflowMetadata = serde_json::from_str(raw)
         .map_err(|err| format!("malformed `order-up-workflow-proposal` metadata JSON: {err}"))?;
-    if meta.status != "proposed" || !meta.draft_only {
-        return Err(
-            "worker proposal metadata must have status=\"proposed\" and draft_only=true".to_owned(),
-        );
+    if !meta.draft_only {
+        return Err("worker proposal metadata must have draft_only=true".to_owned());
     }
     if !is_lower_hex(&meta.proposal_id, 64) {
         return Err("worker proposal_id must be 64 lowercase hex chars".to_owned());
@@ -694,6 +854,7 @@ pub fn parse_worker_propose_workflow_metadata(
     }
     validate_v2_paths(&meta.paths)
         .map_err(|err| format!("worker proposal paths invalid: {err}"))?;
+    validate_worker_proposal_reviews(meta.status, &meta.paths, &meta.reviews)?;
     let expected_id = sha256_hex(
         format!(
             "{}\0{}\0{}\0{}",
@@ -1492,6 +1653,269 @@ impl WorkflowProposalCoordinator {
         self.propose_candidate(target, submission, now).await
     }
 
+    /// Deny-only controller intake for `status = "review_only"` candidates
+    /// (e.g., scoped edits to an existing deployment workflow containing
+    /// `id-token: write`).
+    ///
+    /// Never trusts worker claims: rechecks controller/target opt-in, active
+    /// trusted assignment, sanitized `project`, exact approved path scope,
+    /// full structural YAML validation, and independent publication-policy
+    /// denial before persisting directly in permanent `state = review_only`.
+    /// Fails closed without persisting on any integrity, scope, structural,
+    /// or status mismatch.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn propose_review_only_for_authoritative_run(
+        &self,
+        runner: &dyn CommandRunner,
+        repo: &Path,
+        run: &RunRow,
+        target: &TargetProfile,
+        current_base: &str,
+        input: AuthoritativeProposalInput,
+        reviews: &[WorkerProposalReviewEntry],
+        now: u64,
+    ) -> Result<WorkflowProposalRecord, WorkflowProposalCoordinatorError> {
+        let (developer, owner_pubkey) =
+            self.config
+                .validate_prerequisites(target)
+                .map_err(|reason| WorkflowProposalCoordinatorError::Permission {
+                    proposal_id: None,
+                    reason,
+                })?;
+
+        if run.is_cancelled() {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "cannot record review_only workflow proposal for a cancelled run"
+                    .to_owned(),
+            });
+        }
+        let attempt_str = run.attempt.to_string();
+        let assignment = self
+            .db
+            .read_handle()
+            .get_workflow_proposal_assignment(&run.id, &attempt_str)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+            .ok_or_else(|| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "missing trusted workflow proposal assignment for run/attempt".to_owned(),
+            })?;
+
+        let branch = expected_branch_for_run(&run.id);
+        if !assignment.active || now >= assignment.expires_at {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "trusted workflow proposal assignment is inactive or expired".to_owned(),
+            });
+        }
+        if assignment.target_id != run.target_id
+            || assignment.kitchen_id != input.kitchen_id
+            || assignment.session_id != input.session_id
+            || assignment.agent_pubkey != input.agent_pubkey
+            || assignment.channel_id != input.channel_id
+            || assignment.thread_root != input.thread_root
+            || assignment.repository != target.repository
+            || assignment.base_ref != target.branch
+            || assignment.base != current_base
+            || assignment.branch != branch
+        {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "review_only submission does not match trusted controller assignment"
+                    .to_owned(),
+            });
+        }
+        if !is_lower_hex(&input.agent_pubkey, 64)
+            || input.agent_pubkey == owner_pubkey
+            || input.channel_id.is_nil()
+            || !is_lower_hex(&input.thread_root, 64)
+        {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "invalid agent, channel, or thread binding (self-approval forbidden)"
+                    .to_owned(),
+            });
+        }
+        if validate_v2_paths(&input.paths).is_err() {
+            return Err(WorkflowProposalCoordinatorError::Policy {
+                proposal_id: None,
+                violations: vec![WorkflowPolicyViolation::PathScopeViolation {
+                    path: input.paths.join(", "),
+                    reason:
+                        "paths must be sorted, unique, exact ASCII repo-relative paths with at least one workflow"
+                            .to_owned(),
+                }],
+                summary: "invalid review_only proposal paths".to_owned(),
+            });
+        }
+        let allowed_set: BTreeSet<&str> = assignment
+            .allowed_paths
+            .iter()
+            .map(String::as_str)
+            .collect();
+        if !input.paths.iter().all(|p| allowed_set.contains(p.as_str())) {
+            return Err(WorkflowProposalCoordinatorError::Policy {
+                proposal_id: None,
+                violations: vec![WorkflowPolicyViolation::PathScopeViolation {
+                    path: input.paths.join(", "),
+                    reason: "submitted paths exceed exact owner-approved assignment scope"
+                        .to_owned(),
+                }],
+                summary: "submitted paths exceed assignment scope".to_owned(),
+            });
+        }
+        validate_worker_proposal_reviews(WorkerProposalStatus::ReviewOnly, &input.paths, reviews)
+            .map_err(|reason| WorkflowProposalCoordinatorError::Permission {
+            proposal_id: None,
+            reason,
+        })?;
+
+        let expected_project = order_up_adapters::buzz::sanitize_scope_project(
+            Some(run.target_id.as_str()),
+            &target.repository,
+        );
+        if !assignment.project.is_empty() && assignment.project != expected_project {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "trusted workflow proposal assignment project does not match canonical sanitized scope project"
+                    .to_owned(),
+            });
+        }
+        if input.retained_patch.is_empty() || input.retained_patch.len() > MAX_PATCH_BYTES {
+            return Err(WorkflowProposalCoordinatorError::Policy {
+                proposal_id: None,
+                violations: vec![WorkflowPolicyViolation::CandidateIntegrityMismatch {
+                    reason: "retained patch is empty or exceeds 16 MiB".to_owned(),
+                }],
+                summary: "invalid retained patch size".to_owned(),
+            });
+        }
+        let patch_sha256 = sha256_hex(&input.retained_patch);
+        let expected_denied_paths: Vec<String> = reviews
+            .iter()
+            .filter(|r| !r.passed)
+            .map(|r| r.path.clone())
+            .collect();
+
+        // Require full diff/scope/integrity + structural YAML validation AND
+        // independent confirmation of publication-policy denial BEFORE persisting.
+        let verified_denied = validate_review_only_workflow_candidate_diff(
+            runner,
+            repo,
+            current_base,
+            &input.candidate_tree,
+            &input.paths,
+            &target.workflow_proposals.allowed_ci_test_paths,
+            &input.retained_patch,
+            &patch_sha256,
+            &expected_denied_paths,
+        )
+        .await
+        .map_err(|violations| {
+            let summary = violations
+                .iter()
+                .map(WorkflowPolicyViolation::summary)
+                .collect::<Vec<_>>()
+                .join("; ");
+            WorkflowProposalCoordinatorError::Policy {
+                proposal_id: None,
+                violations,
+                summary,
+            }
+        })?;
+
+        let scope = ScopeIds {
+            kitchen: input.kitchen_id,
+            run: run.id.clone(),
+            session: input.session_id,
+            attempt: attempt_str.clone(),
+            project: if assignment.project.is_empty() {
+                expected_project
+            } else {
+                assignment.project.clone()
+            },
+        };
+        if scope.validate().is_err() || !is_valid_run_id(&scope.run) {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "invalid proposal run/attempt scope".to_owned(),
+            });
+        }
+        let max_lifetime = target
+            .workflow_proposals
+            .effective_max_lifetime_secs()
+            .min(MAX_LIFETIME_SECS);
+        let expires_at = input.expires_at.min(assignment.expires_at);
+        if expires_at <= now || expires_at.saturating_sub(now) > max_lifetime {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: "proposal expiry is expired or exceeds allowed lifetime".to_owned(),
+            });
+        }
+
+        let proposal_id = format!("wfp-{}", Uuid::new_v4().simple());
+        let candidate = WorkflowCandidateRef {
+            candidate_ref: format!("refs/order-up/private/workflow-proposals/{proposal_id}"),
+            candidate_tree: verified_denied.candidate_tree().to_owned(),
+            patch_sha256: verified_denied.patch_sha256().to_owned(),
+        };
+        candidate
+            .validate()
+            .map_err(|e| WorkflowProposalCoordinatorError::Permission {
+                proposal_id: None,
+                reason: e.to_string(),
+            })?;
+
+        let sanitized_summary = format!(
+            "publication_policy_denied (review_only): permanently ineligible for approval or publication on {} workflow path(s); retained exclusively for restricted owner review",
+            verified_denied.denied_workflow_paths().len()
+        );
+        let req = CreateWorkflowProposalRequest {
+            proposal_id: proposal_id.clone(),
+            target_id: run.target_id.clone(),
+            developer: developer.to_owned(),
+            owner_pubkey: owner_pubkey.to_owned(),
+            agent_pubkey: input.agent_pubkey,
+            channel_id: input.channel_id,
+            thread_root: input.thread_root,
+            scope,
+            repository: target.repository.clone(),
+            base_ref: target.branch.clone(),
+            base: verified_denied.base().to_owned(),
+            branch,
+            paths: verified_denied.paths().to_vec(),
+            candidate,
+            retained_patch: input.retained_patch,
+            created_at: now,
+            expires_at,
+        };
+        self.db
+            .create_review_only_workflow_proposal(req, sanitized_summary)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?;
+
+        // Permanently revoke active scopes/assignments for this run so the
+        // review_only disposition cannot be replayed or retried on this attempt.
+        let _ = self
+            .db
+            .revoke_workflow_proposals_for_run(run.id.clone())
+            .await;
+
+        let record = self
+            .db
+            .read_handle()
+            .get_workflow_proposal_metadata(&proposal_id)
+            .await
+            .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?
+            .ok_or_else(|| {
+                WorkflowProposalCoordinatorError::Storage(
+                    "created review_only workflow proposal missing on readback".to_owned(),
+                )
+            })?;
+        Ok(record)
+    }
+
     /// Step 1: Records an isolated worker proposal with a recoverable private
     /// candidate reference, immutable `candidate_tree`, and `patch_sha256`.
     /// Retention grants ZERO permission to publish.
@@ -1668,6 +2092,14 @@ impl WorkflowProposalCoordinator {
         let proposal = bundle.record;
         let retained_patch = bundle.retained_patch;
 
+        if proposal.state.is_permanent_review_only() {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: "review_only workflow proposal is permanently ineligible for verification or publication"
+                    .to_owned(),
+            });
+        }
+
         if now >= proposal.expires_at {
             let reason = "workflow proposal expired before verification".to_owned();
             let _ = self
@@ -1766,6 +2198,27 @@ impl WorkflowProposalCoordinator {
                 proposal_id: Some(proposal_id.to_owned()),
                 reason: "workflow proposal not found".to_owned(),
             })?;
+
+        if proposal.state.is_permanent_review_only() {
+            let reason =
+                "review_only workflow proposal is permanently ineligible for approval or publication"
+                    .to_owned();
+            let _ = self
+                .db
+                .append_workflow_proposal_audit(
+                    proposal_id.to_owned(),
+                    "approval_denied_review_only".to_owned(),
+                    WorkflowProposalActorRole::Owner,
+                    Some(WorkflowProposalFailureKind::Permission),
+                    reason.clone(),
+                    now,
+                )
+                .await;
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason,
+            });
+        }
 
         if proposal.state == WorkflowProposalState::Failed
             && proposal.last_failure_kind == Some(WorkflowProposalFailureKind::Policy)
@@ -1894,6 +2347,14 @@ impl WorkflowProposalCoordinator {
                             reason: "workflow proposal not found".to_owned(),
                         })
                     }
+                    Ok(ConsumeApprovalEventOutcome::Ineligible) => {
+                        Err(WorkflowProposalCoordinatorError::Permission {
+                            proposal_id: Some(pid),
+                            reason:
+                                "workflow proposal is permanently ineligible for owner approval"
+                                    .to_owned(),
+                        })
+                    }
                     Err(e) => Err(WorkflowProposalCoordinatorError::Storage(e.to_string())),
                 }
             })
@@ -1933,6 +2394,14 @@ impl WorkflowProposalCoordinator {
             .await?;
         let proposal = bundle.record;
         let retained_patch = bundle.retained_patch;
+
+        if proposal.state.is_permanent_review_only() {
+            return Err(WorkflowProposalCoordinatorError::Permission {
+                proposal_id: Some(proposal_id.to_owned()),
+                reason: "review_only workflow proposal is permanently ineligible for verification or publication"
+                    .to_owned(),
+            });
+        }
 
         if proposal.state != WorkflowProposalState::Approved {
             return Err(WorkflowProposalCoordinatorError::Permission {

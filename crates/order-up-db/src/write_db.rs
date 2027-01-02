@@ -3799,6 +3799,23 @@ impl OrderUpWriteDb {
         Ok(())
     }
 
+    /// Durably creates a permanently publication-denied `review_only` workflow
+    /// proposal for restricted owner review and sanitized audit only.
+    #[sole_writer::write(conn, _now)]
+    pub async fn create_review_only_workflow_proposal(
+        &self,
+        req: crate::workflow_proposals::CreateWorkflowProposalRequest,
+        sanitized_summary: String,
+    ) -> std::result::Result<(), OrderWriteError> {
+        crate::workflow_proposals::create_review_only_workflow_proposal(
+            conn,
+            &req,
+            &sanitized_summary,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Marks a workflow proposal as independently verified by the verifier role.
     #[sole_writer::write(conn, _now)]
     pub async fn mark_workflow_proposal_verified(

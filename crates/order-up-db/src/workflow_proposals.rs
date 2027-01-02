@@ -57,6 +57,7 @@ pub enum ConsumeApprovalEventOutcome {
     Consumed,
     AlreadyConsumed,
     ProposalNotFound,
+    Ineligible,
 }
 
 /// Persists a new workflow proposal and appends its initial audit entry inside
@@ -129,6 +130,75 @@ pub async fn create_workflow_proposal(
     Ok(())
 }
 
+/// Persists a permanently publication-denied `review_only` workflow proposal
+/// directly in `state = 'review_only'` with `last_failure_kind = 'policy'` and
+/// a sanitized summary. Never enters `'proposed'` or `'verified'` state.
+pub async fn create_review_only_workflow_proposal(
+    conn: &mut SqliteConnection,
+    req: &CreateWorkflowProposalRequest,
+    sanitized_summary: &str,
+) -> Result<()> {
+    let paths_json = serde_json::to_string(&req.paths)
+        .map_err(|e| OrderUpError::InvalidData(format!("encode workflow proposal paths: {e}")))?;
+    let clipped = clip_summary(sanitized_summary);
+    sqlx::query(
+        "INSERT INTO workflow_proposals (
+            proposal_id, target_id, developer, owner_pubkey, agent_pubkey,
+            channel_id, thread_root, kitchen, run_id, session, attempt, project,
+            repository, base_ref, base, branch, paths_json,
+            candidate_ref, candidate_tree, patch_sha256, retained_patch,
+            state, created_at, expires_at, last_failure_kind, last_failure_summary
+         ) VALUES (
+            ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, ?, ?,
+            ?, ?, ?, ?, ?
+         )",
+    )
+    .bind(&req.proposal_id)
+    .bind(&req.target_id)
+    .bind(&req.developer)
+    .bind(&req.owner_pubkey)
+    .bind(&req.agent_pubkey)
+    .bind(req.channel_id.to_string())
+    .bind(&req.thread_root)
+    .bind(&req.scope.kitchen)
+    .bind(&req.scope.run)
+    .bind(&req.scope.session)
+    .bind(&req.scope.attempt)
+    .bind(&req.scope.project)
+    .bind(&req.repository)
+    .bind(&req.base_ref)
+    .bind(&req.base)
+    .bind(&req.branch)
+    .bind(&paths_json)
+    .bind(&req.candidate.candidate_ref)
+    .bind(&req.candidate.candidate_tree)
+    .bind(&req.candidate.patch_sha256)
+    .bind(&req.retained_patch)
+    .bind(WorkflowProposalState::ReviewOnly.as_str())
+    .bind(req.created_at as i64)
+    .bind(req.expires_at as i64)
+    .bind(WorkflowProposalFailureKind::Policy.as_str())
+    .bind(&clipped)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+
+    append_audit_entry(
+        conn,
+        &req.proposal_id,
+        "proposal_review_only_recorded",
+        WorkflowProposalActorRole::Verifier,
+        Some(WorkflowProposalFailureKind::Policy),
+        &clipped,
+        req.created_at,
+    )
+    .await?;
+    Ok(())
+}
+
 /// Marks a proposal as independently verified and appends an audit entry.
 pub async fn mark_workflow_proposal_verified(
     conn: &mut SqliteConnection,
@@ -177,14 +247,24 @@ pub async fn consume_workflow_approval_event(
     expires_at: u64,
     consumed_at: u64,
 ) -> Result<ConsumeApprovalEventOutcome> {
-    let exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workflow_proposals WHERE proposal_id = ?)")
-            .bind(proposal_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|e| OrderUpError::Database(e.to_string()))?;
-    if !exists {
+    let row = sqlx::query(
+        "SELECT state, last_failure_kind FROM workflow_proposals WHERE proposal_id = ?",
+    )
+    .bind(proposal_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    let Some(row) = row else {
         return Ok(ConsumeApprovalEventOutcome::ProposalNotFound);
+    };
+    let state: String = row.get("state");
+    let last_failure_kind: Option<String> = row.get("last_failure_kind");
+    if state == WorkflowProposalState::ReviewOnly.as_str()
+        || state == WorkflowProposalState::Published.as_str()
+        || (state == WorkflowProposalState::Failed.as_str()
+            && last_failure_kind.as_deref() == Some(WorkflowProposalFailureKind::Policy.as_str()))
+    {
+        return Ok(ConsumeApprovalEventOutcome::Ineligible);
     }
 
     let inserted = sqlx::query(
@@ -219,19 +299,26 @@ pub async fn consume_workflow_approval_event(
         return Ok(ConsumeApprovalEventOutcome::AlreadyConsumed);
     }
 
-    sqlx::query(
+    let updated = sqlx::query(
         "UPDATE workflow_proposals
          SET state = ?, approved_event_id = ?, approved_event_json = ?, approved_at = ?
-         WHERE proposal_id = ?",
+         WHERE proposal_id = ?
+           AND state NOT IN (?, ?)",
     )
     .bind(WorkflowProposalState::Approved.as_str())
     .bind(event_id)
     .bind(event_json)
     .bind(consumed_at as i64)
     .bind(proposal_id)
+    .bind(WorkflowProposalState::ReviewOnly.as_str())
+    .bind(WorkflowProposalState::Published.as_str())
     .execute(&mut *conn)
     .await
-    .map_err(|e| OrderUpError::Database(e.to_string()))?;
+    .map_err(|e| OrderUpError::Database(e.to_string()))?
+    .rows_affected();
+    if updated == 0 {
+        return Ok(ConsumeApprovalEventOutcome::Ineligible);
+    }
 
     append_audit_entry(
         conn,
@@ -917,7 +1004,7 @@ pub async fn record_workflow_proposal_failure(
              last_failure_kind = ?,
              last_failure_summary = ?
          WHERE proposal_id = ?
-           AND state != ?",
+           AND state NOT IN (?, ?)",
     )
     .bind(WorkflowProposalState::Failed.as_str())
     .bind(partial_published_head)
@@ -925,6 +1012,7 @@ pub async fn record_workflow_proposal_failure(
     .bind(&clipped)
     .bind(proposal_id)
     .bind(WorkflowProposalState::Published.as_str())
+    .bind(WorkflowProposalState::ReviewOnly.as_str())
     .execute(&mut *conn)
     .await
     .map_err(|e| OrderUpError::Database(e.to_string()))?

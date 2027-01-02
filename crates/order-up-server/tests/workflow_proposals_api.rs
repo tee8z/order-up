@@ -474,6 +474,24 @@ fn build_app_state(
     controller: Arc<Controller>,
     metrics: Arc<ServerMetrics>,
 ) -> AppState {
+    build_app_state_at(
+        tmp_path,
+        projects_path,
+        write_db,
+        controller,
+        metrics,
+        FIXED_NOW_UNIX,
+    )
+}
+
+fn build_app_state_at(
+    tmp_path: &Path,
+    projects_path: PathBuf,
+    write_db: &OrderUpWriteDb,
+    controller: Arc<Controller>,
+    metrics: Arc<ServerMetrics>,
+    now_unix: i64,
+) -> AppState {
     let builder = Arc::new(BuilderConfig {
         home: tmp_path.to_path_buf(),
         policy: tmp_path.join("missing-policy.toml"),
@@ -482,7 +500,7 @@ fn build_app_state(
             memory: HashMap::new(),
         },
         host: None,
-        now: Some(FIXED_NOW_UNIX as f64),
+        now: Some(now_unix as f64),
         allowed_hosts: vec!["127.0.0.1".to_owned()],
         paseo_url: None,
         paseo_cgroup: None,
@@ -506,7 +524,7 @@ fn build_app_state(
         host_alias: None,
         public_url: None,
         fleet: None,
-        fixed_now: Some(OffsetDateTime::from_unix_timestamp(FIXED_NOW_UNIX).unwrap()),
+        fixed_now: Some(OffsetDateTime::from_unix_timestamp(now_unix).unwrap()),
         metrics,
     })
 }
@@ -2278,6 +2296,850 @@ max_approval_lifetime_secs = 3600
         .await
         .unwrap()
         .is_none());
+
+    cancel.cancel();
+}
+
+const SYNTHETIC_OIDC_DEPLOY_WORKFLOW_BASE: &str = r#"name: Deploy Staging
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/staging-deploy
+          aws-region: us-east-1
+      - run: echo "deploy v1"
+"#;
+
+const SYNTHETIC_OIDC_DEPLOY_WORKFLOW_EDITED: &str = r#"name: Deploy Staging
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e0343502
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/staging-deploy
+          aws-region: us-east-1
+      - run: echo "deploy v2"
+"#;
+
+#[allow(clippy::too_many_arguments)]
+fn write_review_only_proposal_store_artifact(
+    root: &Path,
+    run_id: &str,
+    attempt: &str,
+    meta_attempt: Option<&str>,
+    status: &str,
+    repository: &str,
+    base_ref: &str,
+    base: &str,
+    branch: &str,
+    paths: &[&str],
+    candidate_tree: &str,
+    patch_bytes: &[u8],
+    reviews: Value,
+) -> String {
+    let patch_sha256 = sha256_hex(patch_bytes);
+    let proposal_id =
+        sha256_hex(format!("{repository}\0{base}\0{candidate_tree}\0{patch_sha256}").as_bytes());
+    let job_dir = root.join(run_id).join(attempt);
+    std::fs::create_dir_all(&job_dir).unwrap();
+    let mut meta = json!({
+        "status": status,
+        "proposal_id": proposal_id,
+        "repository": repository,
+        "base_ref": base_ref,
+        "base": base,
+        "branch": branch,
+        "run": run_id,
+        "paths": paths,
+        "candidate_tree": candidate_tree,
+        "patch_sha256": patch_sha256,
+        "patch_bytes": patch_bytes.len(),
+        "draft_only": true,
+        "created_at": FIXED_NOW_UNIX,
+        "reviews": reviews,
+    });
+    if let Some(att) = meta_attempt {
+        meta["attempt"] = json!(att);
+    }
+    std::fs::write(job_dir.join(format!("{proposal_id}.patch")), patch_bytes).unwrap();
+    std::fs::write(
+        job_dir.join(format!("{proposal_id}.json")),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+    proposal_id
+}
+
+#[tokio::test]
+async fn review_only_immediate_delayed_restart_private_review_and_tampering_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(repo_dir.join(".github/workflows")).unwrap();
+    git(&repo_dir, &["init", "-b", "main"]);
+    git(&repo_dir, &["config", "user.name", "Test"]);
+    git(&repo_dir, &["config", "user.email", "test@example.com"]);
+    git(&repo_dir, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(
+        repo_dir.join(".order-up.toml"),
+        "version = 2\n\n[stages.unit]\nname = \"Unit tests\"\ntrigger = [\"verification\"]\nargv = [\"true\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo_dir.join(".github/workflows/deploy.yml"),
+        SYNTHETIC_OIDC_DEPLOY_WORKFLOW_BASE,
+    )
+    .unwrap();
+    git(&repo_dir, &["add", "."]);
+    git(
+        &repo_dir,
+        &["commit", "-m", "add existing oidc deploy workflow"],
+    );
+    let base = git(&repo_dir, &["rev-parse", "HEAD"]);
+
+    std::fs::write(
+        repo_dir.join(".github/workflows/deploy.yml"),
+        SYNTHETIC_OIDC_DEPLOY_WORKFLOW_EDITED,
+    )
+    .unwrap();
+    git(&repo_dir, &["add", ".github/workflows/deploy.yml"]);
+    let oidc_tree = git(&repo_dir, &["write-tree"]);
+    let diff_out = Command::new("git")
+        .args(["diff", "--cached", "--binary"])
+        .current_dir(&repo_dir)
+        .output()
+        .unwrap();
+    assert!(diff_out.status.success());
+    let oidc_patch = diff_out.stdout;
+    git(&repo_dir, &["reset", "--hard", "HEAD"]);
+
+    let oidc_sha = sha256_hex(&oidc_patch);
+    let oidc_gk_id =
+        sha256_hex(format!("tee8z/order-up\0{base}\0{oidc_tree}\0{oidc_sha}").as_bytes());
+
+    let (github_url, _gh_state) = spawn_fake_github(base.clone()).await;
+    let (pub_url, pub_state) = spawn_fake_publisher_peer(FakePeerMode::Succeed {
+        head: "a".repeat(40),
+        pr_url: "https://github.com/tee8z/order-up/pull/999".into(),
+        delay_ms: 0,
+    })
+    .await;
+    let manager_token = "direct-sandbox-manager-test-token";
+    let (manager_url, _mgr_state) = spawn_fake_sandbox_manager(manager_token).await;
+    let fake_paseo = Arc::new(FakeProposalPaseo::default());
+
+    let owner_pk = hex::encode(bip340::xonly_pubkey_from_secret(&OWNER_SECRET).unwrap());
+    let agent_pk = hex::encode(bip340::xonly_pubkey_from_secret(&AGENT_SECRET).unwrap());
+    let channel_id = Uuid::from_bytes([0x77; 16]);
+    let thread_root = "e".repeat(64);
+
+    let private_artifact_dir = tmp.path().join("private-proposal-store");
+    std::fs::create_dir_all(&private_artifact_dir).unwrap();
+    let pub_token_file = tmp.path().join("pub.token");
+    std::fs::write(&pub_token_file, PUBLISHER_TOKEN).unwrap();
+    let manager_token_file = tmp.path().join("manager.token");
+    std::fs::write(&manager_token_file, format!("{manager_token}\n")).unwrap();
+    let agents_file = tmp.path().join("buzz-paseo-agents.json");
+    std::fs::write(
+        &agents_file,
+        serde_json::to_vec(&json!([{
+            "id": "bifrost",
+            "label": "Buzz Agent 1",
+            "agent": agent_pk,
+            "channel": channel_id.to_string(),
+            "family": "anthropic",
+            "models": ["buzz"]
+        }]))
+        .unwrap(),
+    )
+    .unwrap();
+    let projects_path = tmp.path().join("projects.toml");
+    std::fs::write(
+        &projects_path,
+        r#"version = 2
+
+[targets.order-up]
+name = "order-up"
+project = "OU"
+repository = "tee8z/order-up"
+branch = "main"
+deployment = "remote"
+
+[targets.order-up.workflow_proposals]
+enabled = true
+max_approval_lifetime_secs = 3600
+"#,
+    )
+    .unwrap();
+
+    let db_path = tmp.path().join("runs.sqlite3");
+    let metrics = Arc::new(ServerMetrics::default());
+    let (write_db, writer) = OrderUpWriteDb::open(&db_path, 64, Some(metrics.clone()))
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let writer_cancel = cancel.clone();
+    tokio::spawn(async move {
+        let _ = writer.run(writer_cancel).await;
+    });
+
+    struct AlwaysReadyVerifier;
+    #[async_trait]
+    impl order_up_adapters::verifier::Verifier for AlwaysReadyVerifier {
+        async fn probe(&self, _probe_name: &str) -> AdapterResult<Option<Value>> {
+            Ok(Some(json!({ "protocol": 2, "stages": true })))
+        }
+        async fn run(
+            &self,
+            _request: &order_up_adapters::verifier::VerifierRequest,
+            _work_dir: &Path,
+            _limits: order_up_adapters::verifier::VerifierLimits,
+            _cancel: CancellationToken,
+        ) -> AdapterResult<order_up_adapters::verifier::VerificationOutcome> {
+            Err(AdapterError::refused(
+                None,
+                "verifier run unused in review_only proposal test",
+            ))
+        }
+    }
+
+    let test_now_unix = write_db.now().unix_timestamp().max(0) as u64;
+
+    let build_controller_and_state = |db: &OrderUpWriteDb, paseo: Arc<FakeProposalPaseo>| {
+        let cfg: ControllerConfig = serde_json::from_value(json!({
+            "state": tmp.path().join("state"),
+            "runtime": "remote",
+            "owner": "tee8z",
+            "projects_file": projects_path,
+            "buzz_agents_file": agents_file,
+            "repositories": {
+                "order-up": repo_dir,
+            },
+            "job_events": {
+                "chat_owner_pubkey": owner_pk,
+                "manager_pubkey": "aa".repeat(32),
+                "relay_url": "wss://relay.example.test",
+                "namespace": "test-ns",
+                "isolated": true,
+                "sandbox_manager_url": manager_url,
+                "sandbox_manager_token_file": manager_token_file,
+                "ingest_url": "http://127.0.0.1:8741/api/v1/job-events"
+            },
+            "workflow_proposals": {
+                "enabled": true,
+                "developer": "tee8z",
+                "enrolled_owner_pubkey": owner_pk,
+                "publisher_url": pub_url,
+                "publisher_token_file": pub_token_file,
+                "private_artifact_dir": private_artifact_dir,
+            }
+        }))
+        .unwrap();
+        let mut deps =
+            support::build_hermetic_controller_deps(cfg, Arc::new(db.clone()), tmp.path());
+        let runner: Arc<dyn order_up_adapters::command::CommandRunner> =
+            Arc::new(order_up_adapters::command::TokioCommandRunner);
+        deps.git = order_up_adapters::git::GitOps::new(runner.clone());
+        deps.runner = runner;
+        deps.paseo = paseo;
+        deps.verifier = Arc::new(AlwaysReadyVerifier);
+        deps.github = Arc::new(
+            HttpGitHubClient::new(HttpGitHubConfig {
+                api_base_url: github_url.clone(),
+                read_only: true,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let controller = Arc::new(Controller::new(deps));
+        let state = build_app_state_at(
+            tmp.path(),
+            projects_path.clone(),
+            db,
+            Arc::clone(&controller),
+            metrics.clone(),
+            test_now_unix as i64,
+        );
+        (controller, state)
+    };
+
+    let (controller, state) = build_controller_and_state(&write_db, fake_paseo.clone());
+    controller.startup_recover().await.unwrap();
+
+    let reviews_json = json!([{
+        "path": ".github/workflows/deploy.yml",
+        "passed": false,
+        "reason": "publication_policy_denied",
+    }]);
+
+    // === PART A: Immediate review_only intake on existing OIDC deployment workflow ===
+    let (status, enq_a) = send(
+        &state,
+        Method::POST,
+        "/api/v1/runs",
+        Some(json!({
+            "target_id": "order-up",
+            "kind": "workflow-proposal",
+            "title": "Immediate OIDC deploy workflow edit",
+            "instructions": "Update echo message in existing deploy.yml.",
+        })),
+        true,
+    )
+    .await;
+    assert!(status == StatusCode::OK || status == StatusCode::CREATED);
+    let run_a = enq_a["run_id"].as_str().unwrap().to_owned();
+    let branch_a = order_up_core::workflow_proposals::expected_branch_for_run(&run_a);
+
+    controller.run_tick(cancel.clone(), true).await.unwrap();
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        "/api/v1/workflow-proposals/scopes",
+        Some(json!({
+            "run_id": run_a,
+            "attempt": 1,
+            "base": base,
+            "allowed_paths": [".github/workflows/deploy.yml"],
+            "expires_at": test_now_unix + 1800,
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/runs/{run_a}/continue"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    controller.run_tick(cancel.clone(), true).await.unwrap();
+
+    let (agent_a, req_a) = fake_paseo.launched.lock().unwrap().last().unwrap().clone();
+    let nonce_a = extract_bind_nonce_from_prompt(&req_a.prompt);
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        "/api/v1/job-events/bind-thread",
+        Some(json!({
+            "nonce": nonce_a,
+            "agent": agent_pk,
+            "channel_id": channel_id.to_string(),
+            "thread_root": thread_root,
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Private ProposalStore files are ALREADY present before worker finishes (immediate intake).
+    let written_a = write_review_only_proposal_store_artifact(
+        &private_artifact_dir,
+        &run_a,
+        "1",
+        Some("1"),
+        "review_only",
+        "tee8z/order-up",
+        "main",
+        &base,
+        &branch_a,
+        &[".github/workflows/deploy.yml"],
+        &oidc_tree,
+        &oidc_patch,
+        reviews_json.clone(),
+    );
+    assert_eq!(written_a, oidc_gk_id);
+
+    let worker_meta_a = json!({
+        "status": "review_only",
+        "proposal_id": oidc_gk_id,
+        "repository": "tee8z/order-up",
+        "base_ref": "main",
+        "base": base,
+        "branch": branch_a,
+        "run": run_a,
+        "paths": [".github/workflows/deploy.yml"],
+        "candidate_tree": oidc_tree,
+        "patch_sha256": oidc_sha,
+        "patch_bytes": oidc_patch.len(),
+        "draft_only": true,
+        "created_at": FIXED_NOW_UNIX,
+        "reviews": reviews_json,
+    });
+    fake_paseo.logs_by_agent.lock().unwrap().insert(
+        agent_a,
+        vec![json!({
+            "type": "assistant_message",
+            "text": format!(
+                "Private review only.\n```order-up-workflow-proposal\n{}\n```",
+                serde_json::to_string(&worker_meta_a).unwrap()
+            ),
+        })],
+    );
+    fake_paseo
+        .status_by_agent
+        .lock()
+        .unwrap()
+        .insert(agent_a, "idle".to_owned());
+
+    controller.run_tick(cancel.clone(), true).await.unwrap();
+    let pending_a = write_db
+        .read_handle()
+        .get_pending_workflow_proposal_delivery(&run_a, "1")
+        .await
+        .unwrap()
+        .expect("pending delivery must be recorded");
+    assert_eq!(pending_a.status, "review_only");
+    let pid_a = pending_a
+        .controller_proposal_id
+        .clone()
+        .expect("controller proposal id must be set");
+
+    // Observer GET exposes sanitized metadata only (no patch bytes, no raw findings).
+    let (status, _, obs_a) = send_full(
+        &state,
+        Method::GET,
+        &format!("/api/v1/workflow-proposals/{pid_a}"),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let detail_a: WorkflowProposalDetailResponse = serde_json::from_value(obs_a.clone()).unwrap();
+    assert_eq!(detail_a.proposal.state, WorkflowProposalState::ReviewOnly);
+    assert!(!obs_a.to_string().contains("patch_utf8"));
+    assert!(!obs_a.to_string().contains("deploy v2"));
+
+    // Owner-authenticated GET/HEAD `/review` recovers exact patch with `Cache-Control: no-store`.
+    let review_uri_a = format!("/api/v1/workflow-proposals/{pid_a}/review");
+    let (status, _, _) = send_full(&state, Method::GET, &review_uri_a, None, false).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = send_full(&state, Method::HEAD, &review_uri_a, None, false).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, headers_a, rev_a_json) =
+        send_full(&state, Method::GET, &review_uri_a, None, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers_a
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let rev_a: WorkflowProposalOwnerReviewResponse = serde_json::from_value(rev_a_json).unwrap();
+    assert_eq!(rev_a.proposal.state, WorkflowProposalState::ReviewOnly);
+    assert_eq!(rev_a.patch_sha256, oidc_sha);
+    assert_eq!(rev_a.patch_bytes, oidc_patch.len());
+    assert!(rev_a.patch_utf8.contains("deploy v2"));
+
+    let (status, head_headers_a, _) =
+        send_full(&state, Method::HEAD, &review_uri_a, None, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        head_headers_a
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+
+    // Permanently ineligible: even a valid owner-signed kind 24212 approval fails closed!
+    let valid_sig_a = sign_v2_event_with_secret(
+        &OWNER_SECRET,
+        &SignedWorkflowDraftPayloadV2 {
+            version: VERSION_V2,
+            purpose: PURPOSE_V2.into(),
+            developer: "tee8z".into(),
+            owner: owner_pk.clone(),
+            agent: agent_pk.clone(),
+            channel_id,
+            thread_root: thread_root.clone(),
+            scope: ScopeIds {
+                kitchen: "test-kitchen".into(),
+                run: run_a.clone(),
+                session: "sess".into(),
+                attempt: "1".into(),
+                project: "order-up".into(),
+            },
+            repository: "tee8z/order-up".into(),
+            base_ref: "main".into(),
+            base: base.clone(),
+            paths: vec![".github/workflows/deploy.yml".into()],
+            candidate_tree: oidc_tree.clone(),
+            patch_sha256: oidc_sha.clone(),
+            branch: branch_a.clone(),
+            expires: test_now_unix + 1200,
+            draft_only: true,
+            merge_mode: MERGE_MODE.into(),
+        },
+        test_now_unix + 5,
+        &[0x33; 32],
+    )
+    .unwrap();
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/{pid_a}/approve"),
+        Some(json!({ "event": valid_sig_a })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/{pid_a}/handoff"),
+        Some(json!({
+            "commit_message": "ci: deploy",
+            "pr_title": "ci: deploy",
+            "pr_body": "body",
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(pub_state.received.lock().unwrap().is_empty());
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/{pid_a}/reconcile"),
+        Some(json!({})),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/runs/{run_a}/continue"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // === PART B: Delayed review_only intake across simulated controller restart + replay ===
+    let (status, enq_b) = send(
+        &state,
+        Method::POST,
+        "/api/v1/runs",
+        Some(json!({
+            "target_id": "order-up",
+            "kind": "workflow-proposal",
+            "title": "Delayed OIDC deploy workflow edit across restart",
+            "instructions": "Update echo message in existing deploy.yml.",
+        })),
+        true,
+    )
+    .await;
+    assert!(status == StatusCode::OK || status == StatusCode::CREATED);
+    let run_b = enq_b["run_id"].as_str().unwrap().to_owned();
+    let branch_b = order_up_core::workflow_proposals::expected_branch_for_run(&run_b);
+
+    controller.run_tick(cancel.clone(), true).await.unwrap();
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        "/api/v1/workflow-proposals/scopes",
+        Some(json!({
+            "run_id": run_b,
+            "attempt": 1,
+            "base": base,
+            "allowed_paths": [".github/workflows/deploy.yml"],
+            "expires_at": test_now_unix + 1800,
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/runs/{run_b}/continue"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    controller.run_tick(cancel.clone(), true).await.unwrap();
+
+    let (agent_b, req_b) = fake_paseo.launched.lock().unwrap().last().unwrap().clone();
+    let nonce_b = extract_bind_nonce_from_prompt(&req_b.prompt);
+    let (status, _) = send(
+        &state,
+        Method::POST,
+        "/api/v1/job-events/bind-thread",
+        Some(json!({
+            "nonce": nonce_b,
+            "agent": agent_pk,
+            "channel_id": channel_id.to_string(),
+            "thread_root": thread_root,
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Worker completes BEFORE private files arrive.
+    let worker_meta_b = json!({
+        "status": "review_only",
+        "proposal_id": oidc_gk_id,
+        "repository": "tee8z/order-up",
+        "base_ref": "main",
+        "base": base,
+        "branch": branch_b,
+        "run": run_b,
+        "paths": [".github/workflows/deploy.yml"],
+        "candidate_tree": oidc_tree,
+        "patch_sha256": oidc_sha,
+        "patch_bytes": oidc_patch.len(),
+        "draft_only": true,
+        "created_at": FIXED_NOW_UNIX,
+        "reviews": reviews_json,
+    });
+    fake_paseo.logs_by_agent.lock().unwrap().insert(
+        agent_b,
+        vec![json!({
+            "type": "assistant_message",
+            "text": format!(
+                "Private review only.\n```order-up-workflow-proposal\n{}\n```",
+                serde_json::to_string(&worker_meta_b).unwrap()
+            ),
+        })],
+    );
+    fake_paseo
+        .status_by_agent
+        .lock()
+        .unwrap()
+        .insert(agent_b, "idle".to_owned());
+
+    controller.run_tick(cancel.clone(), true).await.unwrap();
+    let pending_b = write_db
+        .read_handle()
+        .get_pending_workflow_proposal_delivery(&run_b, "1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending_b.status, "awaiting_delivery_review_only");
+
+    // Simulate controller restart with brand-new Controller & AppState on the same SQLite DB.
+    drop(controller);
+    drop(state);
+    let (_restarted_controller, restarted_state) =
+        build_controller_and_state(&write_db, fake_paseo.clone());
+    _restarted_controller.startup_recover().await.unwrap();
+
+    // Ingest before files arrive returns 403 WITHOUT failing the pending delivery.
+    let (status, _) = send(
+        &restarted_state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/runs/{run_b}/ingest"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        write_db
+            .read_handle()
+            .get_pending_workflow_proposal_delivery(&run_b, "1")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "awaiting_delivery_review_only"
+    );
+
+    // Deliver private files with canonical attempt "1" and ingest on restarted controller.
+    let written_b = write_review_only_proposal_store_artifact(
+        &private_artifact_dir,
+        &run_b,
+        "1",
+        Some("1"),
+        "review_only",
+        "tee8z/order-up",
+        "main",
+        &base,
+        &branch_b,
+        &[".github/workflows/deploy.yml"],
+        &oidc_tree,
+        &oidc_patch,
+        reviews_json.clone(),
+    );
+    assert_eq!(written_b, oidc_gk_id);
+
+    let (status, ingested_b_json) = send(
+        &restarted_state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/runs/{run_b}/ingest"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "ingested_b={ingested_b_json}");
+    let ingested_b: WorkflowProposalMetadata = serde_json::from_value(ingested_b_json).unwrap();
+    assert_eq!(ingested_b.state, WorkflowProposalState::ReviewOnly);
+
+    // Re-ingest replay returns the exact same permanent review_only proposal idempotently.
+    let (status, replay_b_json) = send(
+        &restarted_state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/runs/{run_b}/ingest"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let replay_b: WorkflowProposalMetadata = serde_json::from_value(replay_b_json).unwrap();
+    assert_eq!(replay_b.proposal_id, ingested_b.proposal_id);
+    assert_eq!(replay_b.state, WorkflowProposalState::ReviewOnly);
+
+    // === PART C: Tampering (status mismatch between completion JSON and private store) fails closed ===
+    let (status, enq_c) = send(
+        &restarted_state,
+        Method::POST,
+        "/api/v1/runs",
+        Some(json!({
+            "target_id": "order-up",
+            "kind": "workflow-proposal",
+            "title": "Tampered status mismatch test",
+            "instructions": "Must fail closed when worker says proposed and store says review_only.",
+        })),
+        true,
+    )
+    .await;
+    assert!(status == StatusCode::OK || status == StatusCode::CREATED);
+    let run_c = enq_c["run_id"].as_str().unwrap().to_owned();
+    let branch_c = order_up_core::workflow_proposals::expected_branch_for_run(&run_c);
+    _restarted_controller
+        .run_tick(cancel.clone(), true)
+        .await
+        .unwrap();
+    let (status, _) = send(
+        &restarted_state,
+        Method::POST,
+        "/api/v1/workflow-proposals/scopes",
+        Some(json!({
+            "run_id": run_c,
+            "attempt": 1,
+            "base": base,
+            "allowed_paths": [".github/workflows/deploy.yml"],
+            "expires_at": test_now_unix + 1800,
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = send(
+        &restarted_state,
+        Method::POST,
+        &format!("/api/v1/workflow-proposals/runs/{run_c}/continue"),
+        None,
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    _restarted_controller
+        .run_tick(cancel.clone(), true)
+        .await
+        .unwrap();
+    let (agent_c, req_c) = fake_paseo.launched.lock().unwrap().last().unwrap().clone();
+    let nonce_c = extract_bind_nonce_from_prompt(&req_c.prompt);
+    let (status, _) = send(
+        &restarted_state,
+        Method::POST,
+        "/api/v1/job-events/bind-thread",
+        Some(json!({
+            "nonce": nonce_c,
+            "agent": agent_pk,
+            "channel_id": channel_id.to_string(),
+            "thread_root": thread_root,
+        })),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Private store says review_only, while worker completion JSON claims proposed -> mismatch!
+    write_review_only_proposal_store_artifact(
+        &private_artifact_dir,
+        &run_c,
+        "1",
+        Some("1"),
+        "review_only",
+        "tee8z/order-up",
+        "main",
+        &base,
+        &branch_c,
+        &[".github/workflows/deploy.yml"],
+        &oidc_tree,
+        &oidc_patch,
+        reviews_json,
+    );
+    let tampered_worker_meta_c = json!({
+        "status": "proposed",
+        "proposal_id": oidc_gk_id,
+        "repository": "tee8z/order-up",
+        "base_ref": "main",
+        "base": base,
+        "branch": branch_c,
+        "run": run_c,
+        "paths": [".github/workflows/deploy.yml"],
+        "candidate_tree": oidc_tree,
+        "patch_sha256": oidc_sha,
+        "patch_bytes": oidc_patch.len(),
+        "draft_only": true,
+        "created_at": FIXED_NOW_UNIX,
+        "reviews": [],
+    });
+    fake_paseo.logs_by_agent.lock().unwrap().insert(
+        agent_c,
+        vec![json!({
+            "type": "assistant_message",
+            "text": format!(
+                "Claimed proposed.\n```order-up-workflow-proposal\n{}\n```",
+                serde_json::to_string(&tampered_worker_meta_c).unwrap()
+            ),
+        })],
+    );
+    fake_paseo
+        .status_by_agent
+        .lock()
+        .unwrap()
+        .insert(agent_c, "idle".to_owned());
+    _restarted_controller
+        .run_tick(cancel.clone(), true)
+        .await
+        .unwrap();
+    let pending_c = write_db
+        .read_handle()
+        .get_pending_workflow_proposal_delivery(&run_c, "1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending_c.status, "failed");
+    assert!(pending_c.controller_proposal_id.is_none());
 
     cancel.cancel();
 }

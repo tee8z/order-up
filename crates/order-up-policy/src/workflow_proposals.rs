@@ -151,6 +151,39 @@ pub enum WorkflowPolicyViolation {
 }
 
 impl WorkflowPolicyViolation {
+    /// Returns true if this violation is a publication-policy denial on a
+    /// structurally valid, properly scoped, integrity-verified candidate
+    /// (as opposed to an integrity, path-scope, mode, or malformed-YAML failure).
+    pub const fn is_publication_policy_denial(&self) -> bool {
+        matches!(
+            self,
+            Self::UnsafeTrigger { .. }
+                | Self::CloudIdentity { .. }
+                | Self::UnsafeRunner { .. }
+                | Self::UnpinnedOrPrivilegedAction { .. }
+                | Self::ReusableWorkflow { .. }
+                | Self::DeploymentEnvironment { .. }
+                | Self::UnsafePermissions { .. }
+                | Self::SecretOrInjection { .. }
+        )
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::MalformedWorkflow { path, .. }
+            | Self::UnsafeTrigger { path, .. }
+            | Self::CloudIdentity { path, .. }
+            | Self::UnsafeRunner { path, .. }
+            | Self::UnpinnedOrPrivilegedAction { path, .. }
+            | Self::ReusableWorkflow { path, .. }
+            | Self::DeploymentEnvironment { path, .. }
+            | Self::UnsafePermissions { path, .. }
+            | Self::SecretOrInjection { path, .. }
+            | Self::PathScopeViolation { path, .. } => Some(path.as_str()),
+            Self::CandidateIntegrityMismatch { .. } => None,
+        }
+    }
+
     pub fn summary(&self) -> String {
         match self {
             Self::MalformedWorkflow { path, reason } => {
@@ -224,6 +257,111 @@ impl VerifiedWorkflowCandidate {
 
     pub fn workflow_paths(&self) -> &[String] {
         &self.workflow_paths
+    }
+}
+
+/// Linear non-`Clone` proof issued exclusively by [`validate_review_only_workflow_candidate_diff`]
+/// after complete diff validation, path scope verification, and full structural YAML
+/// validation ALL pass, AND independent policy review confirms publication-policy
+/// denial matching `expected_denied_paths`. Permanently ineligible for publication;
+/// eligible solely for restricted owner review.
+#[derive(Debug)]
+pub struct VerifiedReviewOnlyWorkflowCandidate {
+    base: String,
+    candidate_tree: String,
+    patch_sha256: String,
+    paths: Vec<String>,
+    denied_workflow_paths: Vec<String>,
+}
+
+impl VerifiedReviewOnlyWorkflowCandidate {
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    pub fn candidate_tree(&self) -> &str {
+        &self.candidate_tree
+    }
+
+    pub fn patch_sha256(&self) -> &str {
+        &self.patch_sha256
+    }
+
+    pub fn paths(&self) -> &[String] {
+        &self.paths
+    }
+
+    pub fn denied_workflow_paths(&self) -> &[String] {
+        &self.denied_workflow_paths
+    }
+}
+
+/// Independent complete diff validation, full structural YAML validation, and
+/// publication-policy review for a deny-only `status = "review_only"` candidate.
+///
+/// Fails closed if:
+/// - Any integrity, patch-apply, tree, path-scope, mode, case-collision, or
+///   structural YAML (`MalformedWorkflow`) violation occurs.
+/// - Independent policy review unexpectedly passes with zero policy violations
+///   (status mismatch; never upgrades `review_only` to publishable).
+/// - The set of independently policy-denied workflow paths does not match
+///   `expected_denied_paths` from private metadata.
+#[allow(clippy::too_many_arguments)]
+pub async fn validate_review_only_workflow_candidate_diff(
+    runner: &dyn CommandRunner,
+    repo: &Path,
+    base: &str,
+    candidate_tree: &str,
+    expected_paths: &[String],
+    allowed_ci_test_paths: &[String],
+    retained_patch: &[u8],
+    expected_patch_sha256: &str,
+    expected_denied_paths: &[String],
+) -> Result<VerifiedReviewOnlyWorkflowCandidate, Vec<WorkflowPolicyViolation>> {
+    match validate_workflow_candidate_diff(
+        runner,
+        repo,
+        base,
+        candidate_tree,
+        expected_paths,
+        allowed_ci_test_paths,
+        retained_patch,
+        expected_patch_sha256,
+    )
+    .await
+    {
+        Ok(_) => Err(vec![WorkflowPolicyViolation::CandidateIntegrityMismatch {
+            reason: "review_only candidate passed independent publication policy review (status mismatch; fail closed)"
+                .to_owned(),
+        }]),
+        Err(violations) => {
+            if violations.is_empty()
+                || violations
+                    .iter()
+                    .any(|v| !v.is_publication_policy_denial())
+            {
+                return Err(violations);
+            }
+            let denied_set: BTreeSet<String> = violations
+                .iter()
+                .filter_map(|v| v.path().map(ToOwned::to_owned))
+                .collect();
+            let expected_set: BTreeSet<String> =
+                expected_denied_paths.iter().cloned().collect();
+            if denied_set.is_empty() || denied_set != expected_set {
+                return Err(vec![WorkflowPolicyViolation::CandidateIntegrityMismatch {
+                    reason: "review_only denied workflow paths did not match independent policy review"
+                        .to_owned(),
+                }]);
+            }
+            Ok(VerifiedReviewOnlyWorkflowCandidate {
+                base: base.to_owned(),
+                candidate_tree: candidate_tree.to_owned(),
+                patch_sha256: expected_patch_sha256.to_owned(),
+                paths: expected_paths.to_vec(),
+                denied_workflow_paths: denied_set.into_iter().collect(),
+            })
+        }
     }
 }
 

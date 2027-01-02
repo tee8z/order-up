@@ -1543,7 +1543,10 @@ impl Controller {
                 ),
             })?;
 
-        let retained_patch = match (req.artifact_ref.as_deref(), req.patch_hex.as_deref()) {
+        let (retained_patch, review_only_reviews) = match (
+            req.artifact_ref.as_deref(),
+            req.patch_hex.as_deref(),
+        ) {
             (Some(artifact_ref), None) => {
                 let source = self.workflow_artifact_source.as_ref().ok_or_else(|| {
                     WorkflowProposalCoordinatorError::Permission {
@@ -1564,20 +1567,34 @@ impl Controller {
                         reason: "missing trusted workflow proposal assignment for artifact intake"
                             .to_owned(),
                     })?;
-                source
-                    .fetch_private_patch(&assignment, artifact_ref)
+                let artifact = source
+                    .fetch_private_artifact(&assignment, artifact_ref)
                     .await
                     .map_err(|reason| WorkflowProposalCoordinatorError::Permission {
                         proposal_id: None,
                         reason: format!("private candidate artifact intake failed: {reason}"),
-                    })?
-            }
-            (None, Some(patch_hex)) => hex::decode(patch_hex.trim()).map_err(|_| {
-                WorkflowProposalCoordinatorError::Permission {
-                    proposal_id: None,
-                    reason: "proposal patch_hex is not valid hex".to_owned(),
+                    })?;
+                if artifact.paths != req.paths || artifact.candidate_tree != req.candidate_tree {
+                    return Err(WorkflowProposalCoordinatorError::Permission {
+                            proposal_id: None,
+                            reason: "private candidate artifact paths or candidate_tree did not match submission"
+                                .to_owned(),
+                        });
                 }
-            })?,
+                let reviews = (artifact.status
+                    == order_up_core::workflow_proposals::WorkerProposalStatus::ReviewOnly)
+                    .then_some(artifact.reviews);
+                (artifact.patch_bytes, reviews)
+            }
+            (None, Some(patch_hex)) => (
+                hex::decode(patch_hex.trim()).map_err(|_| {
+                    WorkflowProposalCoordinatorError::Permission {
+                        proposal_id: None,
+                        reason: "proposal patch_hex is not valid hex".to_owned(),
+                    }
+                })?,
+                None,
+            ),
             _ => {
                 return Err(WorkflowProposalCoordinatorError::Permission {
                     proposal_id: None,
@@ -1587,34 +1604,45 @@ impl Controller {
         };
 
         let coordinator = self.workflow_proposal_coordinator();
-        let proposal = coordinator
-            .propose_for_authoritative_run(
-                &run,
-                target,
-                current_base,
-                AuthoritativeProposalInput {
-                    kitchen_id: req.kitchen_id,
-                    session_id: req.session_id,
-                    agent_pubkey: req.agent_pubkey,
-                    channel_id: req.channel_id,
-                    thread_root: req.thread_root,
-                    paths: req.paths,
-                    candidate_tree: req.candidate_tree,
-                    retained_patch,
-                    expires_at: req.expires_at,
-                },
-                now,
-            )
-            .await?;
-        let _verified = coordinator
-            .verify_proposal(
-                self.deps.runner.as_ref(),
-                &repo_path,
-                target,
-                &proposal.proposal_id,
-                now,
-            )
-            .await?;
+        let input = AuthoritativeProposalInput {
+            kitchen_id: req.kitchen_id,
+            session_id: req.session_id,
+            agent_pubkey: req.agent_pubkey,
+            channel_id: req.channel_id,
+            thread_root: req.thread_root,
+            paths: req.paths,
+            candidate_tree: req.candidate_tree,
+            retained_patch,
+            expires_at: req.expires_at,
+        };
+        let proposal = if let Some(reviews) = review_only_reviews {
+            coordinator
+                .propose_review_only_for_authoritative_run(
+                    self.deps.runner.as_ref(),
+                    &repo_path,
+                    &run,
+                    target,
+                    current_base,
+                    input,
+                    &reviews,
+                    now,
+                )
+                .await?
+        } else {
+            let proposal = coordinator
+                .propose_for_authoritative_run(&run, target, current_base, input, now)
+                .await?;
+            let _verified = coordinator
+                .verify_proposal(
+                    self.deps.runner.as_ref(),
+                    &repo_path,
+                    target,
+                    &proposal.proposal_id,
+                    now,
+                )
+                .await?;
+            proposal
+        };
         coordinator
             .observer()
             .get_proposal(&proposal.proposal_id)
@@ -1690,9 +1718,9 @@ impl Controller {
         crate::workflow_proposals::WorkflowProposalCoordinatorError,
     > {
         use crate::workflow_proposals::{
-            AuthoritativeProposalInput, WorkflowProposalCoordinatorError,
+            AuthoritativeProposalInput, PrivateArtifactFetchError, WorkflowProposalCoordinatorError,
         };
-        use order_up_core::workflow_proposals::sha256_hex;
+        use order_up_core::workflow_proposals::{sha256_hex, WorkerProposalStatus};
 
         let run = self
             .deps
@@ -1726,7 +1754,7 @@ impl Controller {
                     run.id, run.attempt
                 ),
             })?;
-        if pending.status == "ready_for_review" {
+        if pending.status == "ready_for_review" || pending.status == "review_only" {
             if let Some(ref pid) = pending.controller_proposal_id {
                 if let Some(meta) = self
                     .workflow_proposal_coordinator()
@@ -1738,15 +1766,15 @@ impl Controller {
                 }
             }
         }
-        if pending.status != "awaiting_delivery" {
+        let Some(expected_status) = pending.expected_worker_status() else {
             return Err(WorkflowProposalCoordinatorError::Permission {
                 proposal_id: pending.controller_proposal_id.clone(),
                 reason: format!(
-                    "pending workflow proposal delivery is in state `{}` (expected `awaiting_delivery`)",
+                    "pending workflow proposal delivery is in state `{}` (expected `awaiting_delivery` or `awaiting_delivery_review_only`)",
                     pending.status
                 ),
             });
-        }
+        };
 
         let registry = self.deps.config.load_registry();
         let target = registry.targets.get(&run.target_id).ok_or_else(|| {
@@ -1815,19 +1843,42 @@ impl Controller {
                 reason: "controller-private ProposalStore artifact source is disabled".to_owned(),
             }
         })?;
-        let retained_patch = source
-            .fetch_private_patch(&assignment, &pending.gk_proposal_id)
+        let artifact = match source
+            .fetch_private_artifact(&assignment, &pending.gk_proposal_id)
             .await
-            .map_err(|reason| WorkflowProposalCoordinatorError::Permission {
-                proposal_id: None,
-                reason: format!("private ProposalStore artifact not yet available: {reason}"),
-            })?;
-        if retained_patch.len() as u64 != pending.patch_bytes
-            || sha256_hex(&retained_patch) != pending.patch_sha256
+        {
+            Ok(artifact) => artifact,
+            Err(PrivateArtifactFetchError::NotAvailable(reason)) => {
+                return Err(WorkflowProposalCoordinatorError::Permission {
+                    proposal_id: None,
+                    reason: format!("private ProposalStore artifact not yet available: {reason}"),
+                });
+            }
+            Err(PrivateArtifactFetchError::Invalid(reason)) => {
+                pending.status = "failed".to_owned();
+                pending.last_error = Some(reason.clone());
+                pending.updated_at = now;
+                let _ = self
+                    .deps
+                    .db
+                    .upsert_pending_workflow_proposal_delivery(pending)
+                    .await;
+                return Err(WorkflowProposalCoordinatorError::Permission {
+                    proposal_id: None,
+                    reason: format!("private ProposalStore artifact rejected: {reason}"),
+                });
+            }
+        };
+        if artifact.status != expected_status
+            || artifact.paths != pending.paths
+            || artifact.candidate_tree != pending.candidate_tree
+            || artifact.patch_sha256 != pending.patch_sha256
+            || artifact.patch_bytes.len() as u64 != pending.patch_bytes
+            || sha256_hex(&artifact.patch_bytes) != pending.patch_sha256
         {
             pending.status = "failed".to_owned();
             pending.last_error = Some(
-                "private ProposalStore patch digest or size did not match worker metadata"
+                "private ProposalStore status, paths, tree, or patch digest did not match worker metadata"
                     .to_owned(),
             );
             pending.updated_at = now;
@@ -1838,30 +1889,95 @@ impl Controller {
                 .await;
             return Err(WorkflowProposalCoordinatorError::Permission {
                 proposal_id: None,
-                reason: "private ProposalStore patch digest or size did not match worker metadata"
-                    .to_owned(),
+                reason:
+                    "private ProposalStore status, paths, tree, or patch digest did not match worker metadata"
+                        .to_owned(),
             });
         }
 
         let coordinator = self.workflow_proposal_coordinator();
+        let input = AuthoritativeProposalInput {
+            kitchen_id: assignment.kitchen_id.clone(),
+            session_id: assignment.session_id.clone(),
+            agent_pubkey: assignment.agent_pubkey.clone(),
+            channel_id: assignment.channel_id,
+            thread_root: assignment.thread_root.clone(),
+            paths: pending.paths.clone(),
+            candidate_tree: pending.candidate_tree.clone(),
+            retained_patch: artifact.patch_bytes,
+            expires_at: assignment.expires_at,
+        };
+
+        if expected_status == WorkerProposalStatus::ReviewOnly {
+            let proposal = match coordinator
+                .propose_review_only_for_authoritative_run(
+                    self.deps.runner.as_ref(),
+                    &repo_path,
+                    &run,
+                    target,
+                    current_base,
+                    input,
+                    &artifact.reviews,
+                    now,
+                )
+                .await
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    pending.status = "failed".to_owned();
+                    pending.last_error = Some(err.to_string());
+                    pending.updated_at = now;
+                    let _ = self
+                        .deps
+                        .db
+                        .upsert_pending_workflow_proposal_delivery(pending)
+                        .await;
+                    return Err(err);
+                }
+            };
+
+            pending.status = "review_only".to_owned();
+            pending.controller_proposal_id = Some(proposal.proposal_id.clone());
+            pending.last_error = None;
+            pending.updated_at = now;
+            self.deps
+                .db
+                .upsert_pending_workflow_proposal_delivery(pending)
+                .await
+                .map_err(|e| WorkflowProposalCoordinatorError::Storage(e.to_string()))?;
+
+            let _ = self
+                .deps
+                .db
+                .record_run_event(order_up_db::RecordRunEventRequest {
+                    run_id: run.id.clone(),
+                    stage: "needs_you".to_owned(),
+                    summary: format!(
+                        "Workflow proposal `{pid}` permanently denied for publication after private delivery (`review_only`, `publication_policy_denied`; ineligible for approval or publication) and retained for restricted owner review only. candidate_tree=`{tree}`, patch_sha256=`{sha}`, paths=`{paths}`. Inspect privately at GET /api/v1/workflow-proposals/{pid}/review.",
+                        pid = proposal.proposal_id,
+                        tree = proposal.candidate.candidate_tree,
+                        sha = proposal.candidate.patch_sha256,
+                        paths = proposal.paths.join(", "),
+                    ),
+                    stamp: None,
+                    notice: Some("workflow_proposal_review_only".to_owned()),
+                    emit_outbox: true,
+                })
+                .await;
+
+            return coordinator
+                .observer()
+                .get_proposal(&proposal.proposal_id)
+                .await?
+                .ok_or_else(|| {
+                    WorkflowProposalCoordinatorError::Storage(
+                        "review_only workflow proposal missing on readback".to_owned(),
+                    )
+                });
+        }
+
         let proposal = coordinator
-            .propose_for_authoritative_run(
-                &run,
-                target,
-                current_base,
-                AuthoritativeProposalInput {
-                    kitchen_id: assignment.kitchen_id.clone(),
-                    session_id: assignment.session_id.clone(),
-                    agent_pubkey: assignment.agent_pubkey.clone(),
-                    channel_id: assignment.channel_id,
-                    thread_root: assignment.thread_root.clone(),
-                    paths: pending.paths.clone(),
-                    candidate_tree: pending.candidate_tree.clone(),
-                    retained_patch,
-                    expires_at: assignment.expires_at,
-                },
-                now,
-            )
+            .propose_for_authoritative_run(&run, target, current_base, input, now)
             .await?;
         let verify_res = coordinator
             .verify_proposal(
