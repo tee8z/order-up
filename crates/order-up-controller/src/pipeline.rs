@@ -6113,24 +6113,49 @@ Run the required tests, inspect the changes and stage only intended files. Use `
         // Another attempt cannot grant access, so a denial is never retried.
         let denied = failure == Some(CoderFailureCategory::PublicationUnavailable);
         // A failed container can surface as an errored thread before the next poll.
-        if status == "error" && self.is_remote_runtime() && !denied {
+        let remote_sandbox = if status == "error" && self.is_remote_runtime() && !denied {
             if let Some(control) = &self.sandbox_control {
-                if let Ok(Some(sb)) = control.checkpoint_status(&session.session).await {
-                    if sb.failed_before_work() {
-                        self.ingest_coder_attempt_events(run, agent_id, true).await;
-                        self.db
-                            .record_run_event(RecordRunEventRequest {
-                                run_id: run.id.clone(),
-                                stage: "needs_you".into(),
-                                summary: "Remote sandbox setup failed before coding.".into(),
-                                stamp: None,
-                                notice: Some("setup_failed".into()),
-                                emit_outbox: true,
-                            })
-                            .await?;
-                        return Ok(());
-                    }
+                control
+                    .checkpoint_status(&session.session)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(ref sb) = remote_sandbox {
+            if sb.failed_before_work_for_session(&session.session) {
+                self.ingest_coder_attempt_events(run, agent_id, true).await;
+                if let Some(diag_event) =
+                    sandbox_diagnostics_attempt_event(run.attempt, sb, &session.session)
+                {
+                    let _ = self
+                        .db
+                        .append_attempt_events(run.id.clone(), run.attempt, vec![diag_event])
+                        .await;
                 }
+                let summary = match sb.concise_failure_cause_for_session(&session.session) {
+                    Some(cause) => format!("Remote sandbox setup failed before coding: {cause}."),
+                    None => "Remote sandbox setup failed before coding.".to_owned(),
+                };
+                self.db
+                    .stop_coding_for_owner(
+                        run.attempt,
+                        agent_id.to_string(),
+                        RecordRunEventRequest {
+                            run_id: run.id.clone(),
+                            stage: "needs_you".into(),
+                            summary,
+                            stamp: None,
+                            notice: Some("setup_failed".into()),
+                            emit_outbox: true,
+                        },
+                    )
+                    .await?;
+                return Ok(());
             }
         }
         if status == "error" || idle_limit.is_some() {
@@ -6224,27 +6249,36 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     failure.as_str()
                 );
             }
-            let error_summary = format!(
-                "Coding session ended with an error. Category: {}.",
-                failure.map_or("coding_session_error", CoderFailureCategory::as_str)
-            );
+            let category = failure.map_or("coding_session_error", CoderFailureCategory::as_str);
+            let error_summary = match remote_sandbox
+                .as_ref()
+                .and_then(|sb| sb.concise_failure_cause_for_session(&session.session))
+            {
+                Some(cause) => {
+                    format!("Coding session ended with an error: {cause}. Category: {category}.")
+                }
+                None => format!("Coding session ended with an error. Category: {category}."),
+            };
+            let mut err_events = vec![RecordAttemptEventRequest {
+                ts: None,
+                source: "controller".to_owned(),
+                kind: "error".to_owned(),
+                tool_name: Some("coder".to_owned()),
+                target: Some(session.provider.clone()),
+                status: Some("fail".to_owned()),
+                summary: error_summary.clone(),
+                digest: None,
+                source_event_id: format!("coder:error:{}:{}", run.attempt, agent_id),
+            }];
+            if let Some(diag_event) = remote_sandbox
+                .as_ref()
+                .and_then(|sb| sandbox_diagnostics_attempt_event(run.attempt, sb, &session.session))
+            {
+                err_events.push(diag_event);
+            }
             let _ = self
                 .db
-                .append_attempt_events(
-                    run.id.clone(),
-                    run.attempt,
-                    vec![RecordAttemptEventRequest {
-                        ts: None,
-                        source: "controller".to_owned(),
-                        kind: "error".to_owned(),
-                        tool_name: Some("coder".to_owned()),
-                        target: Some(session.provider.clone()),
-                        status: Some("fail".to_owned()),
-                        summary: error_summary.clone(),
-                        digest: None,
-                        source_event_id: format!("coder:error:{}:{}", run.attempt, agent_id),
-                    }],
-                )
+                .append_attempt_events(run.id.clone(), run.attempt, err_events)
                 .await;
             let cp_id = self
                 .capture_checkpoint_best_effort(
@@ -6311,11 +6345,10 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                     if let Ok(Some(sb)) = sc.checkpoint_status(&session.session).await {
                         if let Some(ended_reason) = sb.fatal_failure_reason() {
                             self.ingest_coder_attempt_events(run, agent_id, true).await;
-                            let err_msg = format!(
-                                "Remote Buzz sandbox `{}` failed or ended prematurely (reason={ended_reason}, pod_phase={}, checkpoint_source={}).",
-                                sb.name,
-                                sb.pod_phase.as_deref().unwrap_or("unknown"),
-                                sb.checkpoint_source.as_deref().unwrap_or("none")
+                            let err_msg = format_sandbox_failure_summary(
+                                &sb,
+                                &session.session,
+                                &ended_reason,
                             );
                             let _ = self
                                 .db
@@ -6328,26 +6361,30 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                     Some("sandbox_failed".to_owned()),
                                 )
                                 .await;
+                            let mut fail_events = vec![RecordAttemptEventRequest {
+                                ts: None,
+                                source: "controller".to_owned(),
+                                kind: "error".to_owned(),
+                                tool_name: Some("sandbox".to_owned()),
+                                target: Some(session.provider.clone()),
+                                status: Some("fail".to_owned()),
+                                summary: err_msg.clone(),
+                                digest: None,
+                                source_event_id: format!(
+                                    "coder:sandbox_failed:{}:{}",
+                                    run.attempt, sb.name
+                                ),
+                            }];
+                            if let Some(diag_event) = sandbox_diagnostics_attempt_event(
+                                run.attempt,
+                                &sb,
+                                &session.session,
+                            ) {
+                                fail_events.push(diag_event);
+                            }
                             let _ = self
                                 .db
-                                .append_attempt_events(
-                                    run.id.clone(),
-                                    run.attempt,
-                                    vec![RecordAttemptEventRequest {
-                                        ts: None,
-                                        source: "controller".to_owned(),
-                                        kind: "error".to_owned(),
-                                        tool_name: Some("sandbox".to_owned()),
-                                        target: Some(session.provider.clone()),
-                                        status: Some("fail".to_owned()),
-                                        summary: err_msg.clone(),
-                                        digest: None,
-                                        source_event_id: format!(
-                                            "coder:sandbox_failed:{}:{}",
-                                            run.attempt, sb.name
-                                        ),
-                                    }],
-                                )
+                                .append_attempt_events(run.id.clone(), run.attempt, fail_events)
                                 .await;
                             let cp_id = crate::checkpoints::capture_remote_checkpoint(
                                 &self.db,
@@ -6380,21 +6417,28 @@ Run the required tests, inspect the changes and stage only intended files. Use `
                                 return Ok(());
                             }
                             self.db
-                                .record_run_event(RecordRunEventRequest {
-                                    run_id: run.id.clone(),
-                                    stage: "needs_you".to_owned(),
-                                    summary: err_msg,
-                                    stamp: None,
-                                    notice: Some(
-                                        if sb.failed_before_work() {
-                                            "setup_failed"
-                                        } else {
-                                            "sandbox_failed"
-                                        }
-                                        .to_owned(),
-                                    ),
-                                    emit_outbox: true,
-                                })
+                                .stop_coding_for_owner(
+                                    run.attempt,
+                                    agent_id.to_string(),
+                                    RecordRunEventRequest {
+                                        run_id: run.id.clone(),
+                                        stage: "needs_you".to_owned(),
+                                        summary: err_msg,
+                                        stamp: None,
+                                        notice:
+                                            Some(
+                                                if sb.failed_before_work_for_session(
+                                                    &session.session,
+                                                ) {
+                                                    "setup_failed"
+                                                } else {
+                                                    "sandbox_failed"
+                                                }
+                                                .to_owned(),
+                                            ),
+                                        emit_outbox: true,
+                                    },
+                                )
                                 .await?;
                             return Ok(());
                         }
@@ -14938,6 +14982,51 @@ fn ceiling_checkpoint_note(
         ));
     }
     note
+}
+
+fn sandbox_diagnostics_attempt_event(
+    attempt: i64,
+    sb: &order_up_adapters::cluster::SandboxSummary,
+    expected_session: &str,
+) -> Option<RecordAttemptEventRequest> {
+    let diag = sb.failure_diagnostics_for_session(expected_session)?;
+    let summary = diag.canonical_json()?;
+    Some(RecordAttemptEventRequest {
+        ts: None,
+        source: "sandbox".to_owned(),
+        kind: "error".to_owned(),
+        tool_name: Some("failure_diagnostics".to_owned()),
+        target: Some(sb.name.clone()),
+        status: Some("fail".to_owned()),
+        summary,
+        digest: None,
+        source_event_id: format!(
+            "sandbox:failure_diagnostics:{attempt}:{}:{}",
+            sb.name, diag.generation
+        ),
+    })
+}
+
+fn format_sandbox_failure_summary(
+    sb: &order_up_adapters::cluster::SandboxSummary,
+    expected_session: &str,
+    ended_reason: &str,
+) -> String {
+    let pod_phase = sb
+        .effective_pod_phase(expected_session)
+        .unwrap_or("unknown");
+    let checkpoint_source = sb.checkpoint_source.as_deref().unwrap_or("none");
+    if let Some(cause) = sb.concise_failure_cause_for_session(expected_session) {
+        format!(
+            "Remote Buzz sandbox `{}` failed: {cause} (reason={ended_reason}, pod_phase={pod_phase}, checkpoint_source={checkpoint_source}).",
+            sb.name
+        )
+    } else {
+        format!(
+            "Remote Buzz sandbox `{}` failed or ended prematurely (reason={ended_reason}, pod_phase={pod_phase}, checkpoint_source={checkpoint_source}).",
+            sb.name
+        )
+    }
 }
 
 #[cfg(test)]

@@ -3387,6 +3387,7 @@ mod tests {
             operating_mode: Some("Suspended".to_owned()),
             lifecycle: Some("ended".to_owned()),
             ended_reason: Some("lost".to_owned()),
+            failure_diagnostics: None,
             checkpoint: Some("dev/gen1/cp.tar.gz".to_owned()),
             checkpoint_source: Some("receipt".to_owned()),
             pod_name: None,
